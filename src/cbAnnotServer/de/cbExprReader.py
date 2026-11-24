@@ -28,6 +28,13 @@ import os
 import struct
 import zlib
 from collections import deque
+
+# ISA-L's zlib decoder reads the same data about twice as fast and gives
+# byte-identical output (RM #38664). Fall back to zlib where isal isn't installed.
+try:
+    from isal import isal_zlib as _inflate
+except ImportError:
+    _inflate = zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -106,9 +113,9 @@ class CbExprReader:
             raise ValueError("%s: short read from exprMatrix.bin" % geneKey)
         expected = self.itemsize * self.sampleCount
         # Size the output buffer up front (vector + header; the descriptor is a
-        # short gene id) so zlib doesn't grow it in steps, and slice through a
+        # short gene id) so the decoder doesn't grow it in steps, and slice through a
         # memoryview so the vector isn't copied again.
-        raw = memoryview(zlib.decompress(comp, bufsize=expected + 1024))
+        raw = memoryview(_inflate.decompress(comp, bufsize=expected + 1024))
         descLen = struct.unpack("<H", raw[:2])[0]
         body = raw[2 + descLen:]
         if len(body) != expected:
@@ -123,7 +130,7 @@ class CbExprReader:
     def _mapGenes(self, fn, threads):
         """Yield fn(geneKey) for every gene, in matrix order.
 
-        Most of a big job's time is inflating gene records; zlib and numpy drop
+        Most of a big job's time is inflating gene records; the decoder and numpy drop
         the GIL, so a thread pool scales close to linearly. At most 2*threads
         genes are in flight, which bounds the extra memory to about 2*threads
         full-length gene vectors."""

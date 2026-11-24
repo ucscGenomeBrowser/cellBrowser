@@ -6,6 +6,10 @@ numpy==2.4.6
 scipy==1.17.1
 pandas==3.0.5
 
+# cbExprReader.py: ISA-L zlib decoder, about twice as fast as zlib on the matrix
+# (binary wheel, bundles ISA-L; falls back to zlib if missing)
+isal==1.9.1
+
 # deWorker.py reads and writes the cbDeJobs table; same versions as the web service
 SQLAlchemy==2.0.51
 PyMySQL==1.2.3

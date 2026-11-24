@@ -102,6 +102,16 @@ own process session, so on cancel or timeout the worker kills it and any
 children. The scratch dir is removed when the row is updated. BLAS/OpenMP
 threads are capped per job by `DE_CPU_LIMIT` (default 20).
 
+Where a big job's time goes: each gene in exprMatrix.bin is one compressed
+record holding every cell of the dataset, so the reader has to inflate every
+cell of every gene even when the two groups are small. It inflates up to 16
+genes at once (`DE_READ_THREADS`, else `DE_CPU_LIMIT`), with ISA-L's zlib
+decoder (python package `isal`) when it is installed, which is about twice as
+fast as zlib. The Wilcoxon step ranks only each gene's nonzero values (the zeros
+are one tie block) and, from 20,000 cells, runs up to 16 genes at once
+(`DE_STAT_THREADS`, else `DE_CPU_LIMIT`). Both give the same numbers as the
+single-threaded zlib code.
+
 Housekeeping, all done by the worker:
 
 - at startup, jobs this host's earlier worker left `running` are marked failed
