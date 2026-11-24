@@ -8595,6 +8595,9 @@ var cellbrowser = function() {
             else
                 syncCustomFieldsFromServer();
         }
+        // a comparison that was still running when this page was last closed
+        if (cbDeEnabled() && !getVar("deShare"))
+            deResumePending();
 
         cartLoad(db);
         if (getVar("exprGene")) {
@@ -15482,9 +15485,11 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         gDe.active = false;
         // stop watching a job for the old dataset, and tell the backend to drop it
         gDe.runGen++;
-        var url = (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
+        gDe.running = false;
+        var url = deUrl();
         if (url && gDe.jobId)
             fetch(url+"?jobId="+encodeURIComponent(gDe.jobId), {method:"DELETE"}).catch(function(){});
+        deForgetJob(gDe.jobId);
         gDe.jobId=null;
         $("#tpDeBuilder").remove();
         $("#tpToolsTabMain").show();
@@ -16094,8 +16099,12 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 function(result){ if (gDe.canceled) return; gDe.running=false;
                     // result.elapsed is the backend's own runtime, when it reported one
                     cbTiming("de job"+(result.elapsed!=null ? " (server "+result.elapsed+"s)" : ""));
-                    deHideRunning(); deOnResults(result, spec); deRenderBody(); },
-                function(err){ gDe.running=false; deHideRunning(); deRenderBody(); alert("Differential expression failed: "+err); }
+                    deHideRunning(); deOnResults(result, spec); deRenderBody();
+                    deNotifyDone(deComparisonTitle(), null); },
+                function(err){ gDe.running=false; deHideRunning(); deRenderBody();
+                    deNotifyDone(deComparisonTitle(), err);
+                    alert("Differential expression failed: "+err); },
+                true
             );
         });
     }
@@ -16133,16 +16142,21 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
      * UI flow — running → results → gene select → recolor — works before the
      * backend is deployed. Only the DE statistics are placeholder; the genes
      * and their expression coloring are real. */
-    function deSubmitJob(spec, onProgress, onDone, onErr) {
-        var url = (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
-        if (url) { deSubmitJobHttp(url, spec, onProgress, onDone, onErr); return; }
+    function deSubmitJob(spec, onProgress, onDone, onErr, remember) {
+        var url = deUrl();
+        if (url) { deSubmitJobHttp(url, spec, onProgress, onDone, onErr, remember); return; }
         deSubmitJobStub(spec, onProgress, onDone);
     }
 
-    function deSubmitJobHttp(url, spec, onProgress, onDone, onErr) {
+    function deUrl() {
+        return (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
+    }
+
+    function deSubmitJobHttp(url, spec, onProgress, onDone, onErr, remember) {
         // POST spec -> {jobId}; then poll url?jobId=... every 2s until done/failed.
         // gen ties this run to the page state: a newer run or a dataset change
         // bumps gDe.runGen, and this run's callbacks then stop quietly.
+        // remember: keep the jobId in localStorage so a reload can pick it up.
         var gen = ++gDe.runGen, t0 = Date.now();
         fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(spec)})
             .then(function(r){ return r.json(); })
@@ -16151,31 +16165,135 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 // a refusal (queue full, bad request) carries its reason in .error
                 if (!sub || !sub.jobId) throw new Error((sub && sub.error) || "no jobId returned");
                 gDe.jobId = sub.jobId;    // so Cancel can tell the backend to stop it
-                var poll=function(){
-                    if (gDe.canceled || gen!==gDe.runGen) return;
-                    if (Date.now()-t0 > DE_POLL_MAX_MS) {
-                        gDe.jobId=null;
-                        onErr("no result after "+Math.round(DE_POLL_MAX_MS/60000)+" minutes, stopped waiting");
-                        return;
-                    }
-                    fetch(url+"?jobId="+encodeURIComponent(sub.jobId))
-                        .then(function(r){ return r.json(); })
-                        .then(function(st){
-                            if (gDe.canceled || gen!==gDe.runGen) return;
-                            // elapsed is the worker's own runtime (runDeJob.py writes it
-                            // to status.json); the debug bar shows it next to the round trip
-                            if (st.status==="done") { gDe.jobId=null; onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed}); }
-                            else if (st.status==="failed" || st.status==="canceled") { gDe.jobId=null; onErr(st.error||st.status); }
-                            else {
-                                var label = st.stage || "running";
-                                if (st.step && st.nSteps) label = "Step "+st.step+" of "+st.nSteps+": "+label;
-                                onProgress(st.progress!=null ? st.progress*100 : null, label);
-                                setTimeout(poll, 2000);
-                            }
-                        }).catch(function(e){ if (gen===gDe.runGen) onErr(""+e); });
-                };
-                poll();
+                if (remember) deRememberJob(sub.jobId, spec);
+                dePollJob(url, sub.jobId, gen, t0, onProgress, onDone, onErr);
             }).catch(function(e){ if (gen===gDe.runGen) onErr((e && e.message) || ""+e); });
+    }
+
+    function dePollJob(url, jobId, gen, t0, onProgress, onDone, onErr) {
+        // Ask for the job's status every 2 s until it ends. A finished job is
+        // reported even if t0 is long ago (a reload reattaching to it); only a job
+        // still waiting or running after DE_POLL_MAX_MS is given up on.
+        var poll=function(){
+            if (gDe.canceled || gen!==gDe.runGen) return;
+            fetch(url+"?jobId="+encodeURIComponent(jobId))
+                .then(function(r){ return r.json(); })
+                .then(function(st){
+                    if (gDe.canceled || gen!==gDe.runGen) return;
+                    // elapsed is the worker's own runtime; the debug bar shows it
+                    // next to the round trip
+                    if (st.status==="done") {
+                        gDe.jobId=null; deForgetJob(jobId);
+                        onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed});
+                    }
+                    else if (st.status==="failed" || st.status==="canceled") {
+                        gDe.jobId=null; deForgetJob(jobId); onErr(st.error||st.status);
+                    }
+                    else if (Date.now()-t0 > DE_POLL_MAX_MS) {
+                        gDe.jobId=null; deForgetJob(jobId);
+                        onErr("no result after "+Math.round(DE_POLL_MAX_MS/60000)+" minutes, stopped waiting");
+                    }
+                    else {
+                        var label = st.stage || "running";
+                        if (st.step && st.nSteps) label = "Step "+st.step+" of "+st.nSteps+": "+label;
+                        onProgress(st.progress!=null ? st.progress*100 : null, label);
+                        setTimeout(poll, 2000);
+                    }
+                }).catch(function(e){ if (gen===gDe.runGen) onErr(""+e); });
+        };
+        poll();
+    }
+
+    // ---- a running comparison survives a reload, and says when it's done -----
+    // The job keeps running on the server when the tab is closed or reloaded, and
+    // its result stays there for days. Remember the jobId per dataset in
+    // localStorage, and when the dataset is opened again, pick the job back up.
+
+    var DE_PENDING_KEY = "cbDePendingJobs";
+    var DE_PENDING_MAX_MS = 6*24*60*60*1000;   // the server keeps results 7 days
+
+    function dePendingLoad() {
+        try {
+            var o=JSON.parse(localStorage.getItem(DE_PENDING_KEY) || "{}");
+            return (o && typeof o==="object") ? o : {};
+        } catch(e) { return {}; }
+    }
+    function dePendingSave(o) {
+        try {
+            if (Object.keys(o).length) localStorage.setItem(DE_PENDING_KEY, JSON.stringify(o));
+            else localStorage.removeItem(DE_PENDING_KEY);
+        } catch(e) {}
+    }
+    function deRememberJob(jobId, spec) {
+        var title=deComparisonTitle(), parts=title.split("  vs  ");
+        // the full spec lets Save work on a reattached result; skip it when it
+        // carries thousands of cell ids (a custom field), to keep storage small
+        var full=JSON.stringify(spec);
+        var o=dePendingLoad();
+        o[spec.dataset]={ jobId:jobId, started:Date.now(), title:title,
+            aLabel:parts[0], bLabel:(gDe.bMode==='rest') ? "All other cells" : (parts[1]||"B"),
+            lfcCut:spec.lfcCut, padjCut:spec.padjCut, minPct:spec.minPct, test:spec.test,
+            spec:(full.length < 20000 ? spec : null) };
+        // keep the five newest
+        var keys=Object.keys(o).sort(function(a,b){ return o[b].started-o[a].started; });
+        keys.slice(5).forEach(function(k){ delete o[k]; });
+        dePendingSave(o);
+    }
+    function deForgetJob(jobId) {
+        if (!jobId) return;
+        var o=dePendingLoad(), changed=false;
+        Object.keys(o).forEach(function(k){ if (o[k] && o[k].jobId===jobId) { delete o[k]; changed=true; } });
+        if (changed) dePendingSave(o);
+    }
+
+    function deResumePending() {
+        /* On opening a dataset: if a comparison on it was still running when this
+         * page was last closed or reloaded, show its progress again, or its
+         * results if it has finished since. */
+        var url=deUrl(), name=db.name || (db.conf && db.conf.name);
+        if (!url || !name || gDe.running) return;
+        var o=dePendingLoad(), it=o[name];
+        if (!it || typeof it.jobId!=="string") return;
+        if (!(Date.now()-it.started < DE_PENDING_MAX_MS)) { delete o[name]; dePendingSave(o); return; }
+        gDe.running=true; gDe.canceled=false; gDe.jobId=it.jobId;
+        deShowRunning();
+        deUpdateProgress(null, "Reconnecting to your comparison");
+        var gen=++gDe.runGen;
+        dePollJob(url, it.jobId, gen, it.started,
+            function(p,label){ deUpdateProgress(p,label); },
+            function(result){
+                if (gDe.canceled) return;
+                gDe.running=false; deHideRunning();
+                gDe.results={ genes:deCleanGenes(result.genes), nA:deNum(result.nA, 0), nB:deNum(result.nB, 0),
+                    aLabel:String(it.aLabel||"A"), bLabel:String(it.bLabel||"B"),
+                    lfcCut:deNum(it.lfcCut, 1), padjCut:deNum(it.padjCut, 0.05),
+                    minPct:deNum(it.minPct, 0.1), test:String(it.test||"wilcox"),
+                    filters:result.filters, spec:it.spec||null };
+                gDe.selectedGene=null; gDe.geneFilter=''; gDe.side='all'; gDe.sortKey='auc'; gDe.sortDir=-1;
+                deRenderBody();
+                deShowResults();
+                deNotifyDone(String(it.title||""), null);
+            },
+            function(err){
+                gDe.running=false; deHideRunning(); deRenderBody();
+                // an expired job is simply gone; anything else is worth saying
+                if (!/unknown jobId/.test(err)) alert("Your earlier comparison ("+(it.title||"")+") failed: "+err);
+            });
+    }
+
+    function deNotifyDone(title, err) {
+        /* Tell someone who switched to another tab that the comparison ended: mark
+         * the tab title until they come back. */
+        if (!document.hidden) return;
+        var what = err ? "Comparison failed" : "Comparison finished";
+        if (!gDe.origTitle) gDe.origTitle=document.title;
+        document.title=(err ? "\u2716 " : "\u2714 ")+what+" \u2013 "+gDe.origTitle;
+        var restore=function(){
+            if (document.hidden) return;
+            if (gDe.origTitle) { document.title=gDe.origTitle; gDe.origTitle=null; }
+            document.removeEventListener("visibilitychange", restore);
+        };
+        document.addEventListener("visibilitychange", restore);
     }
 
     function deHash(str){ var h=2166136261>>>0; for(var i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,16777619); } return (h>>>0)/4294967296; }
@@ -16231,15 +16349,17 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             "</div></div>";
         document.body.insertAdjacentHTML("beforeend", h);
         $("#tpDeCancel").click(deCancelJob);
+
     }
 
     function deCancelJob(){
         // stop watching locally, and tell the backend to actually stop the job
         // (it kills the running compute, or skips it if not yet started)
         gDe.canceled=true; gDe.running=false;
-        var url = (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
+        var url = deUrl();
         if (url && gDe.jobId)
             fetch(url+"?jobId="+encodeURIComponent(gDe.jobId), {method:"DELETE"}).catch(function(){});
+        deForgetJob(gDe.jobId);
         gDe.jobId=null;
         deHideRunning(); deRenderBody();
     }
