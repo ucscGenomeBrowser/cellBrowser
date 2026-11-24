@@ -24,7 +24,8 @@ Output, next to exprMatrix.bin unless --out says otherwise:
                     (values x genes) array, little-endian
 
 Usage:
-    deTotals.py DATASETDIR [--out DIR] [--procs N] [--max-values 1000] [--force]
+    deTotals.py DATASETDIR... [--out DIR] [--procs N] [--max-values 1000] [--force]
+    deTotals.py --root DOCROOT [--min-cells 1000000] [--list]
 The genes are split over --procs processes (default 16). On whole-brain-perturb
 (6.3M cells, 19k genes, 8 fields) that takes a few minutes.
 """
@@ -253,18 +254,68 @@ class Totals:
         return cnt, s, sq
 
 
+def datasetsUnder(root, minCells):
+    """Dataset dirs under root (one or two levels: name or collection/name) with
+    the files DE reads and at least minCells cells, biggest first."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = os.path.relpath(dirpath, root).count(os.sep)
+        if depth >= 1:
+            dirnames[:] = []                 # no deeper than collection/name
+        if "dataset.json" not in filenames:
+            continue
+        name = os.path.relpath(dirpath, root)
+        d = dePlan.datasetDir(name, root)
+        if d is None:
+            continue
+        try:
+            with open(os.path.join(d, "dataset.json")) as fh:
+                n = int(json.load(fh).get("sampleCount") or 0)
+        except (OSError, ValueError):
+            continue
+        if n >= minCells:
+            out.append((n, d))
+    return [d for n, d in sorted(out, reverse=True)]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("datasetDir")
-    ap.add_argument("--out", help="write here instead of the dataset dir")
+    ap.add_argument("datasetDir", nargs="*", help="dataset dirs to build")
+    ap.add_argument("--root", help="build every dataset under this docroot with at least --min-cells cells")
+    ap.add_argument("--min-cells", type=int, default=dePlan.TOTALS_MIN_CELLS,
+                    help="with --root (default %(default)s, the size from which 'auto' uses totals)")
+    ap.add_argument("--out", help="write here instead of the dataset dir (one dataset only)")
     ap.add_argument("--procs", type=int, default=16)
     ap.add_argument("--max-values", type=int, default=1000)
     ap.add_argument("--force", action="store_true", help="rebuild even if up to date")
+    ap.add_argument("--list", action="store_true", help="only list what would be built")
     args = ap.parse_args()
-    if not args.force and Totals.load(args.datasetDir, args.out) is not None:
-        print("%s: up to date" % args.datasetDir)
-        return
-    build(args.datasetDir, args.out, args.procs, args.max_values)
+    dirs = list(args.datasetDir)
+    if args.root:
+        dirs += datasetsUnder(args.root, args.min_cells)
+    if not dirs:
+        ap.error("give dataset dirs or --root")
+    if args.out and len(dirs) > 1:
+        ap.error("--out takes one dataset")
+    failed = []
+    for d in dirs:
+        fresh = Totals.load(d, args.out) is not None
+        if args.list:
+            print("%s  %s" % ("up to date" if fresh else "to build  ", d))
+            continue
+        if fresh and not args.force:
+            print("%s: up to date" % d)
+            continue
+        print("== %s" % d, flush=True)
+        try:
+            build(d, args.out, args.procs, args.max_values,
+                  log=lambda m: print("   " + m, flush=True))
+        except Exception as e:           # a broken dataset shouldn't stop the rest
+            print("   FAILED: %s" % e, flush=True)
+            failed.append(d)
+    if failed:
+        print("failed: %s" % " ".join(failed))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,14 @@ every `enum` field in dataset.json with 2 to 1000 values (`--max-values`), and
 splits the genes over 16 processes (`--procs`). Integer matrices are
 normalize_total + log1p'd first, as the worker does. whole-brain-perturb (6.3M
 cells, 19k genes, 11 fields) takes about 8 minutes and 140 MB. It skips a
-dataset whose totals are up to date; `--force` rebuilds.
+dataset whose totals are up to date; `--force` rebuilds. To build every dataset
+big enough for "auto" to use them (1,000,000 cells, `--min-cells`), biggest
+first, carrying on past a dataset that fails:
+
+    deenv/bin/python deTotals.py --root /usr/local/apache/htdocs-cells-beta --list
+    deenv/bin/python deTotals.py --root /usr/local/apache/htdocs-cells-beta
+
+On 2026-11-24 that was 46 datasets, 115M cells in all.
 
 `deTotals.json` records the size and mtime of `exprMatrix.bin`,
 `exprMatrix.json` and `meta.tsv`. The worker ignores totals that don't match the
