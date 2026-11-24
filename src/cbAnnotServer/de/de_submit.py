@@ -20,6 +20,22 @@ Settings (app.config or environment):
     DE_MAX_JOBS_TOTAL          queued+running jobs across everyone (20)
     DE_QUEUE_STALE_SEC         unfinished jobs older than this stop counting
                                toward those limits (3600)
+    DE_DATA_DIR                this web node's copy of the datasets, to read
+                               the file stamps and totals index for reuse and
+                               lanes (/usr/local/apache/htdocs-cells). Without
+                               it there, nothing is reused and every job is slow.
+    DE_REUSE                   0 turns result reuse off (on)
+    DE_RETENTION_DAYS          how old a result may be and still be reused (7),
+                               the same setting the worker deletes rows by
+
+Reuse: a new comparison gets a finished job's result, as a new done row, only
+when the worker spec is the same (dePlan.specHash), the dataset files are the
+same as when that job read them (dePlan.dataStamp), and the result came from the
+current DE code (dePlan.RESULT_VERSION). Anything else runs.
+
+Lanes: each job is "fast" or "slow" (dePlan.lane). A worker started with
+DE_LANES=fast only takes fast jobs, so quick comparisons don't wait behind a
+long one.
 
 The builder spec (from deBuildSpec) is translated to the worker's spec shape
 (pop1/pop2 selectors + method + parameters) before it is stored.
@@ -37,13 +53,13 @@ from extensions import db
 from models import DeJob
 
 try:
-    from . import deCache
+    from . import deCache, dePlan
 except ImportError:          # run standalone
     import deCache
+    import dePlan
 
 bp = Blueprint("de", __name__)
 
-# only the Wilcoxon kernel exists in Phase 1
 # the browser's test names -> runDeJob methods. "auto" lets the worker use the
 # precomputed group totals (a t-test) when the comparison and dataset allow it.
 _TEST_TO_METHOD = {"wilcox": "wilcoxon", "wilcoxon": "wilcoxon",
@@ -194,18 +210,58 @@ def _queueBusy(key):
     return None
 
 
+def _dataDir(dataset):
+    return dePlan.datasetDir(dataset, _cfg("DE_DATA_DIR", "/usr/local/apache/htdocs-cells"))
+
+
+def _reusable(specHash, stamp):
+    """The newest finished job that asked exactly this, of the same dataset
+    files, with the current DE code, within the retention period; else None."""
+    if stamp is None or str(_cfg("DE_REUSE", "1")).strip().lower() in ("0", "no", "off", "false"):
+        return None
+    since = datetime.utcnow() - timedelta(days=_cfgInt("DE_RETENTION_DAYS", 7))
+    return (db.session.query(DeJob)
+            .filter(DeJob.spec_hash == specHash, DeJob.state == "done",
+                    DeJob.data_stamp == stamp, DeJob.result_version == dePlan.RESULT_VERSION,
+                    DeJob.result.isnot(None), DeJob.created_at >= since)
+            .order_by(DeJob.id.desc()).first())
+
+
 def _submit(feSpec):
     spec = translateSpec(feSpec)
     who = _localRequester()
     key = _requesterKey(who)
+    d = _dataDir(spec["dataset"])
+    specHash = dePlan.specHash(spec)
+    stamp = dePlan.dataStamp(d) if d else None
+    newId = "de_" + secrets.token_hex(6)
+    now = datetime.utcnow()
+    who["submitted_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    stored = dict(spec, _meta=who)      # _meta is for the worker's job log
+
+    # the same question about the same files was answered recently: hand back
+    # a copy of that answer as this job's own (its own id, its own requester;
+    # nothing of the earlier requester's is copied)
+    old = _reusable(specHash, stamp)
+    if old is not None:
+        job = DeJob(job_id=newId, state="done", requester=key[:255],
+                    remote=(who.get("remote") or "")[:100], dataset=spec["dataset"],
+                    spec=json.dumps(stored), result=old.result, n_pop1=old.n_pop1, n_pop2=old.n_pop2,
+                    n_genes=old.n_genes, elapsed=old.elapsed, worker="reused",
+                    created_at=now, started_at=now, finished_at=now,
+                    spec_hash=specHash, data_stamp=stamp, result_version=old.result_version,
+                    reused_from=old.job_id, lane=old.lane)
+        db.session.add(job)
+        db.session.commit()
+        return {"jobId": job.job_id, "status": "submitted"}, 200
+
     busy = _queueBusy(key)
     if busy:
         return {"status": "failed", "error": busy}, 429
-    who["submitted_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-    spec["_meta"] = who                 # for the worker's job log
-    job = DeJob(job_id="de_" + secrets.token_hex(6), state="queued",
+    job = DeJob(job_id=newId, state="queued",
                 requester=key[:255], remote=(who.get("remote") or "")[:100],
-                dataset=spec["dataset"], spec=json.dumps(spec))
+                dataset=spec["dataset"], spec=json.dumps(stored),
+                spec_hash=specHash, lane=dePlan.lane(spec, d))
     db.session.add(job)
     db.session.commit()
     return {"jobId": job.job_id, "status": "submitted"}, 200
@@ -232,8 +288,13 @@ def _status(jobId):
         "error": job.error,
     }
     if job.state == "queued":
-        ahead = db.session.query(DeJob).filter(DeJob.state.in_(("queued", "running")),
-                                               DeJob.id < job.id).count()
+        # a fast job only waits for fast ones (the fast-lane worker takes them);
+        # a slow one waits for everything ahead of it
+        q = db.session.query(DeJob).filter(DeJob.state.in_(("queued", "running")),
+                                           DeJob.id < job.id)
+        if job.lane == "fast":
+            q = q.filter(DeJob.lane == "fast")
+        ahead = q.count()
         out["stage"] = ("Waiting for %d other comparison%s to finish" % (ahead, "" if ahead == 1 else "s")
                         if ahead else "Starting")
     if job.state == "done":

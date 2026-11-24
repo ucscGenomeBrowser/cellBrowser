@@ -62,6 +62,11 @@ PIDFILE    = os.environ.get("DE_WORKER_PIDFILE")
 HEARTBEAT  = os.environ.get("DE_WORKER_HEARTBEAT")
 HOST       = socket.gethostname().split(".")[0]
 ME         = "%s:%d" % (HOST, os.getpid())
+# Which lanes this worker takes (dePlan.lane): "fast", "slow", or both. A
+# machine can run one worker on "fast" and one on "fast,slow", so a quick
+# comparison never waits behind a long one. Jobs from before lanes count as slow.
+LANES = [x.strip() for x in os.environ.get("DE_LANES", "fast,slow").split(",") if x.strip() in ("fast", "slow")] \
+    or ["fast", "slow"]
 
 _stop = False
 _engine = None
@@ -119,17 +124,39 @@ def _onsig(signum, frame):
 
 # ---- the queue ------------------------------------------------------------
 
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:      # someone else's process: alive, not ours
+        return True
+    return True
+
+
 def recoverOrphans():
-    """At startup: a job this host was running when its worker died will never
-    finish. Mark it failed so the browser stops waiting."""
-    n = sql("UPDATE cbDeJobs SET state='failed', finished_at=:t, "
-            "error='The server restarted while this comparison was running. Please run it again.' "
-            "WHERE state='running' AND worker LIKE :h", t=now(), h=HOST + ":%").rowcount
-    if n:
-        log("marked %d job(s) left running by an earlier worker on %s as failed" % (n, HOST))
-    # and their scratch dirs (only names this worker makes, nothing else there)
+    """At startup: a job a worker on this host was running when that worker died
+    will never finish. Mark it failed so the browser stops waiting. Another
+    worker on this host that is still running keeps its jobs, and their scratch
+    dirs."""
+    live = set()
+    for jobId, worker in sql("SELECT job_id, worker FROM cbDeJobs "
+                             "WHERE state='running' AND worker LIKE :h", h=HOST + ":%").fetchall():
+        try:
+            pid = int(worker.split(":", 1)[1])
+        except (ValueError, IndexError):
+            pid = -1
+        if pid > 0 and pid != os.getpid() and _alive(pid):
+            live.add(jobId)
+            continue
+        n = sql("UPDATE cbDeJobs SET state='failed', finished_at=:t, "
+                "error='The server restarted while this comparison was running. Please run it again.' "
+                "WHERE job_id=:j AND state='running'", t=now(), j=jobId).rowcount
+        if n:
+            log("marked %s, left running by %s, as failed" % (jobId, worker))
+    # and scratch dirs of jobs nobody is running (only names this worker makes)
     for name in os.listdir(JOBS_DIR):
-        if re.match(r"^de_[0-9a-f]{12}$", name):
+        if re.match(r"^de_[0-9a-f]{12}$", name) and name not in live:
             shutil.rmtree(os.path.join(JOBS_DIR, name), ignore_errors=True)
 
 
@@ -145,8 +172,13 @@ def expireOld():
 
 
 def takeNext():
-    """Claim the oldest queued job. Returns (job_id, spec dict) or None."""
-    row = sql("SELECT job_id FROM cbDeJobs WHERE state='queued' ORDER BY id LIMIT 1").first()
+    """Claim the next queued job in this worker's lanes, fast ones first, then
+    oldest. Returns (job_id, spec dict) or None."""
+    lanes = " OR ".join(["lane=:l%d" % i for i in range(len(LANES))]
+                        + (["lane IS NULL"] if "slow" in LANES else []))
+    row = sql("SELECT job_id FROM cbDeJobs WHERE state='queued' AND (" + lanes + ") "
+              "ORDER BY CASE WHEN lane='fast' THEN 0 ELSE 1 END, id LIMIT 1",
+              **{"l%d" % i: l for i, l in enumerate(LANES)}).first()
     if row is None:
         return None
     jobId = row[0]
@@ -171,13 +203,17 @@ def pushProgress(jobId, st):
 
 def finish(jobId, state, error=None, result=None, elapsed=None):
     vals = dict(j=jobId, state=state, error=error, t=now(), el=elapsed,
-                res=None, n1=None, n2=None, ng=None)
+                res=None, n1=None, n2=None, ng=None, ds=None, rv=None)
     if result is not None:
         vals.update(res=gzip.compress(json.dumps(result).encode(), 6),
                     n1=result.get("n_pop1"), n2=result.get("n_pop2"),
-                    ng=len(result["genes"]) if isinstance(result.get("genes"), list) else None)
+                    ng=len(result["genes"]) if isinstance(result.get("genes"), list) else None,
+                    # what makes the result reusable (de_submit._reusable)
+                    ds=(str(result["dataStamp"])[:512] if result.get("dataStamp") else None),
+                    rv=(str(result["resultVersion"])[:16] if result.get("resultVersion") else None))
     sql("UPDATE cbDeJobs SET state=:state, error=:error, finished_at=:t, elapsed=:el, "
-        "result=:res, n_pop1=:n1, n_pop2=:n2, n_genes=:ng WHERE job_id=:j", **vals)
+        "result=:res, n_pop1=:n1, n_pop2=:n2, n_genes=:ng, data_stamp=:ds, result_version=:rv "
+        "WHERE job_id=:j", **vals)
 
 
 def sweepRetention():
@@ -371,7 +407,8 @@ def main():
         except OSError as e:
             log("could not write pidfile %s: %s" % (PIDFILE, e))
     os.makedirs(JOBS_DIR, exist_ok=True)
-    log("starting as %s; database %s; python=%s" % (ME, db().url.render_as_string(hide_password=True), PYTHON))
+    log("starting as %s; lanes %s; database %s; python=%s"
+        % (ME, ",".join(LANES), db().url.render_as_string(hide_password=True), PYTHON))
     recovered = False
     lastSweep = 0
     try:

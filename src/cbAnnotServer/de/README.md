@@ -158,14 +158,50 @@ single-threaded zlib code.
 
 Housekeeping, all done by the worker:
 
-- at startup, jobs this host's earlier worker left `running` are marked failed
-  ("the server restarted"), so the browser stops waiting;
+- at startup, jobs left `running` by a worker on this host whose process is
+  gone are marked failed ("the server restarted"), so the browser stops
+  waiting. A job of another worker on the same host that is still running is
+  left alone, and so is its scratch dir;
 - queued jobs older than `DE_QUEUE_STALE_SEC` (3600, the browser's own limit)
   are marked failed instead of run, since nobody is waiting for them;
 - finished jobs older than `DE_RETENTION_DAYS` (7) are deleted.
 
 If the database is unreachable the worker logs it and keeps retrying; a running
 job carries on and its result is written once the database is back.
+
+### Lanes
+
+The web service puts each job in a lane (`dePlan.lane`):
+
+- `fast`: answered from the precomputed totals, or on a dataset of at most
+  `DE_FAST_MAX_CELLS` cells (200,000). These take seconds.
+- `slow`: everything else, and any job whose dataset this web node can't see.
+
+A worker takes the lanes in `DE_LANES` (default `fast,slow`), fast jobs first.
+Run two workers on the DE machine, one with `DE_LANES=fast`, so a quick
+comparison never waits behind a long one. They can share `DE_JOBS_DIR`. A queued
+fast job's status counts only the fast jobs ahead of it.
+
+### Result reuse
+
+When a comparison comes in, the web service looks for a finished job that asked
+exactly the same thing. It hands back a copy of that result, as a new row that
+is already `done`, only when all of these hold:
+
+- the worker spec is identical (`dePlan.specHash`: every group value in the same
+  order, every parameter, the dataUrl; only who asked and when are left out);
+- the dataset files are what that job read (`dePlan.dataStamp`: size and mtime
+  of exprMatrix.bin, exprMatrix.json, meta.tsv and deTotals.json). The worker
+  stores the stamp it read, the web service stamps its own copy under
+  `DE_DATA_DIR` (/usr/local/apache/htdocs-cells). A web node without the
+  dataset reuses nothing;
+- the result came from the current DE code (`dePlan.RESULT_VERSION`, which must
+  be bumped whenever a code change alters results);
+- the job finished within `DE_RETENTION_DAYS`.
+
+The copy gets its own job id and the new requester. Nothing of the earlier
+requester is copied, and reuse doesn't count toward the per-person limit.
+`DE_REUSE=0` turns it off.
 
 ## Job log
 

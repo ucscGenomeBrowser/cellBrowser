@@ -32,7 +32,6 @@ import argparse
 import json
 import multiprocessing
 import os
-import re
 import sys
 import time
 import zlib
@@ -42,26 +41,14 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cbExprReader as cer  # noqa: E402
+import dePlan  # noqa: E402
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = dePlan.TOTALS_FORMAT
 TARGET_SUM = 1e4
-JSON_NAME = "deTotals.json"
-BIN_NAME = "deTotals.bin"
-
-
-def normField(s):
-    """cbBuild's sanitized field name (see runDeJob._normField)."""
-    return re.sub(r"[^A-Za-z0-9]", "", str(s))
-
-
-def fileStamp(path):
-    st = os.stat(path)
-    return {"size": st.st_size, "mtime": int(st.st_mtime)}
-
-
-def sourceStamps(datasetDir):
-    return {name: fileStamp(os.path.join(datasetDir, name))
-            for name in ("exprMatrix.bin", "exprMatrix.json", "meta.tsv")}
+JSON_NAME = dePlan.TOTALS_JSON
+BIN_NAME = dePlan.TOTALS_BIN
+normField = dePlan.normField
+sourceStamps = dePlan.sourceStamps
 
 
 def pickFields(conf, obs, maxValues):
@@ -244,30 +231,14 @@ class Totals:
     @classmethod
     def load(cls, datasetDir, totalsDir=None):
         d = totalsDir or datasetDir
-        jp, bp = os.path.join(d, JSON_NAME), os.path.join(d, BIN_NAME)
-        if not (os.path.exists(jp) and os.path.exists(bp)):
+        index = dePlan.readTotalsIndex(d, datasetDir)
+        if index is None:
             return None
-        try:
-            with open(jp) as fh:
-                index = json.load(fh)
-            if index.get("version") != FORMAT_VERSION:
-                return None
-            if index.get("source") != sourceStamps(datasetDir):
-                return None
-        except (OSError, ValueError):
-            return None
-        return cls(bp, index)
+        return cls(os.path.join(d, BIN_NAME), index)
 
     def field(self, name):
         """The stored field matching a field name or meta.tsv column, or None."""
-        want = normField(name)
-        for f in self.index["fields"]:
-            if f["name"] == name or f["column"] == name:
-                return f
-        for f in self.index["fields"]:
-            if normField(f["name"]) == want or normField(f["column"]) == want:
-                return f
-        return None
+        return dePlan.findField(self.index, name)
 
     def arrays(self, f):
         """(nnz, sum, sumsq), each (values x genes)."""

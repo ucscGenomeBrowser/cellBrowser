@@ -36,6 +36,7 @@ static Cell Browser served from the docroot.
 | `providers.conf.sample` | Sign-in provider template (server-side, holds secrets, chmod 600) |
 | `schema-mysql.sql` | The seven `cb*` tables, to create by hand in hgcentral |
 | `copy_sqlite_to_mysql.py` | One-off copy of an old SQLite database into those tables |
+| `migrate-*.sql` | Column changes for tables made from an older `schema-mysql.sql`. The service refuses to start, naming the missing columns, until they're applied |
 
 ## One-time setup
 
@@ -75,6 +76,8 @@ cron watchdog sources). See `config.py` for the full list.
 | `CBANNOT_PROVIDERS_CONF` | path to the sign-in provider conf file; default `/cluster/home/otto/cellsServer/etc/providers.conf` (see OAuth below) |
 | `DE_DATA_HOSTS` | optional; hosts a DE job's dataUrl may name. The default covers the cells sites |
 | `DE_MAX_JOBS_PER_REQUESTER` / `DE_MAX_JOBS_TOTAL` | optional; DE queue limits (2 / 20) |
+| `DE_DATA_DIR` | optional; this node's copy of the datasets, for DE result reuse and lanes (`/usr/local/apache/htdocs-cells`) |
+| `DE_REUSE` | optional; `0` turns DE result reuse off |
 
 ## Email (verification / password reset)
 

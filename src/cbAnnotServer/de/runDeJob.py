@@ -53,6 +53,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wilcoxon_np
 import ttest
 import deTotals
+import dePlan
 
 DE_JOBS_DIR = os.environ.get("DE_JOBS_DIR", "/cluster/home/otto/cellsServer/deJobs")
 # Root of the cbBuild web output (dataset dirs with exprMatrix.bin + meta.tsv).
@@ -79,64 +80,13 @@ DE_CACHE_MAX_GB = float(os.environ.get("DE_CACHE_MAX_GB", "100"))
 # download. Unset: jobs with a dataUrl are fetched over HTTP (hgcompute-08).
 DE_READ_LOCAL = os.environ.get("DE_READ_LOCAL", "").strip().lower() in ("1", "true", "yes", "on")
 
-# Datasets with at least this many cells use the precomputed group totals
-# (deTotals.py) for method "auto" when the comparison allows it: a t-test in
-# seconds instead of a Wilcoxon test that reads the whole matrix. Below it,
-# "auto" stays Wilcoxon, which is quick there anyway.
-DE_TOTALS_MIN_CELLS = int(os.environ.get("DE_TOTALS_MIN_CELLS", "1000000"))
-
 METHODS = {
     "wilcoxon": wilcoxon_np.wilcoxon_np,   # numpy/scipy kernel (no scanpy/anndata)
     "ttest": ttest.ttest_matrix,           # Welch's t-test from the matrix
 }
 # "auto" is the browser's default: t-test from totals when it can (see
-# _totalsPlan and DE_TOTALS_MIN_CELLS), Wilcoxon otherwise.
+# dePlan.usesTotals and DE_TOTALS_MIN_CELLS), Wilcoxon otherwise.
 REQUESTABLE = set(METHODS) | {"auto"}
-
-
-def _plainFieldSel(sel):
-    """A selector of field values with no cross-field filter, else None."""
-    if not isinstance(sel, dict) or sel.get("type", "field") not in ("field", "cluster"):
-        return None
-    f = sel.get("filter")
-    if f and f.get("field"):
-        return None
-    return sel
-
-
-def _totalsPlan(spec, totals):
-    """If the totals can answer this comparison, return (field, idxA, idxB) with
-    idxB None for one-vs-rest; else None. Both groups must be values of the same
-    field, unfiltered, with no value in both, and every value must be in the
-    totals (an unknown value means the labels don't line up: use the matrix)."""
-    if totals is None:
-        return None
-    a = _plainFieldSel(spec.get("pop1"))
-    if a is None:
-        return None
-    f = totals.field(a["field"])
-    if f is None:
-        return None
-    pos = {v: i for i, v in enumerate(f["values"])}
-    want = [str(v) for v in a.get("values", [])]
-    if not want or any(v not in pos for v in want):
-        return None
-    idxA = sorted(set(pos[v] for v in want))
-    p2 = spec.get("pop2")
-    if p2 == "rest" or (isinstance(p2, dict) and p2.get("type") == "rest"):
-        if isinstance(p2, dict) and (p2.get("filter") or {}).get("field"):
-            return None
-        return f, idxA, None
-    b = _plainFieldSel(p2)
-    if b is None or totals.field(b["field"]) is not f:
-        return None
-    wantB = [str(v) for v in b.get("values", [])]
-    if not wantB or any(v not in pos for v in wantB):
-        return None
-    idxB = sorted(set(pos[v] for v in wantB))
-    if set(idxA) & set(idxB):
-        return None
-    return f, idxA, idxB
 
 
 def _runFromTotals(spec, totals, plan):
@@ -149,21 +99,10 @@ def _runFromTotals(spec, totals, plan):
 
 
 def datasetCbBuildDir(dataset, cbbuild_dir):
-    """Return the cbBuild output dir for a dataset if it has the binary matrix
-    files we can read (dataset.json + exprMatrix.bin + exprMatrix.json + meta.tsv),
-    else None. Dataset names may be collection-nested (a/b); the frontend uses
-    that same path under the doc root."""
-    if not cbbuild_dir:
-        return None
-    # Check the name, not the resolved path: some datasets in the docroot are
-    # symlinks to directories elsewhere. The submit API already refuses these.
-    if os.path.isabs(dataset) or ".." in dataset.split("/"):
-        return None
-    d = os.path.join(cbbuild_dir, dataset)
-    need = ["dataset.json", "exprMatrix.bin", "exprMatrix.json", "meta.tsv"]
-    if all(os.path.isfile(os.path.join(d, f)) for f in need):
-        return d
-    return None
+    """Return the cbBuild output dir for a dataset if it has the files we can
+    read (dataset.json, exprMatrix.bin, exprMatrix.json, meta.tsv), else None.
+    See dePlan.datasetDir."""
+    return dePlan.datasetDir(dataset, cbbuild_dir)
 
 
 def resolveDatasetDir(spec, cbbuild_dir, status=None):
@@ -268,8 +207,10 @@ def resolvePopulation(obs, sel, label):
     return mask
 
 
-def _writeResult(outdir, spec, genes, method, requested, source, n1, n2, t1, t2):
+def _writeResult(outdir, spec, genes, method, requested, source, n1, n2, t1, t2, stamp):
     result = {
+        "resultVersion": dePlan.RESULT_VERSION,   # the code that made it
+        "dataStamp": stamp,         # the dataset files it was made from
         "dataset": spec["dataset"],
         "method": method,           # the test that ran: wilcoxon | ttest
         "requested": requested,     # what was asked for: auto | wilcoxon | ttest
@@ -351,11 +292,11 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
             status=lambda msg: status("running", msg, 1))
 
         # Precomputed totals: a t-test without reading meta.tsv or the matrix
+        stamp = dePlan.dataStamp(cbdir)       # recorded with the result, for reuse
         if requested in ("auto", "ttest"):
             totals = deTotals.Totals.load(cbdir)
-            plan = _totalsPlan(spec, totals)
-            if plan is not None and (requested == "ttest"
-                                     or totals.index["nCells"] >= DE_TOTALS_MIN_CELLS):
+            if totals is not None and dePlan.usesTotals(spec, totals.index):
+                plan = dePlan.totalsPlan(spec, totals.index)
                 status("running", "Testing genes (precomputed group totals)", 4)
                 statsA, statsB = _runFromTotals(spec, totals, plan)
                 import cbExprReader as cer
@@ -365,7 +306,7 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
                 genes = ttest.welch(statsA, statsB, var_names, spec.get("parameters"))
                 _writeResult(outdir, spec, genes, method="ttest", requested=requested,
                              source="totals", n1=statsA[0], n2=statsB[0],
-                             t1=statsA[0], t2=statsB[0])
+                             t1=statsA[0], t2=statsB[0], stamp=stamp)
                 status("done")
                 return 0
         method = "wilcoxon" if requested == "auto" else requested
@@ -409,7 +350,7 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
 
         _writeResult(outdir, spec, genes, method=method, requested=requested,
                      source="matrix", n1=n1, n2=n2,
-                     t1=int(m1.sum()), t2=int(m2.sum()))
+                     t1=int(m1.sum()), t2=int(m2.sum()), stamp=stamp)
 
         status("done")
         return 0

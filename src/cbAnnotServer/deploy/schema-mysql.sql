@@ -126,8 +126,15 @@ CREATE TABLE IF NOT EXISTS `cbDeJobs` (
     created_at       DATETIME NOT NULL,
     started_at       DATETIME,
     finished_at      DATETIME,
+    spec_hash        VARCHAR(64),
+    data_stamp       VARCHAR(512),
+    result_version   VARCHAR(16),
+    reused_from      VARCHAR(32),
+    lane             VARCHAR(8),
     PRIMARY KEY (id),
     UNIQUE (job_id),
     INDEX idx_dejob_state (state, id),
-    INDEX idx_dejob_requester (requester, state)
+    INDEX idx_dejob_requester (requester, state),
+    INDEX idx_dejob_reuse (spec_hash, state),
+    INDEX idx_dejob_lane (state, lane, id)
 ) ENGINE=InnoDB CHARSET=utf8mb4 COLLATE utf8mb4_bin;

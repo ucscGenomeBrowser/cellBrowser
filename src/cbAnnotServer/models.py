@@ -163,6 +163,8 @@ class DeJob(db.Model):
     __table_args__ = (
         db.Index("idx_dejob_state", "state", "id"),
         db.Index("idx_dejob_requester", "requester", "state"),
+        db.Index("idx_dejob_reuse", "spec_hash", "state"),
+        db.Index("idx_dejob_lane", "state", "lane", "id"),
         _MYSQL,
     )
 
@@ -188,3 +190,10 @@ class DeJob(db.Model):
     created_at       = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     started_at       = db.Column(db.DateTime)
     finished_at      = db.Column(db.DateTime)
+    # result reuse (de_submit._reusable): a finished job answers a new one only
+    # if all three match exactly
+    spec_hash        = db.Column(db.String(64))     # dePlan.specHash of the worker spec
+    data_stamp       = db.Column(db.String(512))    # dePlan.dataStamp of the files it read
+    result_version   = db.Column(db.String(16))     # dePlan.RESULT_VERSION of the code that ran it
+    reused_from      = db.Column(db.String(32))     # job_id whose result this row copied
+    lane             = db.Column(db.String(8))      # fast | slow (dePlan.lane); NULL = slow

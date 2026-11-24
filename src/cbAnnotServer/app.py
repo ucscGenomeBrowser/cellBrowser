@@ -110,11 +110,20 @@ def _check_tables(app):
     service account only needs read/write on them), so just check they are
     there and stop with a clear message if not."""
     from sqlalchemy import inspect
-    missing = sorted(set(db.metadata.tables) - set(inspect(db.engine).get_table_names()))
+    insp = inspect(db.engine)
+    missing = sorted(set(db.metadata.tables) - set(insp.get_table_names()))
     if missing:
         raise RuntimeError("database %s is missing tables %s; create them with "
                            "deploy/schema-mysql.sql" % (db.engine.url.database,
                                                         ", ".join(missing)))
+    # a table from an older schema: say which columns, rather than failing on
+    # the first request that uses one
+    for name, table in sorted(db.metadata.tables.items()):
+        have = set(c["name"] for c in insp.get_columns(name))
+        lack = [c.name for c in table.columns if c.name not in have]
+        if lack:
+            raise RuntimeError("table %s.%s is missing columns %s; see the deploy/migrate-*.sql "
+                               "files" % (db.engine.url.database, name, ", ".join(lack)))
 
 
 def _create_all_once(app):
