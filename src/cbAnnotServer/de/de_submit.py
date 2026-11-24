@@ -44,7 +44,10 @@ except ImportError:          # run standalone
 bp = Blueprint("de", __name__)
 
 # only the Wilcoxon kernel exists in Phase 1
-_TEST_TO_METHOD = {"wilcox": "wilcoxon", "wilcoxon": "wilcoxon"}
+# the browser's test names -> runDeJob methods. "auto" lets the worker use the
+# precomputed group totals (a t-test) when the comparison and dataset allow it.
+_TEST_TO_METHOD = {"wilcox": "wilcoxon", "wilcoxon": "wilcoxon",
+                   "ttest": "ttest", "t-test": "ttest", "auto": "auto"}
 
 _FINISHED = ("done", "failed", "canceled")
 
@@ -240,6 +243,10 @@ def _status(jobId):
             "n_pop1": res.get("n_pop1"),
             "n_pop2": res.get("n_pop2"),
             "filters": res.get("filters"),
+            "method": res.get("method"),
+            "requested": res.get("requested"),
+            "source": res.get("source"),
+            "subsampled": res.get("subsampled"),
         }
     return out
 

@@ -50,6 +50,50 @@ the database.
   those stay client-side significance thresholds. The result carries a `filters`
   summary so the downloaded CSV is self-documenting.
 
+- `ttest.py`: Welch's t-test (scanpy's `method="t-test"`) from per-group counts,
+  sums and sums of squares. Those come either from the matrix (any two groups of
+  cells) or from the precomputed totals below. Same gene filters, fold change,
+  means and detection rates as the Wilcoxon kernel. There is no AUC, since that
+  needs every cell's rank.
+- `deTotals.py`: builds and reads the precomputed per-group totals (see below).
+
+## Precomputed group totals (fast t-test)
+
+Most comparisons are one metadata value against another, or against all other
+cells. For those, a t-test only needs each group's per-gene cell count, sum and
+sum of squares, and those can be added up once per dataset:
+
+    deenv/bin/python deTotals.py /usr/local/apache/htdocs-cells-beta/<dataset>
+
+writes `deTotals.bin` and `deTotals.json` next to `exprMatrix.bin`. It covers
+every `enum` field in dataset.json with 2 to 1000 values (`--max-values`), and
+splits the genes over 16 processes (`--procs`). Integer matrices are
+normalize_total + log1p'd first, as the worker does. whole-brain-perturb (6.3M
+cells, 19k genes, 11 fields) takes about 8 minutes and 140 MB. It skips a
+dataset whose totals are up to date; `--force` rebuilds.
+
+`deTotals.json` records the size and mtime of `exprMatrix.bin`,
+`exprMatrix.json` and `meta.tsv`. The worker ignores totals that don't match the
+dataset's current files, so a rebuilt dataset falls back to the matrix until its
+totals are made again.
+
+The test a job runs depends on the method it asks for:
+
+| method | runs |
+|---|---|
+| `auto` (the browser's default) | t-test from the totals if they exist, the comparison qualifies, and the dataset has at least `DE_TOTALS_MIN_CELLS` cells (1,000,000); otherwise Wilcoxon |
+| `ttest` | t-test from the totals if the comparison qualifies, otherwise from the matrix |
+| `wilcoxon` | Wilcoxon, always from the matrix |
+
+A comparison qualifies when both groups are values of the same field, neither
+has a cross-field filter, no value is in both groups, and every value is in the
+totals. Hand-picked cells and custom annotations always use the matrix. A
+t-test from the totals uses all the cells in each group, not a subsample, and
+whole-brain-perturb's two largest clusters take under a second instead of 1.5
+minutes. The result says which test ran (`method`), what was asked for
+(`requested`) and where the numbers came from (`source`: `totals` or `matrix`),
+and the browser tells the user when it switched to the t-test on its own.
+
 ## Where the expression comes from
 
 `runDeJob.py` reads the **cbBuild web output** — the same files the frontend

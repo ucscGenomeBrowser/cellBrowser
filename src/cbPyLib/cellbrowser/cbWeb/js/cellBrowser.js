@@ -15332,7 +15332,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         target: 'A',            // which group a value click assigns to ('A'|'B')
         bMode: 'rest',          // 'rest' | 'pick'; default one-vs-rest
         aField: '', aValues: [], bField: '', bValues: [],   // per-group cross-field filter (multi-value)
-        test: 'wilcox', lfcCut: 1, padjCut: 0.05, minPct: 0.1, subsample: 5000,
+        test: 'auto', lfcCut: 1, padjCut: 0.05, minPct: 0.1, subsample: 5000,
         paramsOpen: false,
         running: false, canceled: false, jobId: null,
         runGen: 0,              // bumped per submit and on dataset change; a poll from an older run stops
@@ -15668,20 +15668,24 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         h.push(deGroupCardHtml("B"));
 
         // test settings (collapsed by default)
-        var sum = gDe.test+" &middot; |lfc|&ge;"+gDe.lfcCut+" &middot; p<"+gDe.padjCut;
+        var testName = {auto:"automatic", wilcox:"wilcox", ttest:"t-test"}[gDe.test] || gDe.test;
+        var sum = testName+" &middot; |lfc|&ge;"+gDe.lfcCut+" &middot; p<"+gDe.padjCut;
         h.push("<div class='tpDeCard tpDeSettings'>");
         h.push("<div class='tpDeSettingsHead' id='tpDeSettingsHead'><b>Test settings</b><span class='tpDeSummary'>"+sum+"</span></div>");
         if (gDe.paramsOpen) {
             h.push("<div class='tpDeSettingsBody'>");
-            // Wilcoxon rank-sum is the only implemented test (see de/wilcoxon_np.py
-            // and runDeJob METHODS); don't offer tests that would fail on submit.
+            // the tests runDeJob knows (METHODS, plus "auto"); see de/README.md
             h.push(deSetRow("Test","<select id='tpDeTest'>"+
-                deOpt("wilcox","Wilcoxon rank-sum",gDe.test)+"</select>"));
+                deOpt("auto","Automatic",gDe.test)+
+                deOpt("wilcox","Wilcoxon rank-sum",gDe.test)+
+                deOpt("ttest","t-test (Welch)",gDe.test)+"</select>"));
             h.push(deSetRow("Min. log₂ fold change","<input id='tpDeLfc' type='number' step='0.1' value='"+gDe.lfcCut+"'>"));
             h.push(deSetRow("Adjusted p cutoff","<input id='tpDePadj' type='number' step='0.01' value='"+gDe.padjCut+"'>"));
             h.push(deSetRow("Min. fraction expressing","<input id='tpDeMinPct' type='number' step='0.05' value='"+gDe.minPct+"'>"));
             h.push(deSetRow("Subsample per group","<input id='tpDeSub' type='number' step='500' value='"+gDe.subsample+"'>"));
-            h.push("<div class='tpDeFoot'>Benjamini-Hochberg correction across all tested genes.</div>");
+            h.push("<div class='tpDeFoot'>Automatic uses a t-test on very large datasets when both groups are "+
+                   "values of one field, which takes seconds. Otherwise it uses Wilcoxon. "+
+                   "Benjamini-Hochberg correction across all tested genes.</div>");
             h.push("</div>");
         }
         h.push("</div>");
@@ -16109,13 +16113,22 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         });
     }
 
+    function deTestRan(result, asked) {
+        // the test the backend actually ran ("auto" resolves to one of these)
+        if (result && result.method==="ttest") return "ttest";
+        if (result && result.method==="wilcoxon") return "wilcox";
+        return (asked==="ttest") ? "ttest" : "wilcox";
+    }
+
     function deOnResults(result, spec) {
         // snapshot the thresholds at run time so the pop-up can re-filter without a re-run
         gDe.results = {
             genes: deCleanGenes(result.genes), nA: deNum(result.nA, 0), nB: deNum(result.nB, 0),
             aLabel: deComparisonTitle().split("  vs  ")[0],
             bLabel: (gDe.bMode==='rest') ? "All other cells" : deComparisonTitle().split("  vs  ")[1],
-            lfcCut: spec.lfcCut, padjCut: spec.padjCut, minPct: spec.minPct, test: spec.test,
+            lfcCut: spec.lfcCut, padjCut: spec.padjCut, minPct: spec.minPct,
+            test: deTestRan(result, spec.test),
+            requested: String(result.requested||spec.test||""), source: String(result.source||""),
             filters: result.filters,   // the gene filters the backend actually applied
             spec: spec                 // the recipe, so the pop-up can Save this comparison
         };
@@ -16184,7 +16197,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                     // next to the round trip
                     if (st.status==="done") {
                         gDe.jobId=null; deForgetJob(jobId);
-                        onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed});
+                        onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed,
+                                method:st.result.method, requested:st.result.requested, source:st.result.source});
                     }
                     else if (st.status==="failed" || st.status==="canceled") {
                         gDe.jobId=null; deForgetJob(jobId); onErr(st.error||st.status);
@@ -16267,7 +16281,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 gDe.results={ genes:deCleanGenes(result.genes), nA:deNum(result.nA, 0), nB:deNum(result.nB, 0),
                     aLabel:String(it.aLabel||"A"), bLabel:String(it.bLabel||"B"),
                     lfcCut:deNum(it.lfcCut, 1), padjCut:deNum(it.padjCut, 0.05),
-                    minPct:deNum(it.minPct, 0.1), test:String(it.test||"wilcox"),
+                    minPct:deNum(it.minPct, 0.1), test:deTestRan(result, it.test),
+                    requested:String(result.requested||it.test||""), source:String(result.source||""),
                     filters:result.filters, spec:it.spec||null };
                 gDe.selectedGene=null; gDe.geneFilter=''; gDe.side='all'; gDe.sortKey='auc'; gDe.sortDir=-1;
                 deRenderBody();
@@ -16406,6 +16421,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
 
     function deShowResults() {
         deCloseResults();
+        // a t-test has no AUC; sort those results by adjusted p instead
+        if (gDe.results && gDe.results.test==="ttest" && gDe.sortKey==="auc") { gDe.sortKey="padj"; gDe.sortDir=1; }
         var div=document.createElement("div"); div.id="tpDeResults";
         document.body.appendChild(div);
         deRenderResults();
@@ -16590,6 +16607,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 if (!gDe.results) return;
                 gDe.results.genes=deCleanGenes(result.genes);
                 gDe.results.nA=deNum(result.nA, 0); gDe.results.nB=deNum(result.nB, 0);
+                gDe.results.test=deTestRan(result, spec.test);
+                gDe.results.requested=String(result.requested||""); gDe.results.source=String(result.source||"");
                 gDe.results.cached=false;
                 if ($("#tpDeResults").length) deRenderResults();
             },
@@ -16639,7 +16658,12 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var upB=sig.length-upA;
         var h=[];
         h.push("<div class='tpDeResHead'>");
-        h.push("<span class='tpDeResSub'>"+sig.length+" significant &middot; "+upA+" up in A, "+upB+" up in B &middot; n="+deFmt(res.nA)+"/"+deFmt(res.nB)+"</span>");
+        h.push("<span class='tpDeResSub'>"+sig.length+" significant &middot; "+upA+" up in A, "+upB+" up in B &middot; n="+deFmt(res.nA)+"/"+deFmt(res.nB)+
+               " &middot; "+(res.test==="ttest" ? "t-test" : "Wilcoxon")+"</span>");
+        if (res.source==="totals" && res.requested==="auto")
+            h.push("<div class='tpDeResNote'>This dataset is large, so these results use a t-test from saved "+
+                   "per-group totals over all cells, which takes seconds. To get a Wilcoxon test instead, choose it under "+
+                   "Test settings and run the comparison again. That reads the whole matrix and takes a few minutes.</div>");
         h.push("</div>");
 
         if (sig.length===0) {
