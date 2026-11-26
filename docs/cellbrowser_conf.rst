@@ -486,11 +486,40 @@ Genome Browser Integration
    URL to a UCSC track hub with BAM file reads and expression values, or a full link
    to a UCSC Genome Browser session. When set, "genome" links appear next to gene symbols
    in the marker gene pop-up and clicking them opens the Genome Browser centered on
-   that gene.
+   that gene. The dataset information page shows the line "Genome browser tracks: Open on
+   UCSC Genome Browser | Open in IGV", and the toolbar gets the buttons "Genome Browser"
+   and "IGV". "Open in IGV" reads the hub.txt, collects the bigWig, bigBed, BAM and VCF
+   files of the ``ucscDb`` assembly and sends them to IGV Desktop on the user's
+   computer, which must be running (it listens on port 60151). If IGV cannot be reached,
+   a dialog explains how to start it and lists the file URLs for loading by hand.
+
+   The hub.txt path can be relative to the dataset directory, e.g. ``hub/hub.txt`` or,
+   in a dataset of a collection, ``../hub/hub.txt``. It is always given to the Genome
+   Browser as a full URL on the server that serves the dataset. Use this instead of a
+   hand-written Genome Browser link in ``other_url`` of ``desc.conf``.
+
+   For a relative path, ``cbBuild`` checks the hub: it stops with an error if the hub.txt
+   exists neither in the input nor in the output directory. It reads the hub.txt,
+   genomes.txt, trackDb files and includes, and copies the hub.txt and every file they
+   refer to (bigDataUrl and its .bai/.tbi index, html, description pages, ...) into the
+   output directory, at the same relative path, when the file is missing there or older
+   than the input file. Other files in the hub directory are not copied. A hub directory
+   in the output that is a symlink to the input directory is left alone. A value without
+   a slash is the name of a native track on genome.ucsc.edu (e.g. ``tabulaMuris``) and is
+   not checked.
 
    ::
 
+      hubUrl = "hub/hub.txt"
       hubUrl = "http://cells.ucsc.edu/cortex-dev/hub/hub.txt"
+
+``ucscDb``
+   UCSC assembly name of the track hub files, e.g. ``hg38``, ``hg19``, ``mm10``.
+   Required with ``hubUrl``.
+
+   ::
+
+      ucscDb = "hg38"
 
 
 Split-Screen Startup
