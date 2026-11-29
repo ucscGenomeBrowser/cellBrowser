@@ -4074,6 +4074,14 @@ var cellbrowser = function() {
         return (v === "on" || v === "true" || v === "1" || v === "yes");
     }
 
+    function deAvailable() {
+        /* DE is on for this site and the open dataset has a gene matrix. ATAC
+         * datasets index peaks, not genes, and the server refuses them. */
+        if (!cbDeEnabled())
+            return false;
+        return !(db && db.conf && db.isAtacMode());
+    }
+
     function cbApiUrl(path) {
         /* build a full URL to an auth/annotation API endpoint */
         var base = (window.cbAnnotApiBase || "");
@@ -6353,6 +6361,8 @@ var cellbrowser = function() {
         }
 
        buildLeftSidebar();
+       // the menu bar is built once per page; show its DE item per dataset
+       $('#tpDeMenu').parent().toggle(deAvailable());
        buildToolBar(db.conf.coords, db.conf, metaBarWidth+metaBarMargin, menuBarHeight);
        buildSelectActions();
 
@@ -12423,7 +12433,7 @@ var cellbrowser = function() {
         htmls.push("<div style='margin-bottom:8px'><b>Annotations</b></div>");
         htmls.push("<button id='tpToolsNameSel' style='width:100%;margin-bottom:6px'>Name Selection</button>");
         htmls.push("<button id='tpToolsCustomAnnot' style='width:100%'>Manage Custom Annotations</button>");
-        if (cbDeEnabled()) {
+        if (deAvailable()) {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
         }
@@ -15793,7 +15803,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     // ---- open / close --------------------------------------------------
 
     function deOpen() {
-        if (!db || !db.conf) return;
+        if (!db || !db.conf || !deAvailable()) return;
         // Group by whatever categorical field the legend is currently showing, so
         // assignment always matches what the user sees (datasets often color by a
         // clustering field that isn't conf.labelField, e.g. "leiden_1.5 names").
