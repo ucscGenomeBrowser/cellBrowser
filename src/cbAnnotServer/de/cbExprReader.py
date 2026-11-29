@@ -88,6 +88,13 @@ class CbExprReader:
         # genes; cbData.js skips them and so do we.
         self.geneKeys = [k for k in self.offsets  # var order == matrix order
                          if not k.startswith("_")]
+        # ATAC datasets index peaks by chromosome ("chr1": [[start, end,
+        # offset, length], ...]), not genes; there is nothing gene-level to test.
+        if self.conf.get("atacSearch") or (
+                self.geneKeys and isinstance(self.offsets[self.geneKeys[0]][0], list)):
+            raise ValueError(
+                "This dataset's matrix holds ATAC-seq peaks, not genes. "
+                "Differential expression works on gene expression matrices only.")
         # display symbol: the part after "|" (cbBuild's "geneId|symbol"), else the key
         self.geneSyms = [k.split("|", 1)[1] if "|" in k else k
                          for k in self.geneKeys]

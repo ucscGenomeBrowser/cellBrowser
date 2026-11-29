@@ -270,8 +270,11 @@ def datasetsUnder(root, minCells):
             continue
         try:
             with open(os.path.join(d, "dataset.json")) as fh:
-                n = int(json.load(fh).get("sampleCount") or 0)
+                conf = json.load(fh)
+            n = int(conf.get("sampleCount") or 0)
         except (OSError, ValueError):
+            continue
+        if conf.get("atacSearch"):           # peaks, not genes: DE refuses these
             continue
         if n >= minCells:
             out.append((n, d))
