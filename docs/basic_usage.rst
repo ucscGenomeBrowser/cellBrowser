@@ -13,7 +13,7 @@ produce output than can be fed directly into ``cbBuild``.
 The utilities ``cbSeurat`` and ``cbScanpy`` run a very basic single-cell pipeline on your expression
 matrix and will output all the files needed to create a cell browser visualization. 
 The ``cbImport*`` (``cbImportCellranger``, ``cbImportScanpy``, etc.) tools convert files
-produced by Cellranger, Seurat, and Scanpy into a set of files that you can create a Cell
+produced by Cellranger, Loupe Browser, Seurat, and Scanpy into a set of files that you can create a Cell
 Browser visualization from. Both the pipeline and import tools are covered in more detail
 under their respective sections (With Scanpy, With Seurat, and With Cellranger).
 There is also a collection of small tools (``cbTool``) to combine cell annotation files

@@ -72,6 +72,9 @@ a name for the output directory. You can use the ``-n`` option to change the dat
 name in the cell browser; if it is not specified, it will default to the output
 directory name.
 
+``cbImportScanpy`` also accepts ``.loom`` files and 10x Loupe Browser ``.cloupe`` files
+as input, see :doc:`cellranger` for the details on ``.cloupe`` files.
+
 The output of ``cbImportScanpy`` will be formatted so that you can immediately
 build a cell browser from it. Go into the pbmc3kImportScanpy directory and run
 ``cbBuild`` to create the cell browser output files::

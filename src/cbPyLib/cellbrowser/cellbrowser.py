@@ -5736,13 +5736,13 @@ def saveMarkers(adata, markerField, nb_marker, fname):
 
 def exportScanpySpatial(adata, outDir, configData, coordDescs):
     """ Export Scanpy image to JPEG files in outDir and add arguments to configData """
-    from scanpy.plotting._tools.scatterplots import _check_spatial_data, _check_img, _empty, _check_spot_size, \
-        _check_scale_factor, _check_crop_coord, _check_na_color
-
-
     if not ("spatial" in adata.obsm and "spatial" in adata.uns):
         logging.debug("No 'spatial' key found in adata.obsm")
         return configData, coordDescs
+
+    # import only here: these private functions do not exist in older scanpy versions
+    from scanpy.plotting._tools.scatterplots import _check_spatial_data, _check_img, _empty, _check_spot_size, \
+        _check_scale_factor, _check_crop_coord, _check_na_color
 
     import pandas as pd
     coordDf=pd.DataFrame(adata.obsm["spatial"],index=adata.obs.index)
@@ -6912,6 +6912,135 @@ def adataStringFix(adata):
         adata.var["gene_ids"] = adata.var["gene_ids"].str.decode("utf-8")
     return adata
 
+def readCloupe(fname, featureType="Gene Expression"):
+    """ read a 10x Loupe Browser .cloupe file and return an AnnData object.
+    The format is not documented. It starts with a JSON header that points to a gzipped JSON index.
+    The index lists blocks (byte ranges) for the matrix, the projections and the clusterings. A block is
+    uncompressed (CompressionType 0), gzip (1) or BGZF (2, read with gzip, too).
+    Exports: the matrix (only the features of featureType), all projections into obsm, all clusterings
+    (Cell Ranger's and the categories made in Loupe Browser) into obs.
+    ad.uns["cloupeClusterField"] is the clustering to use for markers and labels: the last one
+    that was not made by Cell Ranger, or else the graph-based clustering.
+    """
+    import gzip, json
+    import numpy as np
+    import pandas as pd
+    import scipy.sparse
+    import anndata
+
+    ifh = open(fname, "rb")
+    header = json.loads(ifh.read(4096).split(b"\0")[0])
+    logging.info("Reading .cloupe file %s, format version %s" % (fname, header.get("version")))
+
+    def readBlock(block):
+        ifh.seek(block["Start"])
+        data = ifh.read(block["End"]-block["Start"])
+        if block["CompressionType"]==0:
+            return data
+        if block["CompressionType"] in [1,2]:
+            return gzip.decompress(data)
+        errAbort("%s: unknown compression type %s" % (fname, block["CompressionType"]))
+
+    def readArr(block, dtypes):
+        " read numeric array, dtypes is a dict byteWidth -> numpy dtype, the width is size/ArraySize "
+        data = readBlock(block)
+        width = len(data) // block["ArraySize"]
+        return np.frombuffer(data, dtype=dtypes[width])
+
+    def readStrings(block):
+        " fixed-width, zero-padded strings "
+        data = readBlock(block)
+        w = block["ArrayWidth"]
+        return [data[i:i+w].rstrip(b"\0").decode("utf8") for i in range(0, len(data), w)]
+
+    def readJson(block):
+        return json.loads(readBlock(block))
+
+    index = readJson(header["indexBlock"])
+
+    mats = index["Matrices"]
+    if len(mats)!=1:
+        logging.warn("%s has %d matrices, using only the first one" % (fname, len(mats)))
+    mat = mats[0]
+    barcodes = readStrings(mat["Barcodes"])
+    featIds = readStrings(mat["FeatureIds"])
+    featNames = readStrings(mat["FeatureNames"])
+    cellCount, featCount = len(barcodes), len(featIds)
+    logging.info("Matrix: %d cells, %d features" % (cellCount, featCount))
+
+    # CSC: one column per cell
+    intTypes = {4:"<u4", 8:"<u8"}
+    ptrs = readArr(mat["CSCPointers"], intTypes).astype(np.int64)
+    idx = readArr(mat["CSCIndices"], intTypes).astype(np.int32)
+    vals = readArr(mat["CSCValues"], {4:"<f4", 8:"<f8"})
+    # Cell Ranger stores the UMI counts as floats: write them as integers, the .mtx is smaller
+    if np.array_equal(vals, np.round(vals)) and vals.max() < 2**31:
+        vals = vals.astype(np.int32)
+    else:
+        vals = vals.astype(np.float32)
+    X = scipy.sparse.csr_matrix((vals, idx, ptrs), shape=(cellCount, featCount))
+    del vals, idx
+
+    # feature types, e.g. Gene Expression, Peaks, Motifs. The features of type i are at
+    # typeIndices[offsets[i]:offsets[i+1]]
+    if "FeatureTypeOffsets" in mat and mat["FeatureTypeOffsets"] is not None:
+        typeInfo = readJson(mat["FeatureTypeOffsets"])
+        labels, offsets = typeInfo["labels"], typeInfo["offsets"]+[featCount]
+        typeIndices = readArr(mat["FeatureTypeIndices"], intTypes).astype(np.int64)
+        logging.info("Feature types: %s" % ", ".join(["%s (%d)" % (l, offsets[i+1]-offsets[i]) for i, l in enumerate(labels)]))
+        if featureType not in labels:
+            errAbort("%s: no features of type '%s', types are: %s" % (fname, featureType, labels))
+        i = labels.index(featureType)
+        keep = np.sort(typeIndices[offsets[i]:offsets[i+1]])
+        if len(keep)!=featCount:
+            logging.info("Keeping only the %d features of type '%s'" % (len(keep), featureType))
+            X = X[:, keep]
+            featIds = [featIds[k] for k in keep]
+            featNames = [featNames[k] for k in keep]
+
+    var = pd.DataFrame({"gene_ids":featIds}, index=featNames)
+    ad = anndata.AnnData(X=X, obs=pd.DataFrame(index=barcodes), var=var)
+    ad.var_names_make_unique()
+
+    for proj in index.get("Projections") or []:
+        dims = proj["Dims"]
+        coords = readArr(proj["Matrix"], {4:"<f4", 8:"<f8"}).reshape(dims).T
+        if coords.shape[0]!=cellCount:
+            logging.warn("Projection %s has %d cells, not %d, skipping it" % (proj["Name"], coords.shape[0], cellCount))
+            continue
+        ad.obsm["X_"+proj["Name"]] = np.array(coords)
+        logging.info("Projection: %s" % proj["Name"])
+
+    clusterField = None
+    for clust in index.get("Clusterings") or []:
+        name = clust["Name"]
+        meta = readJson(clust["Metadata"])
+        groups = meta["groups"]
+        assign = readArr(clust["Assignments"], {2:"<i2", 4:"<i4", 8:"<i8"}).astype(np.int64)
+        if len(assign)!=cellCount:
+            logging.warn("Clustering %s has %d cells, not %d, skipping it" % (name, len(assign), cellCount))
+            continue
+        # negative values = cell not assigned
+        labelArr = np.array(groups+["unassigned"], dtype=object)
+        assign[assign<0] = len(groups)
+        ad.obs[name] = pd.Categorical(labelArr[assign])
+        logging.info("Clustering: %s, %d groups, e.g. %s" % (name, len(groups), ", ".join(groups[:3])))
+        # Cell Ranger names its clusterings like "Graph-based", "K-means (K=2)", "GEX Graph-based"
+        isCellranger = name.split()[-1]=="Graph-based" or "K-means" in name
+        if not isCellranger:
+            clusterField = name
+        elif clusterField is None and name.endswith("Graph-based") and not name.startswith("ATAC"):
+            clusterField = name
+
+    if clusterField is None and len(ad.obs.columns)!=0:
+        clusterField = ad.obs.columns[0]
+    if clusterField is not None:
+        ad.uns["cloupeClusterField"] = clusterField
+        logging.info("Default cluster field: %s" % clusterField)
+
+    ifh.close()
+    return ad
+
 def readMatrixAnndata(matrixFname, samplesOnRows=False, genome="hg38", reqCoords=False):
     """ read an expression matrix and return an adata object. Supports .mtx.h5 and .tsv (not .tsv.gz)
     If reqCoords is True, will try to find and convert dim. reduc. coordinates in a file (loom).
@@ -6927,6 +7056,9 @@ def readMatrixAnndata(matrixFname, samplesOnRows=False, genome="hg38", reqCoords
 
     elif matrixFname.endswith(".loom"):
         adata = importLoom(matrixFname, reqCoords=reqCoords)
+
+    elif matrixFname.endswith(".cloupe"):
+        adata = readCloupe(matrixFname)
 
     elif isMtx(matrixFname):
         import pandas as pd

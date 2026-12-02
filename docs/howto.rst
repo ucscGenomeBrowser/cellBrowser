@@ -129,6 +129,21 @@ Or, if you don't have a webserver already, start the built-in one:
 You should now be able to access your cell browser from the web or your local computer.
 
 
+How to create a cell browser from a 10x Loupe Browser .cloupe file
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``cbImportScanpy`` can read ``.cloupe`` files, the format of the 10x Loupe Browser. This
+exports the gene expression matrix, the t-SNE and UMAP projections and all clusterings,
+including the cell categories that you made in Loupe Browser::
+
+  cbImportScanpy -i myAnalysis.cloupe -o loupe-import -n my-dataset
+  cd loupe-import
+  cbBuild -o ~/public_html/cb
+
+The last category made in Loupe Browser is the default annotation. For Multiome files,
+only the gene expression features are exported. See :doc:`cellranger` for more details.
+
+
 How to convert a Scanpy object within Python
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
