@@ -3433,10 +3433,6 @@ function MaxPlot(div, top, left, width, height, args) {
             drawBackground(self.ctx, self.background);
         }
 
-        // if the labels are not shown, fattening should not be active
-        if (self.fatIdx && !self.doDrawLabels)
-            self.fatIdx = null;
-
         if (!self.usesWebGL() && radius===0) {
             count = drawPixels(self.ctx, self.canvas.width, self.canvas.height, coords,
                 colArr, pal, alpha, self.selCells, self.fatIdx);
@@ -4719,6 +4715,10 @@ function MaxPlot(div, top, left, width, height, args) {
     this.setShowLabels = function(trueOrFalse) {
         /* this is separate from setLabelField, so you can switch it off and on quickly */
         self.doDrawLabels = trueOrFalse;
+        // a label that is hidden cannot be hovered: end its fattening. Hovering the legend fattens a
+        // cluster also when the labels are hidden.
+        if (!trueOrFalse)
+            self.fatIdx = null;
     }
         
     this.setLabelField = function(fieldName) {

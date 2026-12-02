@@ -2649,6 +2649,7 @@ var cellbrowser = function() {
         bar.innerHTML =
             '<button title="Hide selected cells" id="tpHideSel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Hide selected</button>' +
             '<button title="Hide all unselected cells" id="tpOnlySel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Only show selected</button>' +
+            '<button title="Give the selected cells a name, saved as a custom annotation field (same as Edit &gt; Name selection)" id="tpAnnotSel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Annotate selected</button>' +
             '<button title="Show all cells that were hidden before" id="tpShowAll" type="button" class="gradientBackground ui-button ui-widget ui-corner-all" data-placement="bottom">Show all</button>';
         document.body.appendChild(bar);
         // Position bar centered over the canvas, just below the toolbar
@@ -2660,6 +2661,7 @@ var cellbrowser = function() {
         bar.style.transform = 'translateX(-50%)';
         getById('tpHideSel').addEventListener('click', onHideSelClick);
         getById('tpOnlySel').addEventListener('click', onOnlySelClick);
+        getById('tpAnnotSel').addEventListener('click', onSelectNameClick);
         getById('tpShowAll').addEventListener('click', onShowAllClick);
     }
 
@@ -3102,25 +3104,29 @@ var cellbrowser = function() {
         }
     }
 
+    function addEmptyAnnotField(fieldLabel) {
+        /* create a custom annotation field where all cells are "No annotation", return its metaInfo */
+        let cellCount = db.conf.sampleCount;
+        var metaInfo = {
+            name: generateCustomFieldName(),
+            label: fieldLabel,
+            type: "enum",
+            arr : Array.from(new Uint8Array(cellCount)), // cannot JSON-serialize Typed Arrays
+            ui : {
+                shortLabels : ["No annotation"]
+            },
+            valCounts : [ ["No annotation", cellCount]]
+        };
+        db.addCustomMetaField(metaInfo);
+        rebuildMetaPanel();
+        activateTab("meta");
+        return metaInfo;
+    }
+
     function addNewAnnotation(fieldLabel, newMetaValue, cellIds) {
         var metaInfo = findCustomFieldByLabel(fieldLabel);
-        let cellCount = db.conf.sampleCount;
-        if (!metaInfo) {
-            var fieldName = generateCustomFieldName();
-            metaInfo = {
-                name: fieldName,
-                label: fieldLabel,
-                type: "enum",
-                arr : Array.from(new Uint8Array(cellCount)), // cannot JSON-serialize Typed Arrays
-                ui : {
-                    shortLabels : ["No annotation"]
-                },
-                valCounts : [ ["No annotation", cellCount]]
-            };
-            db.addCustomMetaField(metaInfo);
-            rebuildMetaPanel();
-            activateTab("meta");
-        }
+        if (!metaInfo)
+            metaInfo = addEmptyAnnotField(fieldLabel);
 
         metaInfo.ui.shortLabels.push( newMetaValue );
         let newValIdx = metaInfo.valCounts.length;
@@ -3137,8 +3143,8 @@ var cellbrowser = function() {
         return metaInfo.name;
     }
 
-    function onSelectNameClick() {
-        /* Edit > Name selection */
+    function onSelectNameClick(preselectNew) {
+        /* Edit > Name selection. preselectNew===true: choose "New field..." in the field dropdown */
         if (renderer.getSelection().length === 0) {
             alert("No "+gSampleDesc+"s are selected. Please select "+gSampleDesc+"s before annotating.");
             return;
@@ -3147,28 +3153,42 @@ var cellbrowser = function() {
         let htmls = [];
         htmls.push('<p>There are '+renderer.getSelection().length+' '+gSampleDesc+' in the current selection.</p>');
 
+        // the field: one of the existing custom fields, or a new one. Without any custom fields yet, a new one.
         var existingLabels = getCustomFields().map(function(f) { return f.label; });
-        var defaultLabel = existingLabels.length > 0 ? existingLabels[0] : "My custom annotations";
+        var isNew = (preselectNew===true || existingLabels.length===0);
         htmls.push('<p><b>Annotation field</b>:<br>');
-        htmls.push('<input class="tpDialogInput" id="tpFieldLabel" type="text" list="tpFieldLabelList" value="'+defaultLabel+'">');
-        htmls.push('<datalist id="tpFieldLabelList">');
-        existingLabels.forEach(function(lbl) { htmls.push('<option value="'+lbl+'">'); });
-        htmls.push('</datalist></p>');
+        htmls.push('<select class="tpDialogInput" id="tpFieldSel">');
+        existingLabels.forEach(function(lbl, i) {
+            var selStr = (!isNew && i===0) ? " selected" : "";
+            htmls.push('<option value="'+htmlEscape(lbl)+'"'+selStr+'>'+htmlEscape(lbl)+'</option>');
+        });
+        htmls.push('<option value="" id="tpFieldSelNew"'+(isNew ? " selected" : "")+'>New field...</option>');
+        htmls.push('</select>');
+        var newName = (existingLabels.indexOf("My custom annotations")===-1) ? "My custom annotations" : "";
+        htmls.push('<span id="tpFieldNewBox"'+(isNew ? '' : ' style="display:none"')+'>');
+        htmls.push(' Name of the new field: <input class="tpDialogInput" id="tpFieldLabel" type="text" value="'+newName+'">');
+        htmls.push('</span></p>');
         htmls.push('<p><b>Annotate selected cells as:</b><br>');
         htmls.push('<input class="tpDialogInput" id="tpMetaVal" type="text"></p>');
 
         var dlgHeight = 400;
         var dlgWidth = 800;
         var buttons = [
-        {text:"Manage Annotations...", click: function() {
+        {text:"Manage Custom Annotations...", click: function() {
                 $( this ).dialog( "close" );
                 onCustomAnnotationsManagerClick();
             }
         },
         {text:"OK", click: function() {
-                let fieldLabel = $('#tpFieldLabel').val();
-                if (fieldLabel==="")
-                    fieldLabel = "My custom annotations";
+                let fieldLabel = $('#tpFieldSel').val();
+                if (fieldLabel==="") { // "New field..."
+                    fieldLabel = $('#tpFieldLabel').val().trim();
+                    if (fieldLabel==="") {
+                        alert("Please enter a name for the new annotation field.");
+                        $('#tpFieldLabel').focus();
+                        return;
+                    }
+                }
                 let newMetaValue = $("#tpMetaVal").val();
                 if (newMetaValue==="")
                     return;
@@ -3178,7 +3198,16 @@ var cellbrowser = function() {
             }
         }];
         showDialogBox(htmls, title, {showClose:true, height:dlgHeight, width:dlgWidth, buttons:buttons});
-        $("#tpMetaVal").focus();
+        $('#tpFieldSel').on("change", function() {
+            var isNewField = ($(this).val()==="");
+            $('#tpFieldNewBox').toggle(isNewField);
+            if (isNewField)
+                $('#tpFieldLabel').focus().select();
+        });
+        if (isNew && newName==="")
+            $("#tpFieldLabel").focus();
+        else
+            $("#tpMetaVal").focus();
         return true;
     }
 
@@ -3719,7 +3748,7 @@ var cellbrowser = function() {
     function onExportAnnotationsClick() {
         var fields = getCustomFields();
         if (fields.length === 0) {
-            alert("No custom annotations to export. Create some first using Edit > Name selection.");
+            alert("No custom annotations to export. Select cells and click Annotate selected to create some.");
             return;
         }
         var lines = [];
@@ -3743,7 +3772,7 @@ var cellbrowser = function() {
         var container = $('#tpAnnotMgrTable');
         container.empty();
         if (fields.length === 0) {
-            container.html('<p style="color:#888;margin:8px 0">No custom annotation fields. Use <b>Edit &gt; Name selection</b> to create one.</p>');
+            container.html('<p style="color:#888;margin:8px 0">No custom annotation fields. Select cells and click <b>Annotate selected</b>, or use <b>Add annotation field</b> above.</p>');
             return;
         }
         var htmls = [];
@@ -3890,7 +3919,7 @@ var cellbrowser = function() {
 
     function onCustomAnnotationsManagerClick() {
         var htmls = [];
-        // the format that importAnnotationsFromParsed() reads and onExportAnnotationsClick() writes.
+        // the format that parseAnnotationFile() reads and onExportAnnotationsClick() writes.
         // No apostrophes: the text goes into a single-quoted title attribute.
         var importHelp = "<b>File format</b>: a tab-separated or comma-separated text file (.tsv, .csv or .txt). " +
             "The first line is the header: the first column must be called <b>cell_index</b>, every further " +
@@ -3899,7 +3928,8 @@ var cellbrowser = function() {
             "starting at 0, in the order of the cells in the dataset files, followed by the values of the " +
             "fields for this cell. Cells that are not in the file, or with an empty value, get the " +
             "value <i>No annotation</i>.<br>" +
-            "A field with the same name as an existing custom annotation field replaces it.<br>" +
+            "If a field has the same name as one of your custom annotation fields, you can choose to import it " +
+            "as a new field or to replace yours.<br>" +
             "Example:<br><tt>cell_index&nbsp;&nbsp;myClusters<br>0&nbsp;&nbsp;T cells<br>1&nbsp;&nbsp;B cells</tt><br>" +
             "<i>Export to file</i> writes this format, so an exported file can be imported again.";
         htmls.push('<div style="margin-bottom:6px">');
@@ -3928,6 +3958,16 @@ var cellbrowser = function() {
             htmls.push('</div>');
         }
 
+        htmls.push('<div style="margin-bottom:12px">');
+        htmls.push('<button id="tpAnnotAddBtn">Add annotation field</button>');
+        htmlAddInfoIcon(htmls, "Creates a new field. If cells are selected, opens the dialog to annotate them in the " +
+            "new field. Otherwise all cells have the value <i>No annotation</i> in the new field, select cells and " +
+            "use <i>Annotate selected</i> to give them a value.", "bottom");
+        htmls.push('<span id="tpAnnotAddBox" style="display:none"> Name: ');
+        htmls.push('<input type="text" class="tpDialogInput" id="tpAnnotAddName" style="width:180px"> ');
+        htmls.push('<button id="tpAnnotAddOk">Add</button></span>');
+        htmls.push('</div>');
+
         htmls.push('<div id="tpAnnotMgrTable"></div>');
 
         var buttons = [
@@ -3943,6 +3983,33 @@ var cellbrowser = function() {
         buildAnnotMgrTable();
         activateTooltip("#tpDialog .hasTooltip");
 
+        $('#tpAnnotAddBtn').click(function() {
+            if (renderer.hasSelected()) {
+                // annotate the selected cells right away, in a new field
+                $("#tpDialog").dialog("close");
+                onSelectNameClick(true);
+                return;
+            }
+            $('#tpAnnotAddBox').show();
+            $('#tpAnnotAddName').focus();
+        });
+        function addFieldFromBox() {
+            var label = $('#tpAnnotAddName').val().trim();
+            if (label==="")
+                return;
+            if (findCustomFieldByLabel(label)) {
+                alert("There is already a custom annotation field called '"+label+"'.");
+                return;
+            }
+            addEmptyAnnotField(label);
+            saveCustomFieldsToStorage();
+            $('#tpAnnotAddName').val("");
+            $('#tpAnnotAddBox').hide();
+            buildAnnotMgrTable();
+        }
+        $('#tpAnnotAddOk').click(addFieldFromBox);
+        $('#tpAnnotAddName').on("keydown", function(ev) { if (ev.key==="Enter") addFieldFromBox(); });
+
         // sharing controls exist only when the login feature is on (see the
         // matching cbLoginEnabled() guard where they are rendered above).
         if (cbLoginEnabled()) {
@@ -3951,7 +4018,9 @@ var cellbrowser = function() {
                 $('#tpAnnotShareBtn').click(onShareAnnotationsClick);
             } else {
                 $('#tpAnnotShareBtn').prop('disabled', true);
-                $('#tpAnnotShareHint').text("Sign in to create a shareable link.");
+                $('#tpAnnotShareHint').html('<a href="#" id="tpAnnotSignIn" style="color:#337ab7;text-decoration:underline">Sign in</a> to create a shareable link.');
+                // the account dialog replaces this one (both are #tpDialog)
+                $('#tpAnnotSignIn').click(function(ev) { ev.preventDefault(); showLoginDialog("signin"); });
             }
             $('#tpAnnotLoadBtn').click(function() {
                 var raw = $('#tpAnnotLoadToken').val().trim();
@@ -3975,13 +4044,14 @@ var cellbrowser = function() {
         $('#tpAnnotImportBtn').click(function() { $('#tpAnnotImportFile').click(); });
         $('#tpAnnotImportFile').change(function() {
             var file = this.files[0];
+            this.value = ""; // so that choosing the same file again triggers a change
             if (!file) return;
             Papa.parse(file, {
                 skipEmptyLines: true,
                 complete: function(results) {
-                    var err = importAnnotationsFromParsed(results.data);
-                    if (err) { alert(err); return; }
-                    buildAnnotMgrTable();
+                    var parsed = parseAnnotationFile(results.data);
+                    if (parsed.error) { alert(parsed.error); return; }
+                    showImportChoiceDialog(parsed.fields, file.name);
                 },
                 error: function(err) { alert("Could not parse file: " + err.message); }
             });
@@ -4572,20 +4642,22 @@ var cellbrowser = function() {
         });
     }
 
-    function importAnnotationsFromParsed(rows) {
+    function parseAnnotationFile(rows) {
+        /* parse the rows of an annotation file (see onExportAnnotationsClick) into a list of fields
+         * {label, arr, valCounts}. Returns {error: message} or {fields: list} */
         if (rows.length < 2)
-            return "File has no data rows.";
+            return {error: "File has no data rows."};
         var header = rows[0];
         if (header[0] !== "cell_index")
-            return "First column must be 'cell_index'. Got: '" + header[0] + "'";
+            return {error: "First column must be 'cell_index'. Got: '" + header[0] + "'"};
         var fieldLabels = header.slice(1);
         if (fieldLabels.length === 0)
-            return "File must have at least one annotation column after 'cell_index'.";
+            return {error: "File must have at least one annotation column after 'cell_index'."};
 
         var cellCount = db.conf.sampleCount;
-
+        var fields = [];
         for (var col = 0; col < fieldLabels.length; col++) {
-            var label = fieldLabels[col];
+            var label = fieldLabels[col].trim() || ("Imported field " + (col+1));
             var arr = new Array(cellCount).fill(0);
             var valIndex = {"No annotation": 0};
             var valCounts = [["No annotation", 0]];
@@ -4606,30 +4678,126 @@ var cellbrowser = function() {
             // tally counts
             for (var i = 0; i < arr.length; i++)
                 valCounts[arr[i]][1]++;
+            fields.push({label: label, arr: arr, valCounts: valCounts});
+        }
+        return {fields: fields};
+    }
 
-            // remove existing field with same label (if any), then add new one
-            db.conf.metaFields = db.getMetaFields().filter(function(f) {
-                return !(f.isCustom && f.label === label);
-            });
+    function uniqueCustomFieldLabel(label, takenLabels) {
+        /* return label + " (imported)", or " (imported 2)" etc, a name that no custom field has yet */
+        var newLabel = label + " (imported)";
+        var n = 2;
+        while (findCustomFieldByLabel(newLabel) || takenLabels.indexOf(newLabel)!==-1)
+            newLabel = label + " (imported " + (n++) + ")";
+        return newLabel;
+    }
 
-            var fieldName = generateCustomFieldName();
+    function addImportedFields(fields) {
+        /* add parsed fields, each {label, arr, valCounts, replace}. replace=true: a custom field
+         * with the same label is removed first. Returns the name of the first new field. */
+        var firstName = null;
+        for (var k = 0; k < fields.length; k++) {
+            var f = fields[k];
+            if (f.replace) {
+                db.conf.metaFields = db.getMetaFields().filter(function(mf) {
+                    return !(mf.isCustom && mf.label === f.label);
+                });
+            }
             var metaInfo = {
-                name: fieldName,
-                label: label,
+                name: generateCustomFieldName(),
+                label: f.label,
                 type: "enum",
-                arr: arr,
-                ui: {shortLabels: valCounts.map(function(v) { return v[0]; })},
-                valCounts: valCounts
+                arr: f.arr,
+                ui: {shortLabels: f.valCounts.map(function(v) { return v[0]; })},
+                valCounts: f.valCounts
             };
             db.addCustomMetaField(metaInfo);
+            if (firstName===null)
+                firstName = metaInfo.name;
         }
-
         saveCustomFieldsToStorage();
         rebuildMetaPanel();
         activateTab("meta");
-        var firstField = getCustomFields()[0];
-        if (firstField) colorByMetaField(firstField.name);
-        return null;
+        if (firstName!==null)
+            colorByMetaField(firstName);
+        return firstName;
+    }
+
+    function showImportChoiceDialog(fields, fileName) {
+        /* let the user choose which fields of an annotation file to import. A field with the name
+         * of an existing custom field is imported as a new field by default, or replaces it
+         * only if the user chooses that. Without name clashes, everything is imported directly. */
+        var clashCount = 0;
+        for (var i = 0; i < fields.length; i++)
+            if (findCustomFieldByLabel(fields[i].label))
+                clashCount++;
+
+        if (clashCount===0) {
+            addImportedFields(fields);
+            buildAnnotMgrTable(); // the manager dialog is still open
+            return;
+        }
+
+        var htmls = [];
+        htmls.push("<p>The file <b>"+htmlEscape(fileName)+"</b> has "+fields.length+" annotation field"+
+            (fields.length===1 ? "" : "s")+". "+clashCount+" of them ha"+(clashCount===1 ? "s" : "ve")+
+            " the same name as one of your custom annotation fields. Choose which fields to import and what to do "+
+            "with the ones that you already have:</p>");
+        htmls.push('<table style="width:100%;border-collapse:collapse">');
+        htmls.push('<tr><th style="text-align:left;padding:4px">Import</th><th style="text-align:left;padding:4px">Field in the file</th>'+
+            '<th style="text-align:left;padding:4px">Values</th><th style="text-align:left;padding:4px">Action</th></tr>');
+        var taken = [];
+        for (var i = 0; i < fields.length; i++) {
+            var f = fields[i];
+            var valCount = f.valCounts.length - 1; // without "No annotation"
+            htmls.push('<tr style="border-top:1px solid #ddd">');
+            htmls.push('<td style="padding:4px"><input type="checkbox" class="tpImportCheck" data-idx="'+i+'" checked></td>');
+            htmls.push('<td style="padding:4px">'+htmlEscape(f.label)+'</td>');
+            htmls.push('<td style="padding:4px;color:#888">'+valCount+' value'+(valCount===1 ? '' : 's')+'</td>');
+            htmls.push('<td style="padding:4px">');
+            if (findCustomFieldByLabel(f.label)) {
+                var newLabel = uniqueCustomFieldLabel(f.label, taken);
+                taken.push(newLabel);
+                htmls.push('<select class="tpImportAction" data-idx="'+i+'" data-new-label="'+htmlEscape(newLabel)+'">');
+                htmls.push('<option value="new" selected>Import as new field: '+htmlEscape(newLabel)+'</option>');
+                htmls.push('<option value="replace">Replace my field '+htmlEscape(f.label)+'</option>');
+                htmls.push('</select>');
+            } else
+                htmls.push('New field');
+            htmls.push('</td></tr>');
+        }
+        htmls.push('</table>');
+
+        var buttons = [
+            {text: "Cancel", click: function() {
+                $(this).dialog("close");
+                onCustomAnnotationsManagerClick();
+            }},
+            {text: "Import", click: function() {
+                var toAdd = [];
+                $('.tpImportCheck').each(function() {
+                    if (!this.checked)
+                        return;
+                    var idx = parseInt(this.getAttribute("data-idx"));
+                    var f = fields[idx];
+                    var actEl = $('.tpImportAction[data-idx="'+idx+'"]');
+                    var label = f.label;
+                    var replace = false;
+                    if (actEl.length!==0) {
+                        if (actEl.val()==="replace")
+                            replace = true;
+                        else
+                            label = actEl.attr("data-new-label");
+                    }
+                    toAdd.push({label: label, arr: f.arr, valCounts: f.valCounts, replace: replace});
+                });
+                $(this).dialog("close");
+                if (toAdd.length!==0)
+                    addImportedFields(toAdd);
+                onCustomAnnotationsManagerClick();
+            }}
+        ];
+        showDialogBox(htmls, "Import custom annotations", {width: 700, height: 400, buttons: buttons});
     }
 
     function onRenameClustersClick() {
@@ -4934,6 +5102,8 @@ var cellbrowser = function() {
          htmls.push('<li><a id="tpSelectNone" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Select none</span><span class="dropmenu-item-content">s n</span></a></li>');
          htmls.push('<li><a id="tpSelectInvert" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Invert selection</span><span class="dropmenu-item-content">s i</span></a></li>');
          htmls.push('<li><a id="tpSelectName" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Name selection...</span><span class="dropmenu-item-content">s s</span></a></li>');
+         // removed 2026-12: the custom annotations dialog is under Tools only
+         //htmls.push('<li><a id="tpEditCustomAnnotsMgr" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Manage Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
          htmls.push('<li><a id="tpExportIds" href="#">Export selected...</a></li>');
          htmls.push('<li><a id="tpSelectComplex" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Find cells...</span><span class="dropmenu-item-content">f c</span></a></li>');
          //htmls.push('<li><a id="tpMark" href="#"><span class="dropmenu-item-label">Mark selected</span><span class="dropmenu-item-content">h m</span></a></li>');
@@ -4967,7 +5137,7 @@ var cellbrowser = function() {
          htmls.push('<a href="#" class="dropdown-toggle" data-toggle="dropdown" data-submenu role="button" aria-haspopup="true" aria-expanded="false">Tools</a>');
          htmls.push('<ul class="dropdown-menu">');
          //htmls.push('<li><a href="#" id="tpRenameClusters">Rename clusters...<span class="dropmenu-item-content"></span></a></li>');
-         htmls.push('<li><a href="#" id="tpCustomAnnotsMgr" class="dropmenu-item"><span class="dropmenu-item-label">Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
+         htmls.push('<li><a href="#" id="tpCustomAnnotsMgr" class="dropmenu-item"><span class="dropmenu-item-label">Manage Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
          if (cbDeEnabled())
              htmls.push('<li><a href="#" id="tpDeMenu" class="dropmenu-item"><span class="dropmenu-item-label" style="font-weight:600">Differential expression&hellip;</span><span class="dropmenu-item-content"><span style="font-size:9px;font-weight:600;letter-spacing:0.08em;color:#337ab7;border:1px solid #cfe0f0;border-radius:3px;padding:1px 4px">NEW</span></span></a></li>');
          //htmls.push('<li><a href="#" id="tpCluster">Run clustering...<span class="dropmenu-item-content"></span></a></li>');
@@ -5053,6 +5223,7 @@ var cellbrowser = function() {
 
        $('#tpRenameClusters').click( onRenameClustersClick );
        $('#tpCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
+       //$('#tpEditCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
        $('#tpDeMenu').click( function(ev) { ev.preventDefault(); deOpen(); } );
        $('#tpSetBackground').click( onBackgroudSetClick );
        $('#tpResetBackground').click( onBackgroudResetClick );
@@ -5213,6 +5384,8 @@ var cellbrowser = function() {
     function getActiveLabelField() {
         /* return default label field or from URL */
         let fieldName = getVar("label");
+        if (fieldName!==undefined && !db.findMetaInfo(fieldName))
+            fieldName = undefined; // a field that this dataset does not have: use the default
         //if (fieldName===undefined)
             //fieldName = renderer.getLabelField();
         if (fieldName===undefined && !layoutShowsLabels(parseInt(getVar("layout", "0"))))
@@ -6271,8 +6444,10 @@ var cellbrowser = function() {
            if (loadsDone===2) {
                buildLegendBar();
 
-               if (db.conf.labelField)
-                   setLabelField(getActiveLabelField());
+               // the label field comes from the URL (label=) or from the dataset's labelField
+               let startLabelField = getActiveLabelField();
+               if (startLabelField && db.findMetaInfo(startLabelField))
+                   setLabelField(startLabelField);
 
                if (forcePalName!==null) {
                    legendChangePaletteAndRebuild(forcePalName);
@@ -6380,7 +6555,9 @@ var cellbrowser = function() {
        renderer.clear(); // remove stale image from previous dataset while new one loads
 
        renderer.labelsHiddenByLayout = !layoutShowsLabels(coordIdx);
-       if (renderer.labelsHiddenByLayout || db.conf.labelField===undefined || db.conf.labelField===null) {
+       // no labels unless the URL (label=) or the dataset's labelField sets a field, see getActiveLabelField()
+       let urlLabelField = getActiveLabelField();
+       if (urlLabelField===null || !db.findMetaInfo(urlLabelField)) {
            renderer.setLabelField(null);
         }
 
@@ -13462,11 +13639,20 @@ var cellbrowser = function() {
     }
 
     function onLegendHover(ev) {
-        /* mouse hovers over legend */
-        var legendId = parseInt(ev.target.id.split("_")[1]);
-        var legendLabel = ev.target.innerText;
-        var intKey = parseInt(ev.target.getAttribute("data-intkey"));
+        /* mouse enters a legend row (checkbox, color, label or percentage): fatten its cells */
+        var labelEl = $(ev.currentTarget).find(".tpLegendLabel")[0];
+        if (!labelEl)
+            return;
+        var legendId = parseInt(labelEl.id.split("_")[1]);
+        var legendLabel = labelEl.innerText;
+        var intKey = parseInt(labelEl.getAttribute("data-intkey"));
         onClusterNameHover(legendLabel, legendId, ev, true, false, isNaN(intKey) ? undefined : intKey);
+    }
+
+    function onLegendLeave(ev) {
+        /* mouse leaves the legend rows: back to normal drawing */
+        hideTooltip();
+        resetFattening();
     }
 
     function onLegendLabelClick(ev) {
@@ -13958,6 +14144,9 @@ var cellbrowser = function() {
         htmls.push('</div>'); // tpLegendRows
 
         htmls.push('<button id="tpExpColorButton" style="margin-top: 3px; line-height:9x">Export Legend</button>'); 
+        // a custom annotation field (made with Name selection or imported) can be edited in the manager dialog
+        if (gLegend.metaInfo && gLegend.metaInfo.isCustom)
+            htmls.push('<br><button id="tpLegendAnnotMgr" style="margin-top: 3px; white-space: nowrap" title="Open the Custom Annotations dialog: import, export, share or delete custom annotation fields">Manage annotations...</button>');
 
         // add the div where the violin plot will later be shown
         htmls.push("<div id='tpViolin' style='padding-top:8px;padding-bottom:8px'>");
@@ -13988,6 +14177,7 @@ var cellbrowser = function() {
         $("#tpLegendClear").click( onLegendClearClick );
         $("#tpExprLimitApply").click( onLegendApplyLimitsClick );
         $("#tpExpColorButton").click( onLegendExportClick );
+        $("#tpLegendAnnotMgr").click( onCustomAnnotationsManagerClick );
 
         $("#tpLegendNone").click( function() { legendSetCheckboxes("none"); } );
         $("#tpLegendAll").click( function() { legendSetCheckboxes("all"); } );
@@ -14021,7 +14211,9 @@ var cellbrowser = function() {
         }
 
         $('.tpLegendLabel').on("mouseup", onLegendLabelClick ); // clicking the legend should have the same effect as clicking the checkbox
-        $('.tpLegendLabel').on("mouseover", onLegendHover ); // hovering over the legend should have the same effect hovering over the label
+        // hovering over a legend row has the same effect as hovering over the cluster label in the plot
+        $('#tpLegendRows .tpLegend').on("mouseenter", onLegendHover );
+        $('#tpLegendRows').on("mouseleave", onLegendLeave );
         //$('.tpLegendLabel').attr( "title", "Click to select samples with this value. Shift click to select multiple values.");
         activateTooltip(".tpLegendLabel");
         activateTooltip(".tpLegendCount");
