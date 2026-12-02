@@ -484,6 +484,13 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         font-weight: bold;
 }
 
+/* long name of an abbreviated cell type, after the name, in the marker gene lists */
+.tpMarkerCtLabel {
+        color: #666;
+        font-size: 11px;
+        font-weight: normal;
+}
+
 #tpPeakListTitle { 
         padding-top: 8px;
         padding-bottom: 6px;

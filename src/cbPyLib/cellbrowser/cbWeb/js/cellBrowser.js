@@ -78,10 +78,12 @@ var cellbrowser = function() {
 
     // last 10 genes
     var gRecentGenes = [];
+    var gHistoryReplace = false; // true while going back/forward: changeUrl() then replaces the URL, it does not push
 
     // precomputed marker gene databases
     var gMarkerCellTypes = null; // [{cellType, tissue?, genes:[]}] for the currently loaded db
     var gMarkerDbUrl = null;     // URL of the last loaded marker db
+    var gMarkerMd5 = null;       // md5 of downloads/markers/index.json from index.html, the cache-buster
     var gMarkerBrowseCellTypes = null; // cell types loaded in the browse popup
     var gMarkerBrowseIndexData = null; // filtered index entries for the browse popup dropdown
     var gMarkerBrowseSelectedUrl = null;  // URL last selected in the browse popup
@@ -1142,8 +1144,6 @@ var cellbrowser = function() {
                     htmls.push("</p>");
                 }
 
-                htmls.push("<p><i><a style='float:right; padding-left: 100px'; target=_blank href='https://cellbrowser.readthedocs.io/en/master/load.html'>Help: Load matrix/meta into Seurat or Scanpy</a></i></p>");
-
                 htmls.push("<p><b>Cell meta annotations:</b> <a target=_blank href='"+cbUtil.dataUrl([datasetInfo.name, "meta.tsv"]));
                 htmls.push("'>meta.tsv</a>");
                 if (desc.metaNote)
@@ -1167,6 +1167,8 @@ var cellbrowser = function() {
                 htmls.push("<code style='display:inline-block; background:#f4f4f4; border:1px solid #ddd; padding:4px 8px; border-radius:3px; font-size:12px; user-select:all'>");
                 htmls.push("rsync -avzp hgdownload.gi.ucsc.edu::cells/"+datasetInfo.name+"/ ./"+datasetInfo.name+"/");
                 htmls.push("</code></p>");
+
+                htmls.push("<p><i><a target=_blank href='https://cellbrowser.readthedocs.io/en/master/load.html'>Help: Load matrix/meta into Seurat or Scanpy</a></i></p>");
 
                 $( "#pane3" ).html(htmls.join(""));
                 $( "#pane3" ).show();
@@ -1890,8 +1892,8 @@ var cellbrowser = function() {
 
         // inline functions
         function openCollOrDataset(selDatasetIdx) {
-            /* click handler, opens either a collection or a dataset */
-            history.pushState({}, "Cell Browser Main Page", window.location.href);
+            /* click handler, opens either a collection or a dataset. Both change the URL, which adds the
+             * history entry that the browser's back button returns to. */
             var dsInfo = datasetList[selDatasetIdx];
             var datasetName = dsInfo.name;
             if (dsInfo.isCollection)
@@ -2496,6 +2498,9 @@ var cellbrowser = function() {
         $(".ui-dialog-content").dialog("close"); // close the last dialog box
 
         showDialogBox(htmls, title, {width: winWidth, height:winHeight, buttons: buttons, noClose: noDatasetLoaded});
+        // the back button handler needs to know which collection the dialog shows
+        if (!onlyInfo)
+            $("#tpDialog").attr("data-coll", openDsInfo.name);
 
         // the dialog's padding and border come on top of the width, remove them so it fits the window
         var dlgWidthExtra = $("#tpDialog").closest(".ui-dialog").outerWidth() - winWidth;
@@ -3885,10 +3890,28 @@ var cellbrowser = function() {
 
     function onCustomAnnotationsManagerClick() {
         var htmls = [];
-        htmls.push('<div style="margin-bottom:12px">');
+        // the format that importAnnotationsFromParsed() reads and onExportAnnotationsClick() writes.
+        // No apostrophes: the text goes into a single-quoted title attribute.
+        var importHelp = "<b>File format</b>: a tab-separated or comma-separated text file (.tsv, .csv or .txt). " +
+            "The first line is the header: the first column must be called <b>cell_index</b>, every further " +
+            "column is one annotation field, the header is the name of the field.<br>" +
+            "Every other line is one cell: cell_index is the position of the cell in this dataset, " +
+            "starting at 0, in the order of the cells in the dataset files, followed by the values of the " +
+            "fields for this cell. Cells that are not in the file, or with an empty value, get the " +
+            "value <i>No annotation</i>.<br>" +
+            "A field with the same name as an existing custom annotation field replaces it.<br>" +
+            "Example:<br><tt>cell_index&nbsp;&nbsp;myClusters<br>0&nbsp;&nbsp;T cells<br>1&nbsp;&nbsp;B cells</tt><br>" +
+            "<i>Export to file</i> writes this format, so an exported file can be imported again.";
+        htmls.push('<div style="margin-bottom:6px">');
         htmls.push('<button id="tpAnnotImportBtn">Import from file</button>');
+        htmlAddInfoIcon(htmls, importHelp, "bottom");
         htmls.push('<input type="file" id="tpAnnotImportFile" style="display:none" accept=".tsv,.txt,.csv">');
-        htmls.push(' &nbsp;<button id="tpAnnotExportBtn">Export to file</button>');
+        htmls.push('</div>');
+        htmls.push('<div style="margin-bottom:12px">');
+        htmls.push('<button id="tpAnnotExportBtn">Export to file</button>');
+        htmlAddInfoIcon(htmls, "Saves all custom annotation fields to a tab-separated file: one line per cell, " +
+            "the first column is cell_index, then one column per field. It can be imported again with " +
+            "<i>Import from file</i>, also into another web browser.", "bottom");
         htmls.push('</div>');
 
         // sharing via the account system — only when the login feature is on
@@ -3918,6 +3941,7 @@ var cellbrowser = function() {
         ];
         showDialogBox(htmls, "Custom Annotations", {height: 420, width: 560, buttons: buttons});
         buildAnnotMgrTable();
+        activateTooltip("#tpDialog .hasTooltip");
 
         // sharing controls exist only when the login feature is on (see the
         // matching cbLoginEnabled() guard where they are rendered above).
@@ -7080,6 +7104,7 @@ var cellbrowser = function() {
         // XX TODO: How find all the elements with this ID?
         var saneId = onlyAlphaNum(locusId)
         $('#tpGeneBarCell_'+saneId).addClass("tpGeneBarCellSelected");
+        $(event.target).addClass("tpGeneBarCellSelected");
 
         if (db.heatmap)
             db.heatmap.highlightRow(locusLabel);
@@ -7306,11 +7331,15 @@ var cellbrowser = function() {
         return htmls;
     }
 
-    function buildGeneTable(htmls, divId, title, subtitle, geneInfos, noteStr, helpText) {
+    function buildGeneTable(htmls, divId, title, subtitle, geneInfos, noteStr, helpText, idPrefix) {
     /* create gene expression info table. if htmls is null, update DIV with divId in-place. 
      * geneInfos is array of [gene, mouseover]. gene can be geneId+"|"+symbol. 
+     * idPrefix is the prefix of the span ids, default tpGeneBarCell_. updateGeneTableColors() colors
+     * the spans with the default prefix by expression, so use another one for a table that keeps its colors.
      * You must run activateTooltip(".hasTooltip") after adding the htmls.
      * */
+        if (idPrefix===undefined)
+            idPrefix = "tpGeneBarCell_";
         var doUpdate = false;
         if (htmls===null) {
             htmls = [];
@@ -7382,7 +7411,7 @@ var cellbrowser = function() {
             var isHeatmap = db.conf.display === "heatmap";
             var titleAttr = isHeatmap ? "" : 'title="'+mouseOver+'"';
             var tooltipClass = isHeatmap ? "tpGeneBarCell" : "hasTooltip tpGeneBarCell";
-            htmls.push('<span '+titleAttr+' style="width: fit-content;" data-geneId="'+internalId+'" id="tpGeneBarCell_'+onlyAlphaNum(internalId)+'" class="'+tooltipClass+'">'+label+'</span>');
+            htmls.push('<span '+titleAttr+' style="width: fit-content;" data-geneId="'+internalId+'" id="'+idPrefix+onlyAlphaNum(internalId)+'" class="'+tooltipClass+'">'+label+'</span>');
             i++;
         }
         htmls.push("</div>"); // divId
@@ -7412,11 +7441,20 @@ var cellbrowser = function() {
     }
 
     function flattenMarkerData(rawData) {
-    /* Normalize a marker JSON file to [{cellType, tissue?, genes:[], geneMeta:{gene:{...}}}].
-     * Supports 2-level (cellType -> gene) and 3-level (tissue -> cellType -> gene) formats. */
+    /* Normalize a marker JSON file to [{cellType, tissue?, label?, synonyms?, genes:[], geneMeta:{gene:{...}}}].
+     * Supports 2-level (cellType -> gene) and 3-level (tissue -> cellType -> gene) formats.
+     * Top-level keys that start with _ are not species: the optional "_cellTypes" has
+     * {cellType: {label, synonyms}}, the long name of an abbreviated cell type and other names for it. */
         var result = [];
-        var speciesData = Object.values(rawData)[0];
+        var speciesData = null;
+        for (var key in rawData) {
+            if (key.charAt(0) !== "_") {
+                speciesData = rawData[key];
+                break;
+            }
+        }
         if (!speciesData) return result;
+        var ctInfos = rawData._cellTypes || {};
 
         // Detect depth: check if first value's first sub-value has a 'source' key (2-level)
         // or is itself a nested object (3-level: tissue -> cellType -> gene)
@@ -7439,7 +7477,39 @@ var cellbrowser = function() {
                 }
             }
         }
+        for (var item of result) {
+            var ctInfo = ctInfos[item.cellType];
+            if (ctInfo) {
+                item.label = ctInfo.label;
+                item.synonyms = ctInfo.synonyms;
+            }
+        }
         return result;
+    }
+
+    function markerCellTypeMatches(item, lq) {
+    /* true if the lowercase query lq is in the cell type name, its long label, a synonym or the tissue */
+        var names = [item.cellType, item.label, item.tissue].concat(item.synonyms || []);
+        for (var name of names)
+            if (name && name.toLowerCase().indexOf(lq) !== -1)
+                return true;
+        return false;
+    }
+
+    function markerCellTypeHtml(item) {
+    /* the cell type name for the marker lists, followed by its long label, if there is one */
+        var html = item.cellType;
+        if (item.label)
+            html += " <span class='tpMarkerCtLabel'>" + htmlEscape(item.label) + "</span>";
+        return html;
+    }
+
+    function markerCellTypeTitle(item) {
+    /* plain-text title of a cell type, for the heading above its genes */
+        var title = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        if (item.label)
+            title += " (" + item.label + ")";
+        return title;
     }
 
     function buildMarkerSection(htmls) {
@@ -7480,19 +7550,22 @@ var cellbrowser = function() {
 
     function loadMarkerIndex() {
     /* Load markers/index.json, filter by dataset species, and show the Browse button if available */
-        cbUtil.loadJson(cbUtil.dataUrl("downloads/markers/index.json"), function(indexData) {
+        // without an md5 (old index.html, or a dataRoot), use a random cache-buster
+        var buster = gMarkerMd5 || String(Date.now());
+        cbUtil.loadJson(cbUtil.dataUrl("downloads/markers/index.json")+"?"+buster, function(indexData) {
             if (!indexData) return;
 
             var dsSpecies = getDatasetSpecies();
             var hasOrganisms = db.conf.organisms && db.conf.organisms.length > 0;
 
             var filtered;
+            // species "any": a list with genes of several species, gene names are matched ignoring case
             if (dsSpecies) {
                 // Recognized species — show only matching databases
-                filtered = indexData.filter(function(d) { return d.species === dsSpecies; });
+                filtered = indexData.filter(function(d) { return d.species === dsSpecies || d.species === "any"; });
             } else if (hasOrganisms) {
-                // Organism is set but not recognized (e.g. zebrafish) — no databases available
-                filtered = [];
+                // Organism is set but not recognized (e.g. zebrafish) — only the lists for any species
+                filtered = indexData.filter(function(d) { return d.species === "any"; });
             } else {
                 // No organism info at all — show everything
                 filtered = indexData;
@@ -7509,6 +7582,16 @@ var cellbrowser = function() {
         }, true); // silent=true
     }
 
+    function markerDbFetchUrl(url) {
+    /* url is a dropdown value "downloads/markers/<file>". Return the URL to load it from, with
+     * dataRoot and the file's md5 from index.json as the cache-buster */
+        var fetchUrl = cbUtil.dataUrl(url);
+        for (var entry of gMarkerBrowseIndexData || [])
+            if ("downloads/markers/" + entry.name === url && entry.md5)
+                return fetchUrl + "?" + entry.md5;
+        return fetchUrl;
+    }
+
     function onMarkerDbChange() {
     /* Called when the user selects a marker database */
         var url = document.getElementById("tpMarkerDbSelect").value;
@@ -7522,7 +7605,7 @@ var cellbrowser = function() {
         // url is the dropdown's value, a plain "downloads/markers/<file>" key that
         // is also matched against the index in updateMarkerBrowseLinks(). Keep it
         // unprefixed and add dataRoot only here, at the fetch.
-        cbUtil.loadJson(cbUtil.dataUrl(url), function(rawData) {
+        cbUtil.loadJson(markerDbFetchUrl(url), function(rawData) {
             if (!rawData) return;
             gMarkerCellTypes = flattenMarkerData(rawData);
             addDatasetCounts(gMarkerCellTypes);
@@ -7539,8 +7622,7 @@ var cellbrowser = function() {
         }
         var lq = query.toLowerCase();
         var matches = gMarkerCellTypes.filter(function(item) {
-            return item.cellType.toLowerCase().indexOf(lq) !== -1 ||
-                (item.tissue && item.tissue.toLowerCase().indexOf(lq) !== -1);
+            return markerCellTypeMatches(item, lq);
         });
 
         var listDiv = $("#tpMarkerCellTypeList");
@@ -7552,7 +7634,7 @@ var cellbrowser = function() {
         var htmls = [];
         for (var i = 0; i < matches.length; i++) {
             var item = matches[i];
-            var label = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+            var label = (item.tissue ? item.tissue + " \u2192 " : "") + markerCellTypeHtml(item);
             var idx = gMarkerCellTypes.indexOf(item);
             var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
             htmls.push("<div class='tpMarkerCellTypeItem' data-idx='" + idx + "' " +
@@ -7570,7 +7652,7 @@ var cellbrowser = function() {
     function showMarkerGenesForCellType(item) {
     /* Show marker genes for the given cell type as clickable gene cells.
      * Filters to only genes present in the current dataset's expression matrix. */
-        var titleText = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        var titleText = markerCellTypeTitle(item);
 
         var htmls = [];
         var nTotal = 0;
@@ -7672,8 +7754,7 @@ var cellbrowser = function() {
 
         var lq = query ? query.toLowerCase() : "";
         var filtered = (lq.length >= 1) ? cellTypes.filter(function(item) {
-            return item.cellType.toLowerCase().indexOf(lq) !== -1 ||
-                   (item.tissue && item.tissue.toLowerCase().indexOf(lq) !== -1);
+            return markerCellTypeMatches(item, lq);
         }) : cellTypes;
 
         if (filtered.length === 0)
@@ -7706,7 +7787,7 @@ var cellbrowser = function() {
                     var idx = cellTypes.indexOf(item);
                     var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
                     htmls.push("<div class='tpMarkerBrowseCt' data-idx='" + idx + "'>" +
-                        item.cellType + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
+                        markerCellTypeHtml(item) + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
                 }
                 htmls.push("</details>");
             }
@@ -7716,7 +7797,7 @@ var cellbrowser = function() {
                 var idx = cellTypes.indexOf(item);
                 var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
                 htmls.push("<div class='tpMarkerBrowseCt' data-idx='" + idx + "'>" +
-                    item.cellType + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
+                    markerCellTypeHtml(item) + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
             }
         }
         return htmls.join("");
@@ -7750,7 +7831,7 @@ var cellbrowser = function() {
 
     function showMarkerBrowseGenes(item) {
     /* Show marker genes for a cell type in the browse popup right panel */
-        var titleText = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        var titleText = markerCellTypeTitle(item);
         var htmls = [];
         var resolvedGenes = [];
         var nTotal = 0;
@@ -7789,8 +7870,32 @@ var cellbrowser = function() {
             colorAllBtn.show().off("click").on("click", (function(genes) {
                 return function() { colorByMultiGenes(genes, genes); };
             })(resolvedGenes.slice()));
+            $("#tpMarkerBrowseAddFav").text("Add to favorite genes").show().off("click").on("click", (function(genes) {
+                return function() {
+                    let added = favGenesAdd(genes);
+                    if (added===null)
+                        alert("Could not save the favorite genes: this web browser does not allow this page to store data.");
+                    else {
+                        $(this).text(added===0 ? "Already in favorites" : "Added "+added+" to favorites");
+                        $("#tpMarkerBrowseReplaceFav").text("Replace favorite genes with these");
+                    }
+                };
+            })(resolvedGenes.slice()));
+            $("#tpMarkerBrowseReplaceFav").text("Replace favorite genes with these").show().off("click").on("click", (function(genes) {
+                return function() {
+                    let count = favGenesAdd(genes, true);
+                    if (count===null)
+                        alert("Could not save the favorite genes: this web browser does not allow this page to store data.");
+                    else {
+                        $(this).text("Favorites replaced, "+count+" genes");
+                        $("#tpMarkerBrowseAddFav").text("Add to favorite genes");
+                    }
+                };
+            })(resolvedGenes.slice()));
         } else {
             colorAllBtn.hide();
+            $("#tpMarkerBrowseAddFav").hide();
+            $("#tpMarkerBrowseReplaceFav").hide();
         }
 
         if (htmls.length === 0) {
@@ -7838,19 +7943,30 @@ var cellbrowser = function() {
         }
         htmls.push("</select>");
         htmls.push("<div id='tpMarkerBrowseLinks' style='font-size:11px; color:#555; margin-bottom:5px; min-height:16px'></div>");
+        // the X button clears the filter, it is only shown when there is text
+        htmls.push("<div style='position:relative; margin-bottom:4px'>");
         htmls.push("<input type='text' id='tpMarkerBrowseSearch' class='form-control' " +
-            "style='font-size:12px; height:28px; margin-bottom:4px' placeholder='Filter cell types...'>");
+            "style='font-size:12px; height:28px; padding-right:26px' placeholder='Filter cell types...'>");
+        htmls.push("<button type='button' id='tpMarkerBrowseSearchClear' title='Clear the filter' aria-label='Clear the filter' " +
+            "style='display:none; position:absolute; right:3px; top:3px; width:22px; height:22px; padding:0; border:none; " +
+            "background:transparent; color:#777; font-size:18px; line-height:20px; cursor:pointer'>&times;</button>");
+        htmls.push("</div>");
         htmls.push("<div id='tpMarkerBrowseTree' style='flex:1; overflow-y:auto; border:1px solid #ddd; " +
             "border-radius:3px; padding:2px'></div>");
         htmls.push("</div>");
 
         // Right panel: gene title + color-all button + gene cells
         htmls.push("<div style='width:62%; display:flex; flex-direction:column; min-width:0'>");
-        htmls.push("<div style='display:flex; align-items:baseline; gap:8px; margin-bottom:4px'>");
+        // title on its own line, the buttons below it
+        htmls.push("<div style='display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; margin-bottom:6px'>");
         htmls.push("<div id='tpMarkerBrowseGeneTitle' style='font-size:11px; font-style:italic; color:#555; " +
-            "flex:1'>Select a cell type to view its marker genes.</div>");
+            "flex:1 1 100%'>Select a cell type to view its marker genes.</div>");
         htmls.push("<button id='tpMarkerBrowseColorAll' class='tpButton' " +
-            "style='font-size:11px; padding:1px 6px; white-space:nowrap; display:none'>Color by all</button>");
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Color by sum of all below</button>");
+        htmls.push("<button id='tpMarkerBrowseAddFav' class='tpButton' " +
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Add to favorite genes</button>");
+        htmls.push("<button id='tpMarkerBrowseReplaceFav' class='tpButton' " +
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Replace favorite genes with these</button>");
         htmls.push("</div>");
         htmls.push("<div id='tpMarkerBrowseGenes'></div>");
         htmls.push("</div>");
@@ -7867,13 +7983,16 @@ var cellbrowser = function() {
             gMarkerBrowseSelectedUrl = url || null;
             gMarkerBrowseSelectedIdx = null;
             $("#tpMarkerBrowseSearch").val("");
+            $("#tpMarkerBrowseSearchClear").hide();
             $("#tpMarkerBrowseGeneTitle").text("Select a cell type to view its marker genes.");
             $("#tpMarkerBrowseGenes").empty();
             $("#tpMarkerBrowseColorAll").hide();
+            $("#tpMarkerBrowseAddFav").hide();
+            $("#tpMarkerBrowseReplaceFav").hide();
             updateMarkerBrowseLinks(url);
             if (!url) { $("#tpMarkerBrowseTree").empty(); return; }
             $("#tpMarkerBrowseTree").html("<div style='font-style:italic; font-size:11px; padding:4px'>Loading...</div>");
-            cbUtil.loadJson(cbUtil.dataUrl(url), function(rawData) {
+            cbUtil.loadJson(markerDbFetchUrl(url), function(rawData) {
                 if (!rawData) return;
                 gMarkerBrowseCellTypes = flattenMarkerData(rawData);
                 // Render immediately with fallback (total-gene) counts so the dialog is interactive.
@@ -7891,7 +8010,15 @@ var cellbrowser = function() {
         $("#tpMarkerBrowseSearch").on("input", function() {
             clearTimeout(browseSearchTimer);
             var q = $(this).val();
+            $("#tpMarkerBrowseSearchClear").toggle(q !== "");
             browseSearchTimer = setTimeout(function() { updateMarkerBrowseTree(q); }, 200);
+        });
+        $("#tpMarkerBrowseSearchClear").click(function() {
+            clearTimeout(browseSearchTimer);
+            $("#tpMarkerBrowseSearch").val("").focus();
+            $(this).hide();
+            updateMarkerBrowseTree("");
+            restoreMarkerBrowseSelection(); // keep the selected cell type highlighted and in view
         });
 
         // Restore previous browse state; fall back to mirroring the main panel on first open
@@ -12234,11 +12361,10 @@ var cellbrowser = function() {
         //$('[title!=""]').tooltip();
     }
 
-    function parseGenesFromTextBox(textBoxQuery, onDone) {
-        /* parse the geneIds from a text box that matches selector textBoxQuery. runs onDone(geneIds) when done */
-        //let inText = $('#tpMultiGeneText').val();
-        let inText = $(textBoxQuery).val();
-
+    function geneNamesFromText(inText) {
+        /* split the text of a multi-gene text box into gene names. Several lines: the first word
+         * of every line, lines starting with # are skipped. One line: words separated by commas
+         * and/or spaces. */
         inText = inText.trim().replace(/\r\n/g,"\n");
         let geneNames = [];
         if (inText.indexOf("\n")!==-1) {
@@ -12247,16 +12373,22 @@ var cellbrowser = function() {
             for (let l of inLines) {
                 if (l.startsWith("#"))
                     continue;
-                let part1 = l.split(/[ ,]/)[0];
+                let part1 = l.trim().split(/[ ,\t]/)[0];
                 geneNames.push(part1);
             }
         } else {
             // single line of text - accept comma or space or combinations
-            inText = inText.replace(/\n/g, " ");
-            inText = inText.replace(/,/g, " ");
+            inText = inText.replace(/[,\t]/g, " ");
             inText = inText.replace(/ +/g, " ");
             geneNames = inText.split(" ");
         }
+        return geneNames.filter(function(g) { return g!==""; });
+    }
+
+    function parseGenesFromTextBox(textBoxQuery, onDone) {
+        /* parse the geneIds from a text box that matches selector textBoxQuery. runs onDone(geneIds) when done */
+        //let inText = $('#tpMultiGeneText').val();
+        let geneNames = geneNamesFromText($(textBoxQuery).val());
 
         // check if all the inputs are either a geneId or a uniquely resolving gene symbol
         // if not, alert the user, fix the text box by commenting out the errors and stop.
@@ -12319,11 +12451,15 @@ var cellbrowser = function() {
         buildGeneExprPlotsAddGenes(inGenes.geneIds, null);
     }
 
-    function buildMultiGeneBox (htmls) {
+    function buildMultiGeneBox (htmls, introText, buttonLabel) {
+        if (introText===undefined)
+            introText = "Enter multiple genes below.";
+        if (buttonLabel===undefined)
+            buttonLabel = "Load the genes below";
         htmls.push("<div style='margin-bottom:5px'>");
-        htmls.push("<span>Enter multiple genes below. Either as a single line, separated by commas or spaces.<br>");
+        htmls.push("<span>"+introText+" Either as a single line, separated by commas or spaces.<br>");
         htmls.push("Or as one geneId or symbol per line, in which case only the first word of every line is used.</span>");
-        htmls.push("<button id='tpGenesLoad' style='height: 1.3em; width: 200px; float:right'>Load the genes below</button>");
+        htmls.push("<button id='tpGenesLoad' style='height: 1.3em; width: 200px; float:right'>"+buttonLabel+"</button>");
         htmls.push("</div>");
 
         htmls.push("<textarea placeholder='Enter or paste gene names here' id='tpMultiGeneText' style='width:100%; height:100%'/>");
@@ -12354,6 +12490,147 @@ var cellbrowser = function() {
             $("#tpMultiGeneText").val(lastVal);
 
         $('#tpGenesLoad').click( onMultiGeneLoadClick );
+    }
+
+    // "My favorite genes": a list of gene symbols or IDs that the user keeps in localStorage, the same
+    // list for all datasets. Unlike the dataset genes, they are not colored by expression.
+    var cFavGenesKey = "cbFavGenes";
+
+    function favGenesLoad() {
+        /* return the favorite genes from localStorage, an array of symbols or geneIds */
+        try {
+            let favs = JSON.parse(localStorage.getItem(cFavGenesKey));
+            if (Array.isArray(favs))
+                return favs.filter(function(g) { return typeof g==="string" && g!==""; });
+        } catch (e) {
+            // localStorage blocked or not valid JSON: no favorites
+        }
+        return [];
+    }
+
+    function favGenesSave(favs) {
+        /* write the favorite genes to localStorage. Returns false if this did not work. */
+        try {
+            localStorage.setItem(cFavGenesKey, JSON.stringify(favs));
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function favGenesResolve(favs) {
+        /* map favorite genes to the genes of the current dataset. Returns an object with
+         * .geneInfos (for buildGeneTable) and .missing (names not found in this dataset) */
+        let geneInfos = [];
+        let missing = [];
+        let seen = Object.create(null);
+        for (let name of favs) {
+            let geneId = null;
+            if (db.geneOffsets && Object.prototype.hasOwnProperty.call(db.geneOffsets, name))
+                geneId = name;
+            else if (db.geneSyns) {
+                let geneIds = db.findGenesExact(name);
+                if (geneIds.length > 0)
+                    geneId = geneIds[0];
+            }
+            if (geneId===null) {
+                missing.push(name);
+                continue;
+            }
+            if (geneId in seen)
+                continue;
+            seen[geneId] = true;
+            let sym = db.getGeneInfo(geneId).sym;
+            let mouseOver = "Click to color by "+sym;
+            if (sym!==geneId)
+                mouseOver += " ("+geneId+")";
+            let idSym = (sym===geneId) ? geneId : geneId+"|"+sym;
+            geneInfos.push([idSym, mouseOver]);
+        }
+        return {"geneInfos":geneInfos, "missing":missing};
+    }
+
+    function favGenesBuild() {
+        /* (re)build the content of the "My favorite genes" section in the left sidebar */
+        let favs = favGenesLoad();
+        let res = favGenesResolve(favs);
+        let plural = getGeneLabelPlural().toLowerCase();
+
+        let htmls = [];
+        let help = "Your own list of "+plural+", the same for all datasets. It is saved in this web browser only. "+
+            "Click Edit to change it, click any of them to color the plot by it.";
+        let noteStr = "<span class='tpHint'>No favorite "+plural+" yet. Click Edit to add some.</span>";
+        if (favs.length!==0)
+            noteStr = "<span class='tpHint'>None of your favorite "+plural+" are in this dataset.</span>";
+        buildGeneTable(htmls, "tpFavGenes", "My favorite "+plural, null, res.geneInfos, noteStr, help, "tpFavGeneCell_");
+        if (res.missing.length!==0 && res.geneInfos.length!==0)
+            htmls.push("<div class='tpHint' style='padding-left:3px'>Not in this dataset: "+
+                htmlEscape(res.missing.join(", "))+"</div>");
+
+        $("#tpFavGenesBox").html(htmls.join(""));
+        $("#tpFavGenes_title").append("<button id='tpFavGenesEdit' style='margin-left:6px; font-size:12px; padding:0 6px'>Edit</button>");
+        $("#tpFavGenesEdit").click( onFavGenesEditClick );
+        $("#tpFavGenes .tpGeneBarCell").click( onGeneClick );
+        resizeGeneTableDivs("tpFavGenes");
+        activateTooltip("#tpFavGenesBox .hasTooltip");
+    }
+
+    function favGenesAdd(geneIds, doReplace) {
+        /* append genes of the current dataset to the favorites, as symbols, skipping those already there.
+         * doReplace: replace the favorites with these genes instead.
+         * Returns the number added, or null if they could not be saved. */
+        let favs = doReplace ? [] : favGenesLoad();
+        let seen = Object.create(null);
+        for (let name of favs)
+            seen[name.toLowerCase()] = true;
+        let added = 0;
+        for (let geneId of geneIds) {
+            let name = geneId;
+            if (db.geneOffsets && Object.prototype.hasOwnProperty.call(db.geneOffsets, geneId))
+                name = db.getGeneInfo(geneId).sym;
+            if (name.toLowerCase() in seen || geneId.toLowerCase() in seen)
+                continue;
+            seen[name.toLowerCase()] = true;
+            favs.push(name);
+            added++;
+        }
+        if (!favGenesSave(favs))
+            return null;
+        if (!db.isAtacMode())
+            favGenesBuild();
+        return added;
+    }
+
+    function onFavGenesSaveClick() {
+        /* user clicked 'Save' in the favorite genes dialog */
+        let names = geneNamesFromText($("#tpMultiGeneText").val());
+        // remove duplicates, ignoring case
+        let favs = [];
+        let seen = Object.create(null);
+        for (let name of names) {
+            let key = name.toLowerCase();
+            if (key in seen)
+                continue;
+            seen[key] = true;
+            favs.push(name);
+        }
+        if (!favGenesSave(favs)) {
+            alert("Could not save the favorite "+getGeneLabelPlural().toLowerCase()+": this web browser does not allow this page to store data.");
+            return;
+        }
+        $("#tpDialog").dialog("close");
+        favGenesBuild();
+    }
+
+    function onFavGenesEditClick(ev) {
+        /* user clicked 'Edit' next to 'My favorite genes' */
+        let plural = getGeneLabelPlural().toLowerCase();
+        let htmls = [];
+        buildMultiGeneBox(htmls, "Enter your favorite "+plural+" below, they will be saved in this web browser.", "Save");
+        showDialogBox(htmls, "My favorite "+plural, {"width": 900, "height":600});
+        $("#tpMultiGeneText").val(favGenesLoad().join("\n"));
+        $("#tpGenesLoad").click( onFavGenesSaveClick );
+        ev.stopPropagation();
     }
 
     function buildLeftSidebar () {
@@ -12413,6 +12690,10 @@ var cellbrowser = function() {
         buildGeneTable(htmls, "tpRecentGenes", "Recent "+getGeneLabelPlural(),
             "Hover or select cells to update colors here<br>Click to color by "+gFeatDesc, gRecentGenes, null, recentHelp);
 
+        // favorite genes are gene symbols, they do not make sense for ATAC peaks
+        if (!db.isAtacMode())
+            htmls.push("<div id='tpFavGenesBox'></div>");
+
         var noteStr = "No genes or peaks defined: Use quickGenesFile in cellbrowser.conf.";
         var geneHelp = "The dataset genes were defined by the dataset submitter, publication author or data wrangler at UCSC. " +
             "Click any of them to color the plot on the right hand side by the gene.";
@@ -12446,6 +12727,8 @@ var cellbrowser = function() {
 
         resizeGeneTableDivs("tpRecentGenes");
         resizeGeneTableDivs("tpQuickGenes");
+        if (!db.isAtacMode())
+            favGenesBuild();
 
         loadMarkerIndex();
         $("#tpMarkerBrowseBtn").click(onMarkerBrowseClick);
@@ -15479,8 +15762,64 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
            warn("Cannot save current changes to the URL, the URL would be too long. "+
                "You can try to shorten some cluster labels to work around the problem temporarily. "+
                "But please contact us at cells@ucsc.edu and tell us about the error. Thanks!");
-        else
-           history.pushState({}, dsName, baseUrl+"?"+argStr);
+        else {
+           var newUrl = baseUrl+"?"+argStr;
+           if (newUrl===window.location.href)
+               return; // an identical history entry would need two clicks on the back button
+           if (gHistoryReplace)
+               history.replaceState({}, dsName, newUrl);
+           else
+               history.pushState({}, dsName, newUrl);
+        }
+    }
+
+    function shownDatasetName() {
+        /* return the name of the collection shown in the open dataset dialog, or the loaded dataset,
+         * or null if neither */
+        var dlg = $("#tpDialog");
+        if (dlg.length!==0 && dlg.attr("data-coll")!==undefined && dlg.is(":visible"))
+            return dlg.attr("data-coll");
+        if (db!==null && db.conf && db.conf.metaFields)
+            return db.name;
+        return null;
+    }
+
+    function onPopState(ev) {
+        /* the user pressed the browser's back or forward button: show the collection or the
+         * dataset in the URL, if it is not the one already shown. Other URL changes, e.g. the gene,
+         * are not undone. */
+        var newName = getDatasetNameFromUrl();
+        var oldName = shownDatasetName();
+        if (newName===oldName)
+            return;
+
+        // dataset already loaded, the dialog on top of it shows a collection: close the dialog
+        if (db!==null && db.conf && db.conf.metaFields && db.name===newName) {
+            $(".ui-dialog-content").dialog("close");
+            return;
+        }
+
+        // when going back up, select the dataset or collection we came from
+        var selName;
+        if (oldName!==null) {
+            var depth = (newName==="") ? 0 : newName.split("/").length;
+            selName = oldName.split("/").slice(0, depth+1).join("/");
+        }
+
+        loadCollectionInfo(newName, function(dsInfo) {
+            // the URL may have changed again while the file was loading
+            if (getDatasetNameFromUrl()!==newName)
+                return;
+            gHistoryReplace = true;
+            try {
+                if (dsInfo.metaFields)
+                    loadDataset(newName, false);
+                else
+                    openDatasetDialog(dsInfo, selName);
+            } finally {
+                gHistoryReplace = false;
+            }
+        });
     }
 
     function delVars(varNames) {
@@ -15651,7 +15990,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     }
 
     /* ==== MAIN ==== ENTRY FUNCTION */
-    function main(rootMd5) {
+    function main(rootMd5, markerMd5) {
         /* Load the site config first (it may set the login API endpoint), then
          * start the app. loadClientConf always calls back, even if cb.conf is
          * absent, so startup is never blocked by a missing config file. */
@@ -15662,8 +16001,12 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             // that md5 describes the wrong file: it would pin the cache-buster to
             // a value that never changes when the real one does, hiding new
             // datasets. Drop it and let loadConfig() fall back to a random buster.
-            if (cbUtil.dataRoot !== "")
+            // the same for the md5 of the marker database index
+            gMarkerMd5 = markerMd5 || null;
+            if (cbUtil.dataRoot !== "") {
                 rootMd5 = null;
+                gMarkerMd5 = null;
+            }
             loadProjectSubdomains(function() {
                 mainInit(rootMd5);
             });
@@ -15678,6 +16021,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         }
 
         changeUrl({"nc":null});
+        window.addEventListener("popstate", onPopState);
         setupKeyboard();
         // 'Open in IGV' links in the dataset info pane and the IGV toolbar button
         $(document).on("click", ".tpIgvLink", onIgvLinkClick);

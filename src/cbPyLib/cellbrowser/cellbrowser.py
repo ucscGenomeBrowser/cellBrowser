@@ -7114,10 +7114,14 @@ def copyAndReplace(inFname, outDir):
         ofh.write(data)
     logging.debug("Wrote version string %s into file %s, source was %s" % (repr(versionStr), inFname, outFname))
 
-MARKER_SOURCE_URL = "https://cells-test.gi.ucsc.edu/markers/"
+MARKER_SOURCE_URL = "https://cells.ucsc.edu/downloads/markers/"
 MARKER_SOURCE_DIR = "/usr/local/apache/htdocs-cells/downloads/markers/"
 
 MARKER_DB_FILES = [
+    # made by ucsc/processMarkers --curated from the tsv files in /hive/data/inside/cells/markers/curated/
+    # species "any": genes of several species, the browser matches gene names ignoring case
+    {"fname": "cbCurated.json", "label": "Cell Browser curated markers", "species": "any",
+     "dbUrl": None, "paperUrl": None},
     {"fname": "cellMarker2.0_human.json", "label": "CellMarker 2.0 (Human)", "species": "human",
      "dbUrl": "http://bio-bigdata.hrbmu.edu.cn/CellMarker/",
      "paperUrl": "https://doi.org/10.1093/nar/gkac947"},
@@ -7167,9 +7171,11 @@ def copyMarkers(outDir):
             else:
                 logging.warning("Could not find marker file locally or download from %s" % srcUrl)
 
+    # md5: cache-buster, the frontend loads the file as <name>?<md5>
     indexData = [
         {"name": e["fname"], "label": e["label"], "species": e["species"],
-         "dbUrl": e["dbUrl"], "paperUrl": e["paperUrl"]}
+         "dbUrl": e["dbUrl"], "paperUrl": e["paperUrl"],
+         "md5": md5WithPython(join(markerDir, e["fname"]))[:MD5LEN]}
         for e in MARKER_DB_FILES if e["fname"] in present
     ]
     indexPath = join(markerDir, "index.json")
@@ -7438,8 +7444,16 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
 </script>
    ''')
     ofh.write('<script>\n')
+    # cache-buster for downloads/markers/index.json, which has the md5s of the marker databases.
+    # copyMarkers() runs before this, in copyStatic()
+    markerIndex = join(outDir, "downloads", "markers", "index.json")
+    markerMd5 = ""
+    if isfile(markerIndex):
+        markerMd5 = md5WithPython(markerIndex)
+
     ofh.write("var rootMd5 = '%s';\n" % md5[:MD5LEN])
-    ofh.write('cellbrowser.main(rootMd5);\n')
+    ofh.write("var markerMd5 = '%s';\n" % markerMd5[:MD5LEN])
+    ofh.write('cellbrowser.main(rootMd5, markerMd5);\n')
     ofh.write('</script>\n');
     ofh.write('</html>\n')
 

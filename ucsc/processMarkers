@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import argparse, pathlib, json, csv
+import argparse, pathlib, json, csv, glob, os, sys
 from collections import Counter, defaultdict
 
 def dumpToJson(data, outputFile):
@@ -8,6 +8,90 @@ def dumpToJson(data, outputFile):
     jsonOut = open(outputFile, "w")
     json.dump(data, jsonOut)
     jsonOut.close()
+
+def readTsv(fname):
+    """ read a tab-sep file with a header line that starts with #, return a list of dicts.
+    Empty lines and other lines starting with # are skipped. """
+    rows = []
+    headers = None
+    with open(fname, encoding="utf8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line.strip()=="":
+                continue
+            if headers is None:
+                headers = line.lstrip("#").split("\t")
+                continue
+            if line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            fields += [""] * (len(headers)-len(fields))
+            rows.append(dict(zip(headers, fields)))
+    return rows
+
+def processCurated(inDir, outFname):
+    """ build the json file of the Cell Browser curated markers from the tsv files in inDir:
+    cellTypes.tsv (cellType, label, synonyms), publications.tsv (pmid, authors, year, journal, doi, title)
+    and any other .tsv file with marker genes (group, cellType, gene, species, context, pmid, note).
+    The output has the same structure as the other marker files: {"Any": {group: {cellType: {gene: evidence}}}},
+    plus "_cellTypes": {cellType: {"label":..., "synonyms":[...]}} with the long names of the cell types.
+    """
+    cellTypes = {}
+    for row in readTsv(os.path.join(inDir, "cellTypes.tsv")):
+        syns = [x.strip() for x in row["synonyms"].split(",") if x.strip()!=""]
+        cellTypes[row["cellType"]] = {"label": row["label"], "synonyms": syns}
+
+    pubs = {}
+    for row in readTsv(os.path.join(inDir, "publications.tsv")):
+        pubs[row["pmid"]] = row
+
+    markers = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
+    errors = []
+    usedCellTypes = set()
+    markerFiles = sorted(glob.glob(os.path.join(inDir, "*.tsv")))
+    for fname in markerFiles:
+        if os.path.basename(fname) in ["cellTypes.tsv", "publications.tsv"]:
+            continue
+        for row in readTsv(fname):
+            cellType = row["cellType"]
+            pmid = row["pmid"]
+            if cellType not in cellTypes:
+                errors.append("%s: cell type '%s' is not in cellTypes.tsv" % (fname, cellType))
+            if pmid not in pubs:
+                errors.append("%s: PMID %s is not in publications.tsv" % (fname, pmid))
+                continue
+            usedCellTypes.add(cellType)
+            pub = pubs[pmid]
+            evidence = {"source": "Cell Browser curated",
+                "Species": row["species"],
+                "Context": row["context"],
+                "Publication": "%s %s, %s" % (pub["authors"], pub["year"], pub["journal"]),
+                "PMID": pmid,
+                "DOI": pub["doi"]}
+            if row["note"]!="":
+                evidence["Note"] = row["note"]
+
+            # the same gene can be a marker of a cell type in several papers: join the values
+            geneDict = markers["Any"][row["group"]][cellType]
+            oldEvid = geneDict.get(row["gene"])
+            if oldEvid:
+                for key, val in evidence.items():
+                    oldVals = oldEvid.get(key, "").split("; ")
+                    if val not in oldVals:
+                        oldEvid[key] = "; ".join([v for v in oldVals if v!=""] + [val])
+            else:
+                geneDict[row["gene"]] = evidence
+
+    if errors:
+        for e in errors:
+            print("error: "+e, file=sys.stderr)
+        sys.exit(1)
+
+    data = dict(markers)
+    data["_cellTypes"] = {ct: info for ct, info in cellTypes.items() if ct in usedCellTypes}
+    dumpToJson(data, outFname)
+    geneCount = sum(len(genes) for groups in markers.values() for cts in groups.values() for genes in cts.values())
+    print("Wrote %s: %d cell types, %d cell type/gene pairs" % (outFname, len(usedCellTypes), geneCount))
 
 def main():
     # Set up script arguments
@@ -17,6 +101,8 @@ def main():
     parser.add_argument('-c', '--cm', type=str, help='marker file from CellMarker2.0')
     parser.add_argument('-p', '--pdb', type=str, help='marker file from PanglaoDB')
     parser.add_argument('-s', '--scb', type=str, help='marker file from singleCellBase')
+    parser.add_argument('-u', '--curated', type=str, help='directory with the tsv files of the Cell Browser curated markers, '
+        'writes cbCurated.json')
     args = parser.parse_args()
 
     if args.pdb:
@@ -125,6 +211,9 @@ def main():
     
         dumpToJson(cmMarkersHuman, 'cellMarker2.0_human.json')
         dumpToJson(cmMarkersMouse, 'cellMarker2.0_mouse.json')
+
+    if args.curated:
+        processCurated(args.curated, 'cbCurated.json')
 
 if __name__ == "__main__":
     main()
