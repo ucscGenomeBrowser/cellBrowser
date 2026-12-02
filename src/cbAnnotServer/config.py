@@ -35,8 +35,13 @@ class Config:
     # Password policy
     PASSWORD_MIN_LENGTH = 8
 
-    # Email — stubbed by default; flip CBANNOT_MAIL_BACKEND=smtp to enable Flask-Mail
+    # Email — stubbed by default. CBANNOT_MAIL_BACKEND=sendmail hands mail to the
+    # local sendmail program, as the Genome Browser does on the RR; =smtp sends
+    # through MAIL_SERVER/MAIL_PORT with Flask-Mail.
     MAIL_BACKEND = os.environ.get("CBANNOT_MAIL_BACKEND", "console")
+    SENDMAIL_PATH = os.environ.get("CBANNOT_SENDMAIL", "/usr/sbin/sendmail")
+    # envelope sender for sendmail (-f), where bounces go; default: the From address
+    MAIL_BOUNCE = os.environ.get("CBANNOT_MAIL_BOUNCE", "")
     MAIL_SERVER = os.environ.get("CBANNOT_MAIL_SERVER", "localhost")
     MAIL_PORT = int(os.environ.get("CBANNOT_MAIL_PORT", "25"))
     MAIL_USE_TLS = os.environ.get("CBANNOT_MAIL_USE_TLS", "false").lower() == "true"

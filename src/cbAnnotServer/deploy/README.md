@@ -70,10 +70,11 @@ cron watchdog sources). See `config.py` for the full list.
 | `CBANNOT_BIND` | `127.0.0.1:5051` (must match the ProxyPass target) |
 | `CBANNOT_COOKIE_SECURE` | `true` (site is HTTPS) |
 | `CBANNOT_SITE_BASE_URL` | `https://cells.ucsc.edu` (used in email links) |
-| `CBANNOT_MAIL_BACKEND` | `smtp` to actually send email; default `console` only prints tokens to the log (this is why verification emails don't arrive until it's flipped) |
-| `CBANNOT_MAIL_SERVER` | SMTP host, e.g. `localhost` (hgwdev/cells run a local Sendmail on port 25) |
-| `CBANNOT_MAIL_PORT` | `25` for the local MTA |
-| `CBANNOT_MAIL_FROM` | envelope/from address, e.g. `noreply@cells.ucsc.edu` |
+| `CBANNOT_MAIL_BACKEND` | `sendmail` (the RR) hands mail to the local sendmail program like the Genome Browser's hgLogin; `smtp` sends through a mail server; default `console` only prints tokens to the log (this is why verification emails don't arrive until it's set) |
+| `CBANNOT_MAIL_FROM` | From address, `cells@ucsc.edu` on the RR, so replies reach the team |
+| `CBANNOT_MAIL_BOUNCE` | with `sendmail`: where bounces go (`-f`); default the From address |
+| `CBANNOT_SENDMAIL` | with `sendmail`: the program, default `/usr/sbin/sendmail` |
+| `CBANNOT_MAIL_SERVER`, `CBANNOT_MAIL_PORT` | with `smtp`: the mail server, e.g. `localhost` and `25` |
 | `CBANNOT_PROVIDERS_CONF` | path to the sign-in provider conf file; default `/cluster/home/otto/cellsServer/etc/providers.conf` (see OAuth below) |
 | `DE_DATA_HOSTS` | optional; hosts a DE job's dataUrl may name. The default covers the cells sites |
 | `DE_MAX_JOBS_PER_REQUESTER` / `DE_MAX_JOBS_TOTAL` | optional; DE queue limits (2 / 20) |
@@ -84,12 +85,18 @@ cron watchdog sources). See `config.py` for the full list.
 
 The service ships with `CBANNOT_MAIL_BACKEND=console`, which **prints** the
 verification link to the log and sends nothing — handy in dev, but it means real
-signups never receive an email. To actually send, set on the running service:
+signups never receive an email. To actually send, the same way the Genome
+Browser's sign-up mail goes out (sendmail -t -oi -f BOUNCE), set:
+```
+CBANNOT_MAIL_BACKEND=sendmail
+CBANNOT_MAIL_FROM=cells@ucsc.edu
+```
+or, to go through a mail server instead:
 ```
 CBANNOT_MAIL_BACKEND=smtp
 CBANNOT_MAIL_SERVER=localhost      # local Sendmail listens on :25
 CBANNOT_MAIL_PORT=25
-CBANNOT_MAIL_FROM=noreply@cells.ucsc.edu
+CBANNOT_MAIL_FROM=cells@ucsc.edu
 ```
 then restart gunicorn (on cells the otto watchdog re-launches it and re-sources
 the env file). Signup no longer 500s if the MTA hiccups — the account is still
