@@ -212,12 +212,21 @@ requester is copied, and reuse doesn't count toward the per-person limit.
 
 ## Job log
 
-The worker appends one TSV row per finished job to `DE_JOB_LOG` (default
-`deJobs.tsv` next to `DE_JOBS_DIR`) — for seeing who uses the feature and how it
-performs. Columns: `timestamp, jobId, requester, remote, dataset, field, groupA,
-groupB, method, n_pop1, n_pop2, n_genes, runtime_s, status`. The requester
-(logged-in email, else client IP) is captured by the submit API into the spec's
-`_meta` and read back here; `status` is `done`/`failed`/`canceled`/`timeout`.
+One TSV row per finished comparison goes to `DE_JOB_LOG`, for seeing who uses
+the feature and how (`jobLog.py` documents every column). The worker writes a
+row for each job it runs, expires or finds left behind by a dead worker; the web
+service, when `DE_JOB_LOG` is set in its settings too, writes the rows no worker
+sees: reused results and jobs canceled before they started. On a machine running
+both they share the file, under a lock. Columns: `timestamp, jobId, requester,
+remote, dataset, field, groupA, groupB, requested, n_pop1, n_pop2, n_genes,
+runtime_s, status, test, source, lane, reused_from`. `requested` is the test
+asked for (often `auto`), `test` the one that ran, `source` `matrix` or `totals`.
+`status` is `done`, `failed`, `timeout`, `canceled`, `expired` (waited too long
+in the queue) or `interrupted` (its worker died). A file with older columns is
+renamed `deJobs-oldcolumns-<time>.tsv` by the first new write, not mixed in. The
+file is meant to be rotated with logrotate's `copytruncate`; the header comes
+back in each emptied file. The table rows are deleted after `DE_RETENTION_DAYS`;
+this file is the long-term record.
 
 `spec.json` shape and the population selector types (`field`/`cluster`,
 `cellIds`, `cellIdx`) are documented in `runDeJob.py`'s header.

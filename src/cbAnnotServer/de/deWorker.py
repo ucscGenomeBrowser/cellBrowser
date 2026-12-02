@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import create_engine, text
 
 import dbconn
+import jobLog
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS_DIR   = os.environ.get("DE_JOBS_DIR", "/cluster/home/otto/cellsServer/deJobs")
@@ -156,6 +157,7 @@ def recoverOrphans():
                 "WHERE job_id=:j AND state='running'", t=now(), j=jobId).rowcount
         if n:
             log("marked %s, left running by %s, as failed" % (jobId, worker))
+            _logFromTable(jobId, "interrupted")
     # and scratch dirs of jobs nobody is running (only names this worker makes)
     for name in os.listdir(JOBS_DIR):
         if re.match(r"^de_[0-9a-f]{12}$", name) and name not in live:
@@ -165,17 +167,22 @@ def recoverOrphans():
 def expireOld():
     """Drop queued jobs nobody is waiting for any more (the browser stops
     polling after an hour), e.g. after the worker was down for a while."""
-    n = sql("UPDATE cbDeJobs SET state='failed', finished_at=:t, "
-            "error='This comparison waited too long to start. Please run it again.' "
-            "WHERE state='queued' AND created_at < :cut",
-            t=now(), cut=now() - timedelta(seconds=QUEUE_STALE)).rowcount
+    old = [r[0] for r in sql("SELECT job_id FROM cbDeJobs WHERE state='queued' AND created_at < :cut",
+                             cut=now() - timedelta(seconds=QUEUE_STALE)).fetchall()]
+    n = 0
+    for jobId in old:       # one at a time, so a cancel in the meantime wins cleanly
+        if sql("UPDATE cbDeJobs SET state='failed', finished_at=:t, "
+               "error='This comparison waited too long to start. Please run it again.' "
+               "WHERE job_id=:j AND state='queued'", t=now(), j=jobId).rowcount:
+            n += 1
+            _logFromTable(jobId, "expired")
     if n:
         log("dropped %d queued job(s) older than %ds" % (n, QUEUE_STALE))
 
 
 def takeNext():
     """Claim the next queued job in this worker's lanes, fast ones first, then
-    oldest. Returns (job_id, spec dict) or None."""
+    oldest. Returns (job_id, spec dict, lane) or None."""
     lanes = " OR ".join(["lane=:l%d" % i for i in range(len(LANES))]
                         + (["lane IS NULL"] if "slow" in LANES else []))
     row = sql("SELECT job_id FROM cbDeJobs WHERE state='queued' AND (" + lanes + ") "
@@ -188,8 +195,8 @@ def takeNext():
                "WHERE job_id=:j AND state='queued'", me=ME, t=now(), j=jobId).rowcount
     if took != 1:          # canceled or taken in the meantime
         return None
-    spec = sql("SELECT spec FROM cbDeJobs WHERE job_id=:j", j=jobId).scalar()
-    return jobId, json.loads(spec)
+    spec, lane = sql("SELECT spec, lane FROM cbDeJobs WHERE job_id=:j", j=jobId).first()
+    return jobId, json.loads(spec), lane or "slow"
 
 
 def cancelRequested(jobId):
@@ -259,7 +266,7 @@ def _readJsonFile(path):
         return None
 
 
-def runJob(jobId, spec):
+def runJob(jobId, spec, lane=""):
     """Run one job in a subprocess (runDeJob.py <jobId>) in a scratch dir,
     copying its progress to the row, checking for a cancel and the timeout."""
     jobdir = os.path.join(JOBS_DIR, jobId)
@@ -330,69 +337,31 @@ def runJob(jobId, spec):
             except OSError:
                 pass
         log("job %s %s rc=%s in %.1fs" % (jobId, logStatus, p.returncode, runtime))
-    _logJob(jobId, spec, res or {}, logStatus, runtime)
+    _logJob(jobId, spec, res or {}, logStatus, runtime, lane)
     shutil.rmtree(jobdir, ignore_errors=True)
 
 
 # ---- per-job TSV log ------------------------------------------------------
 
-_LOG_HEADER = ("timestamp\tjobId\trequester\tremote\tdataset\tfield\tgroupA\t"
-               "groupB\tmethod\tn_pop1\tn_pop2\tn_genes\truntime_s\tstatus")
-
-
-def _popField(p):
-    return p.get("field", "") if isinstance(p, dict) else ""
-
-
-def _popSummary(p):
-    """Compact human summary of a population selector for the log."""
-    if p == "rest":
-        return "rest"
-    if isinstance(p, dict):
-        if p.get("type") == "cellIds" or "ids" in p:
-            s = "cells:%d" % len(p.get("ids", []))
-        else:
-            s = "+".join(str(v) for v in p.get("values", []))
-        f = p.get("filter")
-        if f and f.get("field"):
-            val = ("+".join(str(v) for v in f["values"])
-                   if f.get("values") is not None else f.get("value"))
-            s += " [%s=%s]" % (f.get("field"), val)
-        return s
-    return ""
-
-
-def _tsv(v):
-    return str(v).replace("\t", " ").replace("\r", " ").replace("\n", " ")
-
-
-def _logJob(jobId, spec, res, status, runtime_s):
-    """Append one TSV row for a finished job (any outcome). Best-effort."""
-    meta = spec.get("_meta") or {}
-    p1, p2 = spec.get("pop1"), spec.get("pop2")
-    row = [
-        time.strftime("%Y-%m-%d %H:%M:%S"),
-        jobId,
-        meta.get("requester") or "",
-        meta.get("remote") or "",
-        spec.get("dataset") or "",
-        _popField(p1) or _popField(p2) or "",
-        _popSummary(p1),
-        _popSummary(p2),
-        spec.get("method") or "",
-        res.get("n_pop1", ""),
-        res.get("n_pop2", ""),
-        len(res["genes"]) if isinstance(res.get("genes"), list) else "",
-        "%.2f" % runtime_s,
-        status,
-    ]
-    line = "\t".join(_tsv(c) for c in row)
+def _logFromTable(jobId, status):
+    """Log a job that ended without running here (expired in the queue, or left
+    behind by a worker that died), from what the table knows about it."""
     try:
-        newfile = not os.path.exists(DE_JOB_LOG)
-        with open(DE_JOB_LOG, "a") as fh:
-            if newfile:
-                fh.write(_LOG_HEADER + "\n")
-            fh.write(line + "\n")
+        spec, lane, started = sql("SELECT spec, lane, started_at FROM cbDeJobs WHERE job_id=:j",
+                                  j=jobId).first()
+        spec = json.loads(spec or "{}")
+    except Exception as e:
+        log("could not read %s for the job log: %s" % (jobId, e))
+        return
+    runtime = (now() - started).total_seconds() if started else None
+    _logJob(jobId, spec, {}, status, runtime, lane or "slow")
+
+
+def _logJob(jobId, spec, res, status, runtime_s, lane=""):
+    """Append one row for a finished job (any outcome) to DE_JOB_LOG
+    (jobLog.py has the columns). Best-effort."""
+    try:
+        jobLog.append(DE_JOB_LOG, jobLog.row(jobId, spec, res, status, runtime_s, lane=lane))
     except OSError as e:
         log("could not append to job log %s: %s" % (DE_JOB_LOG, e))
 

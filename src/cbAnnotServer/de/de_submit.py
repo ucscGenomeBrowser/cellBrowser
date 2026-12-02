@@ -53,10 +53,11 @@ from extensions import db
 from models import DeJob
 
 try:
-    from . import deCache, dePlan
+    from . import deCache, dePlan, jobLog
 except ImportError:          # run standalone
     import deCache
     import dePlan
+    import jobLog
 
 bp = Blueprint("de", __name__)
 
@@ -227,6 +228,34 @@ def _reusable(specHash, stamp):
             .order_by(DeJob.id.desc()).first())
 
 
+def _logRow(jobId, spec, res, status, lane, reusedFrom=""):
+    """The job log (jobLog.py) gets a row here for the jobs no worker sees: a
+    reused result, and a job canceled before it started. Only when DE_JOB_LOG
+    is set. Best-effort."""
+    path = _cfg("DE_JOB_LOG")
+    if not path:
+        return
+    try:
+        if isinstance(spec, str):
+            spec = json.loads(spec or "{}")
+        jobLog.append(path, jobLog.row(jobId, spec, res, status, lane=lane or "slow",
+                                       reusedFrom=reusedFrom))
+    except (OSError, ValueError) as e:
+        current_app.logger.warning("could not append to job log %s: %s", path, e)
+
+
+def _logReused(jobId, stored, old):
+    if not _cfg("DE_JOB_LOG"):
+        return
+    try:
+        res = json.loads(gzip.decompress(old.result))      # for the test and source
+    except Exception:
+        res = {}
+    res = {"method": res.get("method"), "source": res.get("source"),
+           "n_pop1": old.n_pop1, "n_pop2": old.n_pop2, "n_genes": old.n_genes}
+    _logRow(jobId, stored, res, "done", old.lane, reusedFrom=old.job_id)
+
+
 def _submit(feSpec):
     spec = translateSpec(feSpec)
     who = _localRequester()
@@ -253,6 +282,7 @@ def _submit(feSpec):
                     reused_from=old.job_id, lane=old.lane)
         db.session.add(job)
         db.session.commit()
+        _logReused(job.job_id, stored, old)
         return {"jobId": job.job_id, "status": "submitted"}, 200
 
     busy = _queueBusy(key)
@@ -326,6 +356,8 @@ def _cancel(jobId):
         db.session.query(DeJob).filter_by(id=job.id, state="running").update(
             {"cancel_requested": True}, synchronize_session=False)
     db.session.commit()
+    if n:                   # a running job is logged by the worker that stops it
+        _logRow(job.job_id, job.spec, {}, "canceled", job.lane)
     return {"jobId": job.job_id, "status": "canceling"}
 
 
