@@ -685,9 +685,10 @@
     "catlas-paired-tag": "CATLAS Adult Mouse Brain Paired-Tag",
     "sea-ad-brain-atac": "SEA-AD Brain ATAC",
     "allen-basal-ganglia-atac": "Allen Basal Ganglia ATAC",
-    "flybrain-atac": "Fly Brain"
+    "flybrain-atac": "Fly Brain",
+    "brainvar": "BrainVar"
   },
-  "_dataset_labels_doc": "Override for dataset_label(collection) when a collection has no cellbrowser.conf on disk (e.g. the extra_collections track dumps). Checked before the cellbrowser.conf lookup.",
+  "_dataset_labels_doc": "Override for dataset_label(collection) when a collection has no cellbrowser.conf on disk (e.g. the extra_collections track dumps). Checked before the cellbrowser.conf lookup. Also used to keep a label short when the cellbrowser.conf shortLabel already carries a parenthetical: brainvar's is \"Human Brain Development (BrainVar)\", which nests inside the \"(dataset)\" suffix of every longLabel.",
   "extra_collections": [
     {
       "collection": "catlas-mouse-brain",

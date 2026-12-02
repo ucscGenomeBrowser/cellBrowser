@@ -1447,7 +1447,7 @@ def track_labels(row, lf):
 
 
 def render_child(child_name, composite, row, lf, color=None, long_override=None,
-                 short_override=None, default_off=False):
+                 short_override=None, default_off=False, visibility=None):
     """Build the faceted child stanza. Curated tracks (lf set) copy their curated
     settings verbatim; orphan/hub-less tracks (lf None) get a generated stanza
     (bigWigInfo min/max + pragmatic defaults). shortLabel/longLabel are set from
@@ -1517,6 +1517,14 @@ def render_child(child_name, composite, row, lf, color=None, long_override=None,
     if color and "color" not in emitted:
         lines.append("color " + color)
         emitted.add("color")
+
+    # A source hub's own `visibility` is dropped (DROP_KEYS); the caller decides. Peak
+    # calls are drawn dense: in full or pack mode hgTracks labels every peak with its
+    # bigBed item name, which in these files is a meaningless id ("peak_379046"), and the
+    # left margin fills with those instead of the track label. Dense shows the label.
+    if visibility:
+        lines.append("visibility " + visibility)
+        emitted.add("visibility")
 
     short, long_ = track_labels(row, lf)
     lines.append("shortLabel " + (short_override or short)[:50])
@@ -1823,7 +1831,8 @@ def main():
                 generic_class[(r["collection"], celltype, _ckey, _cls)] += 1
             tchildren.append(render_child(tcomp + "_" + idval, tcomp, r, lf,
                                           color=child_color, long_override=long_label,
-                                          short_override=short_label, default_off=True))
+                                          short_override=short_label, default_off=True,
+                                          visibility="dense" if dtype == "peaks" else None))
             comp_colls[tcomp].add(r["collection"])
             # Dataset column: id|label form -> displays the human short label and
             # links to ?ds=<slug> (subtrackUrls render splits on '|', uses the id/slug
