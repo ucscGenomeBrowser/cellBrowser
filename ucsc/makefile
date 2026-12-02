@@ -91,9 +91,10 @@ install-annot: check-otto check-annot-prefix check-clean-annot
 	    md5sum $$files ) > INSTALLED.txt
 	@head -2 ${ANNOT}/INSTALLED.txt
 ifeq (${CELLSSERVER},/cluster/home/otto/cellsServer)
-	@echo "Now restart both, as otto on hgwdev:"
+	@echo "Now restart the web service and both DE workers, as otto on hgwdev:"
 	@echo "  ${ANNOT}/deploy/restart-gunicorn.sh hard"
 	@echo "  ${ANNOT}/de/deploy/restart-worker.sh"
+	@echo "  DE_ENV_FILE=${CELLSSERVER}/etc/de-fast.env ${ANNOT}/de/deploy/restart-worker.sh"
 else
 	@echo "Nothing runs from ${CELLSSERVER} on this machine, so there is nothing to restart."
 	@echo "If this is the copy for cells.ucsc.edu, cellsPush sends it to the RR nodes."
