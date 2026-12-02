@@ -236,8 +236,11 @@ DE_READ_LOCAL=1 DE_WORKER_PYTHON=/path/to/env/bin/python \
   /path/to/env/bin/python deWorker.py
 ```
 
-`CBANNOT_DATABASE_URI` is required and is the same database the web service
-uses (an `sqlite:///` file works for local development). Everything else is
+`CBANNOT_DATABASE_URI` is the same database the web service uses (an
+`sqlite:///` file works for local development). Instead of it, set
+`CBANNOT_HGCONF=/usr/local/apache/cgi-bin/hg.conf` to use the Genome Browser's
+`central.*` settings; the file is read again for each new connection, so a
+changed password needs no restart (`dbconn.py`). One of the two is required. Everything else is
 optional; see the `deWorker.py` header for the list: `DE_JOBS_DIR` (scratch,
 default `/cluster/home/otto/cellsServer/deJobs`), `DE_READ_LOCAL`,
 `DE_CBBUILD_DIR`, `DE_WORKER_PYTHON`, `DE_POLL_SEC`, `DE_JOB_TIMEOUT`,

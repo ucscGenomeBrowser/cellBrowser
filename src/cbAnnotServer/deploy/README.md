@@ -64,7 +64,8 @@ cron watchdog sources). See `config.py` for the full list.
 | Variable | Production value |
 |----------|------------------|
 | `CBANNOT_SECRET_KEY` | the long random string from step 3 |
-| `CBANNOT_DATABASE_URI` | `mysql+pymysql://USER:PASSWORD@HOST/hgcentral?charset=utf8mb4` (URL-encode special characters in the password) |
+| `CBANNOT_HGCONF` | `/usr/local/apache/cgi-bin/hg.conf`: use the Genome Browser's `central.*` host, user, password and db, re-read for each new connection, so a changed password needs no restart |
+| `CBANNOT_DATABASE_URI` | instead of `CBANNOT_HGCONF`: `mysql+pymysql://USER:PASSWORD@HOST/hgcentral?charset=utf8mb4` (URL-encode special characters in the password). Set one, not both |
 | `CBANNOT_MAX_CONTENT_LENGTH` | optional; largest request in bytes, default 12 MB so a save fits MySQL's 16 MB limits |
 | `CBANNOT_BIND` | `127.0.0.1:5051` (must match the ProxyPass target) |
 | `CBANNOT_COOKIE_SECURE` | `true` (site is HTTPS) |

@@ -19,7 +19,8 @@ Taking a job is a conditional UPDATE (state queued -> running), so two workers
 could share a queue safely, though one is the plan.
 
 Config via environment:
-    CBANNOT_DATABASE_URI  the database, as for the web service (required)
+    CBANNOT_DATABASE_URI  the database, as for the web service, or instead
+    CBANNOT_HGCONF        the Genome Browser hg.conf whose central.* to use (dbconn.py)
     DE_JOBS_DIR       scratch directory for running jobs (default /cluster/home/otto/cellsServer/deJobs)
     DE_JOB_LOG        append-only TSV, one row per finished job (default deJobs.tsv next to DE_JOBS_DIR)
     DE_CBBUILD_DIR    cbBuild web output root (dataset dirs; runDeJob reads it)
@@ -47,6 +48,8 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import create_engine, text
+
+import dbconn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS_DIR   = os.environ.get("DE_JOBS_DIR", "/cluster/home/otto/cellsServer/deJobs")
@@ -77,14 +80,13 @@ def db():
     every query sees rows the web service committed since the last one."""
     global _engine
     if _engine is None:
-        uri = os.environ.get("CBANNOT_DATABASE_URI")
-        if not uri:
-            raise SystemExit("set CBANNOT_DATABASE_URI (the web service's database)")
-        args = {}
-        if uri.startswith("mysql"):
-            args["connect_args"] = {"init_command":
-                "SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'"}
-        _engine = create_engine(uri, pool_pre_ping=True, pool_recycle=3600, **args)
+        if not (os.environ.get("CBANNOT_DATABASE_URI") or os.environ.get("CBANNOT_HGCONF")):
+            raise SystemExit("set CBANNOT_DATABASE_URI or CBANNOT_HGCONF (the web service's database)")
+        try:
+            uri, opts = dbconn.engineSettings()
+        except (OSError, ValueError) as e:
+            raise SystemExit("database settings: %s" % e)
+        _engine = create_engine(uri, **opts)
     return _engine
 
 
