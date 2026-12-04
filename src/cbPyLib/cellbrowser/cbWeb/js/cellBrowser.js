@@ -12083,6 +12083,11 @@ var cellbrowser = function() {
             }
             document.body.removeChild(perturbProbe);
 
+            // A single-choice selectize that already holds a value ignores all typing, and
+            // "All cells" is always selected, so you could never search the perturbations.
+            // Empty the box while the list is open, put the old choice back if nothing new was
+            // picked. maxOptions: by default only the first 1000 options are ever listed.
+            var perturbLastVal = "tpPerturb_none";
             $("#tpExprPerturbCombo").selectize({
                 options: perturbOpts,
                 items: ["tpPerturb_none"],
@@ -12090,9 +12095,22 @@ var cellbrowser = function() {
                 labelField: "text",
                 searchField: "text",
                 maxItems: 1,
+                maxOptions: perturbOpts.length,
                 closeAfterSelect: true,
-                onChange: function(val) { onExprPerturbFilterChange(); }
+                onDropdownOpen: function() { if (this.getValue()) this.clear(true); },
+                onDropdownClose: function() { if (!this.getValue()) this.setValue(perturbLastVal, true); },
+                onBlur: function() { if (!this.getValue()) this.setValue(perturbLastVal, true); },
+                onChange: function(val) {
+                    if (!val || val === perturbLastVal) return;
+                    perturbLastVal = val;
+                    onExprPerturbFilterChange();
+                }
             });
+            // buildToolBar replaces Selectize.prototype.search with one that returns every option
+            // (the gene combo searches server-side). This list is local, so restore real filtering.
+            $("#tpExprPerturbCombo")[0].selectize.search = function(query) {
+                return this.sifter.search(query, this.getSearchOptions());
+            };
 
             // lock selectize control width with !important so selection changes don't resize it
             var perturbStyleEl = document.createElement('style');
