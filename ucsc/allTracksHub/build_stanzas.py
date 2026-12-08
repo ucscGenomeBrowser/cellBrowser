@@ -207,6 +207,10 @@ CELLTYPE_SPELLING = [
     # the dataset means the glutamate-releasing neuron class (glutamatergic);
     # 'glutaminergic' is not a cell class and splits the facet.
     (r"\bglutaminergic\b",      "glutamatergic"),
+    # the rolled-up Cell type hid these two (rollup overrides mapped them away); the
+    # fine name is shown now, so fix them at the source spelling
+    (r"\bcilliated\b",          "ciliated"),
+    (r"\bsk muscle\b",          "skeletal muscle"),
 ]
 
 
@@ -283,9 +287,26 @@ def expand_acronym_from_label(ct, longlabel):
     m = re.search(re.escape(ct) + r"\s*-\s*([A-Za-z][^(]*?)(?=\s*\(|\s+-\s+|$)", longlabel)
     if m:
         exp = re.sub(r"\s+", " ", m.group(1)).strip(" .-")
-        if 3 <= len(exp) <= 60 and exp.lower() != ct.lower():
+        if 3 <= len(exp) <= 60 and exp.lower() != ct.lower() and not _assay_phrase(exp):
             return exp[:1].upper() + exp[1:]
     return ct
+
+
+# The same '<X> - <Y>' shape is also how some hubs describe the DATA, not the cell:
+# fetal-lung-atlas 'AT1/AT2 - scATAC-seq signal', putamen-asd 'COP - snATAC-seq signal',
+# zebrafish-neural-atac 'ADULT_Diencephalon_C1 - scATAC-seq signal'. Read as an acronym
+# expansion, every track in those datasets got the Cell type 'ScATAC-seq signal' (251
+# tracks). A phrase built from assay words or a data-type word is not an expansion.
+# 'peak' is deliberately NOT here: olg-dyn-eae-multiome labels the disease stage that
+# way ('Astro_Peak', EAE peak), and its acronym expansions must survive. The peak-call
+# labels are still caught by 'reproducible' and the scATAC-seq words in GENERIC.
+_ASSAY_WORD_RE = re.compile(r"\b(signal|coverage|pileup|reads|bigwig|bigbed|"
+                            r"reproducible|pseudobulk|tracks?)\b", re.I)
+
+
+def _assay_phrase(exp):
+    words = [w for w in re.split(r"[\s,;]+", exp.lower()) if w]
+    return any(w in GENERIC for w in words) or bool(_ASSAY_WORD_RE.search(exp))
 
 
 # per-dataset acronym -> expansion, keys lower-cased for case-insensitive match
@@ -431,15 +452,30 @@ def harmonize_celltype(r, lf, canon):
     name the faceted composite uses, instead of falling back to the raw filename. One
     implementation, so those labels cannot drift from the facet values."""
     base = raw_celltype(r, lf)
-    ct = canon.get(base, base)
-    ct = rollup_celltype(ct)
+    fine = canon.get(base, base)
+    rolled = rollup_celltype(fine)
+    # Two names come back. `legacy` is the rolled-up name, which was the Cell type while
+    # Cell type was a facet and had to stay short; Cell class is the facet now, so it is
+    # kept only for what was built on it -- the class/color lookup and the shortLabel --
+    # which therefore do not change. `ct` keeps the subtype detail the rollup dropped
+    # ("LAMP5 interneuron", "Smooth muscle (Colon)", "Interneuron (CCK)") and is what
+    # the Cell type column and the longLabel show.
     xw_tissue = xw_life = xw_cond = ""
+    ct, legacy = fine, rolled
     cw = CELLTYPE_CROSSWALK.get(r["collection"])
-    if cw and ct in cw:
-        ct, _color, xw_tissue, xw_life, xw_cond = cw[ct]
+    if cw:
+        for _k in (rolled, fine):          # crosswalks were keyed on the rolled name
+            if _k in cw:
+                ct, _color, xw_tissue, xw_life, xw_cond = cw[_k]
+                legacy = ct
+                break
     if ct:
-        ct = normalize_celltype_final(ct)      # None => QC cluster
-    return ct, xw_tissue, xw_life, xw_cond
+        ct = normalize_celltype_final(ct)                   # None => QC cluster
+    if legacy:
+        legacy = normalize_celltype_final(legacy, legacy=True)
+    if ct is None or legacy is None:
+        return None, xw_tissue, xw_life, xw_cond, None
+    return ct, xw_tissue, xw_life, xw_cond, legacy
 
 
 def indent_stanza(stanza, width=4):
@@ -628,12 +664,37 @@ CT_ALIAS = {
     "mature oligodendrocyte": "Oligodendrocyte",
     "oligodendrocyte precursor": "Oligodendrocyte precursor cell",
 }
-def normalize_celltype_final(ct):
+def strip_redundant_acronym(ct):
+    """Drop a trailing all-caps parenthetical only when it abbreviates the name before
+    it: "Oligodendrocyte precursor (OPC)", "Committed oligodendrocyte precursor (COP)".
+    A marker gene in the same position is a subtype and stays: "Interneuron (CCK)",
+    "Interneuron (SST)" were losing their subtype to the earlier unconditional strip."""
+    m = re.match(r"^(.*?)\s*\(([A-Z0-9]+)\)\s*$", ct)
+    if not m:
+        return ct
+    head, acr = m.group(1).strip(), m.group(2)
+    initials = "".join(w[0] for w in re.split(r"[\s/-]+", head) if w).upper()
+    if len(initials) >= 2 and acr.startswith(initials):
+        return head
+    return ct
+
+def normalize_celltype_final(ct, legacy=False):
     """Return the cleaned cell-type facet value, or None for a QC cluster (caller
-    drops that track)."""
+    drops that track). legacy=True reproduces the old cleanup exactly (for the rolled-up
+    name, which must not change because the shortLabel and class lookup use it)."""
     if not ct:
         return ct
-    ct = re.sub(r"\s*\([A-Z0-9]+\)\s*$", "", ct).strip()   # strip trailing (OPC)/(COP)
+    if legacy:
+        ct = re.sub(r"\s*\([A-Z0-9]+\)\s*$", "", ct).strip()   # trailing (OPC)/(COP)
+    else:
+        ct = strip_redundant_acronym(ct)                    # "... (OPC)"/"... (COP)"
+        # fine names come straight from the source, often plural ("LAMP5
+        # interneurons"); "All cells"/"All immune cells" name a pool, keep the plural
+        # A name that lists two cell types ("Astrocytes and oligodendrocytes") keeps
+        # the plural too. A trailing cluster number may follow ("Neurons 2").
+        if not ct.lower().startswith("all ") and " and " not in ct.lower():
+            ct = re.sub(r"\b(\w*(?:neuron|cell|cyte|blast|phage))s(\s+\d+[a-z]?)?$",
+                        r"\1\2", ct, flags=re.I)
     if CT_QC_RE.match(ct):
         return None                                         # QC -> drop the track
     ct = CT_ALIAS.get(ct.lower(), ct)                       # merge redundant synonyms
@@ -660,6 +721,16 @@ def sea_ad_facets(r, stem):
 # temporal gyrus (SEA-AD Brain ATAC)"). Generic/uninformative facet values are left out.
 _GENERIC_TISSUE = {"", "unknown", "brain", "multiple", "whole body"}
 _GENERIC_COND = {"", "unknown", "healthy"}
+def condition_label(cond):
+    """Label form of a Condition facet value. A track pooled across several
+    conditions carries them comma-separated ("Autism,Neurotypical"), which the
+    faceted table splits so the track is listed under each one; the label reads
+    "Autism and neurotypical". Acronyms (all caps) keep their case."""
+    parts = [p.strip() for p in (cond or "").split(",") if p.strip()]
+    if len(parts) < 2:
+        return cond
+    rest = [p if p.isupper() else p[0].lower() + p[1:] for p in parts[1:]]
+    return ", ".join([parts[0]] + rest[:-1]) + " and " + rest[-1]
 def build_long_label(celltype, cond, tissue, dataset, fallback, extra="", variant=""):
     """Readable longLabel from the facets; falls back to the source label when there
     is no usable cell type. `extra` is an optional dataset-specific descriptor added
@@ -671,7 +742,7 @@ def build_long_label(celltype, cond, tissue, dataset, fallback, extra="", varian
         return "%s, %s" % (fallback, variant) if (fallback and variant) else fallback
     parts = [celltype]
     if cond and cond.lower() not in _GENERIC_COND:
-        parts.append(cond)
+        parts.append(condition_label(cond))
     if tissue and tissue.lower() not in _GENERIC_TISSUE:
         parts.append(tissue)
     if extra:
@@ -896,7 +967,27 @@ _LONGLABEL_RE = re.compile(r"^longLabel (.*)$", re.M)
 _BDU_RE = re.compile(r"^bigDataUrl (.*)$", re.M)
 
 
-def disambiguate_labels(children, meta_rows):
+def apply_fine_long_labels(children, meta_rows):
+    """Swap each subtrack's longLabel (and _Name) for the one built on the fine cell
+    type, then qualify only the fine labels that still collide.
+
+    disambiguate_labels has already run on the rolled-up labels; that pass is kept as it
+    was because it also sets the shortLabels, which stay on the rolled-up name. The code
+    it put in a longLabel is dropped when the fine name alone is unique ("Interneuron
+    (projNeuron_LDSCgroup-LAMP5_...)" -> "LAMP5 interneuron") and comes back via the
+    long-only pass below when it is not ("Pericyte (General), peaks
+    (Pericyte_General_1)")."""
+    for i, row in enumerate(meta_rows):
+        fl = row.get("__fine_long")
+        if not fl or i >= len(children):
+            continue
+        children[i] = _LONGLABEL_RE.sub(lambda mo, fl=fl: "longLabel " + fl,
+                                        children[i], count=1)
+        row["_Name"] = fl
+    return disambiguate_labels(children, meta_rows, short=False)
+
+
+def disambiguate_labels(children, meta_rows, short=True):
     """Make every subtrack label in one composite unique, in place.
 
     The cell-type facets are rollups on purpose, so many subtracks legitimately share a
@@ -978,7 +1069,8 @@ def disambiguate_labels(children, meta_rows):
                 head = _fit(keep, room) if (keep and room >= 2) else ""
                 return "shortLabel " + (("%s %s" % (head, pretty)).strip()
                                         if head else pretty)
-            stanza = _SHORTLABEL_RE.sub(_short, stanza, count=1)
+            if short:
+                stanza = _SHORTLABEL_RE.sub(_short, stanza, count=1)
             children[i] = stanza
             if i < len(meta_rows):
                 m3 = _LONGLABEL_RE.search(stanza)
@@ -1691,7 +1783,7 @@ def main():
                 # Predictions"), which is where nearly every remaining underscore came
                 # from. Build them from the same harmonized cell type the faceted
                 # composite uses, plus the prediction method when the filename names one.
-                _ict, _, _, _ = harmonize_celltype(r, lf, celltype_canon)
+                _, _, _, _, _ict = harmonize_celltype(r, lf, celltype_canon)
                 _imeth = _imeth_short = ""
                 for _pat, _lng, _sht in PEAK_METHOD:
                     _sfxp = _pat.rstrip("$")
@@ -1779,7 +1871,8 @@ def main():
                 _ct_matchkey(_pre)) if _pre else None
             if ct_tissue:
                 tissue = ct_tissue
-            celltype, xw_tissue, xw_life, xw_cond = harmonize_celltype(r, lf, celltype_canon)
+            fine_ct, xw_tissue, xw_life, xw_cond, celltype = harmonize_celltype(
+                r, lf, celltype_canon)
             # QC clusters (doublet / low-quality / batch) are not cell types
             if celltype is None and _pre:
                 qc_dropped.append("%s\t%s" % (asm, idbase))
@@ -1814,6 +1907,10 @@ def main():
             var_long, var_short = track_variant(r, lf, stem, dtype, modality)
             long_label = build_long_label(celltype, cond_v, tissue_v, ds_label,
                                           track_labels(r, lf)[1], extra_lbl, var_long)
+            # the same label on the fine cell type; swapped in after disambiguation
+            # (apply_fine_long_labels), so the shortLabels come out exactly as before
+            fine_long = build_long_label(fine_ct, cond_v, tissue_v, ds_label,
+                                         track_labels(r, lf)[1], extra_lbl, var_long)
             # facet values that only the longLabel spells out, compacted for the
             # shortLabel (SEA-AD region + ADNC, CATLAS aging age)
             _sft = short_facet_tokens(r, cond_v, tissue_v, extra_lbl)
@@ -1850,8 +1947,10 @@ def main():
                 ("Data_type", DATATYPE_LABELS.get(dtype, dtype)),
                 ("Modality", modality or "unknown"),
                 ("Cell_class", _cls or "unknown"),
-                ("_Cell_type", celltype or "unknown"),
+                ("_Cell_type", fine_ct or "unknown"),
                 ("Track", idval),
+                # not a column (only meta_cols are written); see apply_fine_long_labels
+                ("__fine_long", fine_long),
             ]))
             coverage[asm]["total"] += 1
             if r.get("_orphan"):
@@ -1880,6 +1979,8 @@ def main():
             n = disambiguate_labels(_kids, _meta)
             if n:
                 label_qualified[asm] += n
+            if _meta:
+                apply_fine_long_labels(_kids, _meta)
 
         # ---- assemble the trackDb: superTrack (if extras) > faceted composite
         #      + interact composite + annotation composites + barChart tracks ----

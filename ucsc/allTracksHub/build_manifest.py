@@ -680,6 +680,18 @@ def main():
             assembly = ref["assembly"]
             asm_source = "hub"
         if not assembly:
+            # Orphan track sitting in a dir alongside resolved hub tracks. Checked before
+            # the cellbrowser.conf lookups: the conf found can be a collection-wide one
+            # far up the tree, and a collection that gains a subdataset for a second
+            # species can change it. brain-spatial-omics added a human subdataset and
+            # its top-level conf became ucscDb="hg38", which put 5 mouse histone bigWigs
+            # (hub/h3k27ac and hub/h3k4me3, C9-C11, chrX 171 Mb) on hg38. Hub tracks in
+            # the same directory are the more direct evidence.
+            sib = dir_assembly.get(os.path.dirname(abspath))
+            if sib:
+                assembly = sib
+                asm_source = "sibling"
+        if not assembly:
             v, _ = nearest_conf_value(os.path.dirname(abspath), collection_root, "ucscDb")
             if v:
                 assembly = v
@@ -689,12 +701,6 @@ def main():
             if v:
                 assembly = v.split(".")[0]
                 asm_source = "atacSearch"
-        if not assembly:
-            # orphan track sitting in a dir alongside resolved hub tracks
-            sib = dir_assembly.get(os.path.dirname(abspath))
-            if sib:
-                assembly = sib
-                asm_source = "sibling"
         if not assembly and ext in BIGWIG_EXT and not excluded:
             a = assembly_from_bigwig(abspath)
             if a:
