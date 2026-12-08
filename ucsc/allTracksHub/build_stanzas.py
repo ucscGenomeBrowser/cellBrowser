@@ -428,8 +428,8 @@ CCRE_RE = re.compile(r"ccre", re.I)
 
 # The Dataset facet cell is "<cells slug>|<label>", and subtrackUrls turns the slug into
 # a https://cells.ucsc.edu/?ds=<slug> link. The collection name is usually also the Cell
-# Browser slug, but not always -- the SEA-AD ATAC collection is served as the
-# sea-ad-mtg collection's cohort dataset, so linking it by collection name 404s. Map the
+# Browser slug, but not always -- the SEA-AD ATAC collection links to the MTG dataset
+# of the sea-ad collection (sea-ad/regions/mtg), so linking it by collection name 404s. Map the
 # exceptions here (verified against <site>/<slug>/dataset.json on cells and cells-test).
 CELLS_DATASET = CFG.get("collection_cells_dataset", {})
 
