@@ -10991,74 +10991,121 @@ var cellbrowser = function() {
         }
     }
 
-    function plotScaleLegend(htmls, legendX, legendY, colorPal, legendWidth, textColor, title, notes) {
-        /* the legend of the heatmap and the violin plot: the colors, from low to high, and a few lines */
-        let height = 110+notes.length*18;
-        htmls.push('<rect style="fill:transparent;stroke-width:0.3;stroke:'+textColor+'" x="'+legendX+'" y="'+legendY+'" width="'+legendWidth+'" height="'+height+'"/>');
-        htmls.push("<text font-family='sans-serif' font-size='16' fill='"+textColor+"' x='"+(legendX+5)+"' y='"+(legendY+20)+"'>"+title+"</text>");
-        let rectX = legendX+10;
-        let rectW = (legendWidth-20)/colorPal.length;
-        for (let col of colorPal) {
-            htmls.push('<rect style="fill:#'+col+'" x="'+rectX+'" y="'+(legendY+25)+'" width="'+rectW+'" height="30"/>');
-            rectX += rectW;
+    // layout of the legend box next to the dot plot, heatmap and violin plot
+    var cLegPad = 12;        // inner margin of the legend box
+    var cLegHeadSize = 14;   // section headings, bold
+    var cLegTextSize = 12;   // subtitles, notes and the footer, grey
+
+    function legendColors(textColor) {
+        /* the grey for secondary text and the color of the divider lines, for light and dark mode */
+        let isLight = (textColor === "black");
+        return {muted: isLight ? "#666" : "#bbb", rule: isLight ? "#ddd" : "#555"};
+    }
+
+    function legendText(htmls, x, y, text, size, fill, opts) {
+        /* one line of legend text. opts: bold, italic, anchor ("start" or "end") */
+        opts = opts || {};
+        htmls.push("<text font-family='sans-serif' font-size='"+size+"' fill='"+fill+"'"+
+            (opts.bold ? " font-weight='bold'" : "")+(opts.italic ? " font-style='italic'" : "")+
+            " text-anchor='"+(opts.anchor || "start")+"' x='"+x+"' y='"+y+"'>"+text+"</text>");
+    }
+
+    function legendSection(htmls, legendX, y, legendWidth, textColor, heading, subLines) {
+        /* a bold heading with grey lines under it, at y = top of the section. Returns the y below it. */
+        let c = legendColors(textColor);
+        let x = legendX+cLegPad;
+        y += cLegHeadSize;
+        legendText(htmls, x, y, heading, cLegHeadSize, textColor, {bold: true});
+        for (let line of (subLines || [])) {
+            y += cLegTextSize+4;
+            legendText(htmls, x, y, line, cLegTextSize, c.muted);
         }
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' x='"+(legendX+10)+"' y='"+(legendY+75)+"'>low</text>");
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='end' x='"+(legendX+legendWidth-10)+"' y='"+(legendY+75)+"'>high</text>");
-        for (let i=0; i < notes.length; i++)
-            htmls.push("<text font-family='sans-serif' font-size='13' fill='"+textColor+"' x='"+(legendX+5)+"' y='"+(legendY+100+i*18)+"'>"+notes[i]+"</text>");
-        htmls.push("<text font-family='sans-serif' font-size='13' fill='"+textColor+"' x='"+(legendX+5)+"' y='"+(legendY+100+notes.length*18)+"'>Exact values on mouse-over</text>");
+        return y+10;
+    }
+
+    function legendRule(htmls, legendX, y, legendWidth, textColor) {
+        /* a thin line across the legend box between two sections. Returns the y below it. */
+        y += 4;
+        htmls.push("<line x1='"+(legendX+cLegPad)+"' x2='"+(legendX+legendWidth-cLegPad)+"' y1='"+y+"' y2='"+y+
+            "' stroke='"+legendColors(textColor).rule+"' stroke-width='1'/>");
+        return y+14;
+    }
+
+    function legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, lowLabel, highLabel) {
+        /* the color scale across the full width of the box, with labels under both ends. Returns the y below it. */
+        let x = legendX+cLegPad;
+        let w = (legendWidth-2*cLegPad)/colorPal.length;
+        for (let col of colorPal) {
+            htmls.push('<rect style="fill:#'+col+'" x="'+x+'" y="'+y+'" width="'+(w+0.5)+'" height="20"/>');
+            x += w;
+        }
+        y += 20+16;
+        legendText(htmls, legendX+cLegPad, y, lowLabel, 13, textColor);
+        legendText(htmls, legendX+legendWidth-cLegPad, y, highLabel, 13, textColor, {anchor: "end"});
+        return y+6;
+    }
+
+    function legendFooter(htmls, legendX, y, textColor) {
+        /* the last line of the box. Returns the y of the bottom of the box. */
+        y += cLegTextSize;
+        legendText(htmls, legendX+cLegPad, y, "Exact values on mouse-over", cLegTextSize, legendColors(textColor).muted, {italic: true});
+        return y+cLegPad;
+    }
+
+    function legendBox(htmls, boxIdx, legendX, legendY, legendWidth, bottomY, textColor) {
+        /* the frame around the legend, inserted before its contents so it is under them */
+        htmls.splice(boxIdx, 0, '<rect style="fill:transparent;stroke-width:0.5;stroke:'+textColor+'" rx="3" x="'+legendX+'" y="'+legendY+
+            '" width="'+legendWidth+'" height="'+(bottomY-legendY)+'"/>');
+    }
+
+    function plotScaleLegend(htmls, legendX, legendY, colorPal, legendWidth, textColor, title, subLines, notesTitle, notes) {
+        /* the legend of the heatmap and the violin plot: the colors from low to high, and an optional section
+         * with notes. Returns the height of the box. */
+        let boxIdx = htmls.length;
+        let y = legendSection(htmls, legendX, legendY+cLegPad, legendWidth, textColor, title, subLines);
+        y = legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, "low", "high");
+        if (notes && notes.length) {
+            y = legendRule(htmls, legendX, y, legendWidth, textColor);
+            y = legendSection(htmls, legendX, y, legendWidth, textColor, notesTitle, notes);
+        }
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendFooter(htmls, legendX, y, textColor);
+        legendBox(htmls, boxIdx, legendX, legendY, legendWidth, y, textColor);
+        return y-legendY;
     }
 
     function plotLegend(htmls, avgMin, avgMax, legendX, legendY, colorPal, legendWidth, legendHeight, maxDotSize, textColor) {
-        /* plot the legend at x, y*/
+        /* the legend of the dot plot: the color is the average expression, the size the percent of cells
+         * that express the gene. Returns the height of the box. */
         if (!textColor) textColor = "black";
-        htmls.push('<rect style="fill:transparent;stroke-width:0.3;stroke:'+textColor+'" x="'+legendX+'" y="'+legendY+'" width="'+(legendWidth)+'" height="'+legendHeight+'"/>');
+        let boxIdx = htmls.length;
 
-        let titleX = legendX + 5;
-        let titleY = legendY + 20;
-        htmls.push("<text font-family='sans-serif' font-size='16' fill='"+textColor+"' text-anchor='start' x='"+titleX+"' y='"+titleY+"'>Average Expression (sum/cell#)</text>");
+        let y = legendSection(htmls, legendX, legendY+cLegPad, legendWidth, textColor,
+            "Average expression", ["Mean of all cells in the group"]);
+        y = legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, avgMin.toFixed(2), avgMax.toFixed(2));
 
-        titleY += 100;
-        htmls.push("<text font-family='sans-serif' font-size='16' fill='"+textColor+"' text-anchor='start' x='"+titleX+"' y='"+titleY+"'>Expressed in Cells (non-zeroes)</text>");
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendSection(htmls, legendX, y, legendWidth, textColor,
+            "Expressed in cells", ["Share of cells with a value above 0"]);
 
-        titleY += 85;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+(titleX)+"' y='"+titleY+"'>Exact values on mouse-over</text>");
-
-        // draw five circles and 0% and 100% percent values underneath
-        let circlesY = legendY+150;
-        let lastCircleX = 0;
+        // five circles from 0% to 100%, spread over the width of the box, the labels under the first and last
+        let maxR = Math.round(maxDotSize*0.5*0.8);
+        let firstX = legendX+cLegPad+maxR, lastX = legendX+legendWidth-cLegPad-maxR;
+        let circlesY = y+maxR;
         for (let i=0; i < 5; i++) {
-            let x = legendX+20+(i*30);
+            let x = firstX+i*(lastX-firstX)/4;
             let radius = Math.round(Math.max(1, (maxDotSize*0.5)*(i*0.2)));
             htmls.push("<circle fill-opacity='0.8' cx='"+x+"' cy='"+circlesY+"' r='"+radius+"' fill='"+textColor+"' />");
-            lastCircleX = x;
         }
+        y = circlesY+maxR+16;
+        legendText(htmls, legendX+cLegPad, y, "0%", 13, textColor);
+        legendText(htmls, legendX+legendWidth-cLegPad, y, "100%", 13, textColor, {anchor: "end"});
+        y += 6;
 
-        let zeroX = legendX+10;
-        let circleLabelY = legendY+150+30;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+zeroX+"' y='"+circleLabelY+"'>0%</text>");
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+(lastCircleX-15)+"' y='"+circleLabelY+"'>100%</text>");
-
-        let rectY = legendY+25;
-        let rectX = legendX+10;
-        let colCount = colorPal.length;
-        let rectIncX = (legendWidth-20)/colCount;
-        let lastRectX = 0;
-        for (let i=0; i < colorPal.length; i++) {
-            let colHex = colorPal[i];
-            htmls.push('<rect style="fill:#'+colHex+';stroke-width:0;stroke:transparent" x="'+rectX+'" y="'+rectY+'" width="'+rectIncX+'" height="'+30+'"/>');
-            rectX += rectIncX;
-            lastRectX = rectX;
-        }
-
-        let minLabel = avgMin.toFixed(2);
-        let maxLabel = avgMax.toFixed(2);
-
-        let exprMinX = legendX+10;
-        let avgLabelY = rectY+50;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+exprMinX+"' y='"+avgLabelY+"'>"+minLabel+"</text>");
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='end' x='"+(lastRectX)+"' y='"+avgLabelY+"'>"+maxLabel+"</text>");
-
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendFooter(htmls, legendX, y, textColor);
+        legendBox(htmls, boxIdx, legendX, legendY, legendWidth, y, textColor);
+        return y-legendY;
     }
 
     function exprDataRemoveGene(sym) {
@@ -11292,8 +11339,8 @@ var cellbrowser = function() {
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
         if (plotType==="heat") {
             plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
-            plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
-                "Average expression", ["Scaled per gene: lowest", "and highest row"]);
+            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+                "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
         } else if (plotType==="violin") {
             let violinRows = exprData._origRowIdx.map(function(origIdx) {
                 return exprData.geneIds.map(function(g) {
@@ -11303,11 +11350,12 @@ var cellbrowser = function() {
             });
             plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
             let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
-            plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
-                "Average expression", ["Scaled per gene. The violins show", "the distribution of "+(doLog2 ? "log2(value+1)" : "the values")+",", "the same scale for all rows", "of a gene. Line: median."]);
+            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+                "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
+                "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
         } else {
             plotDotCircles(htmls, syms, rowLabels, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, maxDotSize, colorPal, cellCounts, avgMin, avgMax);
-            plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor)
+            legendHeight = plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
         }
 
         let chartWidth = leftPad+rowLabelWidth+(colWidth*colCount)+legendWidth+cellCountColWidth+1; // +1 because the legend box can be 2 pixels wide
