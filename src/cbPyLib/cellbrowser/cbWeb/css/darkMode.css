@@ -1420,6 +1420,27 @@ button.list-group-item:hover {
   background-color: black;
 }
 
+/* gene expression plots: buttons and the loading status, see tpExprBtn and exprStatusStart() */
+.tpExprBtn, .tpExprFilterBtn {
+  background: #1b1b1b;
+  border-color: #3a3a3a;
+  color: #ccc;
+}
+.tpExprBtn:hover {
+  background: #2a2a2a;
+  border-color: #555;
+}
+.tpExprStatus { color: #aaa; }
+#tpExprStatusMain { color: #ddd; }
+.tpExprStatusOver {
+  background: rgba(17,17,17,0.94);
+  border-color: #3a3a3a;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.tpExprStatusTrack { background: #2e2e2e; }
+.tpExprStatusFill { background: #5b9bd5; }
+.tpExprStatusIndet .tpExprStatusFill { background: linear-gradient(90deg, rgba(91,155,213,0), rgba(91,155,213,0.7), rgba(91,155,213,0)); }
+
 #tpLegendBar { 
   border-left: 1px solid #282828; 
 }
