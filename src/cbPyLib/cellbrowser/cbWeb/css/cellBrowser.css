@@ -59,6 +59,19 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         padding-bottom: 6px;
 }
 
+/* loading status of the gene expression plots, see exprStatusStart() */
+#tpExprViewPlot { position: relative; }
+#tpExprViewPlot.tpExprStale > :not(#tpExprStatus) { opacity: 0.3; pointer-events: none; transition: opacity 0.2s; }
+.tpExprStatus { width: 420px; padding: 10px 12px; margin: 8px 0 0 6px; font-size: 13px; color: #555; }
+.tpExprStatusOver { position: absolute; top: 0; left: 0; z-index: 5; background: rgba(255,255,255,0.92); border: 1px solid #e3e3e3; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+.tpExprStatusText { margin-bottom: 6px; white-space: nowrap; }
+#tpExprStatusMain { color: #333; }
+.tpExprStatusTrack { position: relative; height: 6px; border-radius: 3px; background: #e6e9ee; overflow: hidden; }
+.tpExprStatusFill { height: 100%; width: 0; border-radius: 3px; background: #337ab7; transition: width 0.3s ease-out; }
+/* before the first progress event: a soft highlight that moves across the track */
+.tpExprStatusIndet .tpExprStatusFill { width: 35% !important; background: linear-gradient(90deg, rgba(51,122,183,0), rgba(51,122,183,0.6), rgba(51,122,183,0)); animation: tpExprStatusSlide 1.2s ease-in-out infinite; transition: none; }
+@keyframes tpExprStatusSlide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+
 /* dot plot controls while a load is running, see exprSetBusy() */
 #tpExprViewHeader.tpExprBusy {
         opacity: 0.5;

@@ -10410,7 +10410,7 @@ var cellbrowser = function() {
             function gotGeneData(exprArr, decArr, locusStr, geneDesc, binInfo) {
                 /* called when the expression vector has been loaded and binning is done */
                 debug("Promise - Received expression vector, for "+locusStr+", desc: "+geneDesc);
-                exprStatusThen("progressBarExpr", "Calculating averages for "+locusStr+"...", function() {
+                exprStatusThen("gene", function() {
                     resolve(buildDotGeneData(exprArr, locusStr, geneDesc, metaArr, metaCount, cellMask));
                 }, reject);
             }
@@ -10516,7 +10516,7 @@ var cellbrowser = function() {
             let url = cbUtil.joinPaths([db.url, "exprMatrix.plot.bin"]);
 
             function onDone(comprData) {
-                exprStatusThen("progressBarExpr", "Calculating averages for "+locusStr+"...", function() {
+                exprStatusThen("gene", function() {
                     let decoded = gunzipAndConvertQuantized(comprData, metaArr.length);
                     let exprArr = decoded[0];
                     let geneDesc = decoded[1];
@@ -11589,29 +11589,108 @@ var cellbrowser = function() {
         return {"avgMax":avgMax, "avgMin":avgMin, "rows" : rows};
     }
 
-    function geneExprOnProgress(ev) {
-        if(DEBUG) console.log("expression"+ev);
-        let domId = null;
-        let prefix = "";
-        if (ev.target && ev.target._url) {
-            let url = ev.target._url;
-            if (url.search("/metaFields/")!=-1) {
-                prefix = "Annotation data: ";
-                domId = "#progressBarMeta";
-            }
-            else {
-                prefix = "Expression data: ";
-                domId = "#progressBarExpr";
-            }
-        }
+    // ---- loading status of the gene expression plots: one line of text and one bar above the plot.
+    // The bar only moves forward: annotations 0-15%, genes 15-95% (each gene: download 80%, averages 20%),
+    // drawing the rest. Many genes download at the same time, so their progress is added up. ----
+    var gExprStatus = null; // {fill, genesTotal, cachedDone, calcDone, xhrs: Map(xhr -> fraction), meta: Map}
+    var cExprStatusMetaEnd = 0.15;
+    var cExprStatusGenesEnd = 0.95;
 
-        var progressDiv = $( domId );
-        let perc = Math.round(100*ev.loaded/ev.total);
-        let sizeInMb = (ev.total/1000000).toFixed(2);
-        let label = prefix+perc+" % (of "+sizeInMb+" MB)";
-        progressDiv.progressbar( "value", perc);
-        var progressLabel = progressDiv.children().first();
-        progressLabel.text( label );
+    function exprStatusStart() {
+        /* a load starts: keep the current plot, faded, and show the status line above it */
+        gExprStatus = {fill: 0, genesTotal: 0, cachedDone: 0, calcDone: 0, xhrs: new Map(), meta: new Map()};
+        let plotEl = getById("tpExprViewPlot");
+        if (!plotEl)
+            return;
+        let old = getById("tpExprStatus");
+        if (old)
+            old.remove();
+        let hasPlot = !!getById("tpExprDotPlot");
+        if (hasPlot)
+            plotEl.classList.add("tpExprStale");
+        else
+            plotEl.innerHTML = ""; // first load or an error message: nothing worth keeping
+        let div = document.createElement("div");
+        div.id = "tpExprStatus";
+        div.className = "tpExprStatus tpExprStatusIndet" + (hasPlot ? " tpExprStatusOver" : "");
+        div.innerHTML = "<div class='tpExprStatusText'><span id='tpExprStatusMain'>Loading cell annotations</span>"+
+            "<span id='tpExprStatusDetail'></span></div>"+
+            "<div class='tpExprStatusTrack'><div id='tpExprStatusFill' class='tpExprStatusFill'></div></div>";
+        plotEl.prepend(div);
+    }
+
+    function exprStatusEnd() {
+        /* the plot is drawn or the load failed: remove the status line and the fading */
+        gExprStatus = null;
+        let el = getById("tpExprStatus");
+        if (el)
+            el.remove();
+        let plotEl = getById("tpExprViewPlot");
+        if (plotEl)
+            plotEl.classList.remove("tpExprStale");
+    }
+
+    function exprStatusSet(main, detail, frac) {
+        /* update the status line. null leaves a part as it is. frac: 0-1, the bar never goes back */
+        if (!gExprStatus)
+            return;
+        if (frac!==null && frac!==undefined && !isNaN(frac)) {
+            gExprStatus.fill = Math.max(gExprStatus.fill, Math.min(1, frac));
+            let fillEl = getById("tpExprStatusFill");
+            if (fillEl)
+                fillEl.style.width = (100*gExprStatus.fill).toFixed(1)+"%";
+            let div = getById("tpExprStatus");
+            if (div && gExprStatus.fill > 0)
+                div.classList.remove("tpExprStatusIndet");
+        }
+        if (main!==null) {
+            let el = getById("tpExprStatusMain");
+            if (el) el.textContent = main;
+        }
+        if (detail!==null) {
+            let el = getById("tpExprStatusDetail");
+            if (el) el.textContent = detail ? " · "+detail : "";
+        }
+    }
+
+    function exprStatusGenes() {
+        /* recompute the status line from the downloads and the finished genes */
+        let st = gExprStatus;
+        if (!st || st.genesTotal===0)
+            return;
+        let dl = 0, running = false;
+        st.xhrs.forEach(function(f) { dl += f; if (f < 1) running = true; });
+        let done = st.cachedDone + st.calcDone;
+        let units = st.cachedDone + 0.8*Math.min(dl, st.genesTotal-st.cachedDone) + 0.2*st.calcDone;
+        let frac = cExprStatusMetaEnd + (cExprStatusGenesEnd-cExprStatusMetaEnd)*units/st.genesTotal;
+        let main = (running || done===0) ? "Loading expression data" : "Calculating averages";
+        let noun = (st.genesTotal===1) ? " gene" : " genes";
+        exprStatusSet(main, done+" of "+st.genesTotal+noun, frac);
+    }
+
+    function exprStatusGeneCached() {
+        /* a gene came from the dot plot cache, nothing to download */
+        if (!gExprStatus) return;
+        gExprStatus.cachedDone++;
+        exprStatusGenes();
+    }
+
+    function geneExprOnProgress(ev) {
+        /* progress of one download of the gene expression plots: annotations or a gene */
+        if (!gExprStatus || !ev.target || !ev.lengthComputable || !ev.total)
+            return;
+        let frac = Math.min(1, ev.loaded/ev.total);
+        let url = ev.target._url || "";
+        if (url.search("/metaFields/")!==-1) {
+            gExprStatus.meta.set(ev.target, [ev.loaded, ev.total]);
+            let loaded = 0, total = 0;
+            gExprStatus.meta.forEach(function(lt) { loaded += lt[0]; total += lt[1]; });
+            exprStatusSet("Loading cell annotations", (loaded/1e6).toFixed(1)+" of "+(total/1e6).toFixed(1)+" MB",
+                cExprStatusMetaEnd*loaded/total);
+        } else {
+            gExprStatus.xhrs.set(ev.target, frac);
+            exprStatusGenes();
+        }
     }
 
     function exprDataUpdateMinMax(exprData) {
@@ -11754,8 +11833,10 @@ var cellbrowser = function() {
          * (any gene, but only on datasets big enough that cbBuild wrote one, and only once its index
          * has loaded), falling back to the live full-precision computation otherwise. */
         let cached = tryGeneDataFromCache(geneId, exprData, cellMask);
-        if (cached)
+        if (cached) {
+            exprStatusGeneCached();
             return Promise.resolve(cached);
+        }
 
         if (!db.conf.hasPlotMatrix)
             return promiseGeneSplitByMeta(geneId, geneExprOnProgress, metaArr, metaCount, cellMask);
@@ -11785,6 +11866,8 @@ var cellbrowser = function() {
         let metaArr = exprData.metaData.arr;
         let metaCount = exprData.metaData.valCounts.length;
 
+        if (gExprStatus)
+            gExprStatus.genesTotal = geneIds.filter(function(g) { return exprData.geneIds.indexOf(g.split("|")[0])===-1; }).length;
         for (let geneId of geneIds) {
             geneId = geneId.split("|")[0]; // internal genes sometimes can be in format ENSG-ID|geneSymbol
             if (exprData.geneIds.indexOf(geneId)===-1) {
@@ -11962,7 +12045,7 @@ var cellbrowser = function() {
         }
 
         Promise.all(metaPromises).then( function (resArr) {
-            exprStatusThen("progressBarMeta", "Summarizing annotations...", function() { onMetaLoaded(resArr); },
+            exprStatusThen("meta", function() { onMetaLoaded(resArr); },
                 function(err) { exprLoadFailed(onError, err); });
         }).catch( function(err) { exprLoadFailed(onError, err); });
 
@@ -12054,7 +12137,6 @@ var cellbrowser = function() {
             // for the hover box, so it says which cells the numbers are about
             exprData.perturbLabel = (cellMask===null) ? null : perturbMetaInfo.valCounts[perturbFilter.valueIdx][0];
 
-            $("#progressBarMeta").children().first().text("Annotations summarized");
             exprData._cellMask = cellMask; // for the violin plots
             exprDataLoadGenes(geneIds, exprData, onGenesDone, cellMask, onError);
         }
@@ -12087,18 +12169,23 @@ var cellbrowser = function() {
         header.classList.toggle("tpExprBusy", isBusy);
     }
 
-    function exprStatusThen(barId, text, func, onError) {
-        /* show text on a dot plot progress bar, then run func. The calculations are synchronous and
-         * block the page, so give the browser one frame to draw the text before starting them.
+    function exprStatusThen(step, func, onError) {
+        /* update the status line for step ("meta", "gene" or "draw"), then run func. The calculations are
+         * synchronous and block the page, so give the browser one frame to draw the status first.
          * func runs outside of any promise chain, so its exceptions go to onError, if given. */
-        let barEl = $("#"+barId);
-        if (barEl.length!==0) {
-            barEl.progressbar("value", 100);
-            barEl.children().first().text(text);
-        }
+        if (step==="meta")
+            exprStatusSet("Preparing cell annotations", "", cExprStatusMetaEnd);
+        else if (step==="gene")
+            exprStatusGenes();
+        else if (step==="draw")
+            exprStatusSet("Drawing the plot", "", 0.97);
         requestAnimationFrame(function() { setTimeout(function() {
             try {
                 func();
+                if (step==="gene" && gExprStatus) {
+                    gExprStatus.calcDone++;
+                    exprStatusGenes();
+                }
             } catch (err) {
                 if (!onError)
                     throw err;
@@ -12111,6 +12198,7 @@ var cellbrowser = function() {
         /* a dot plot load failed: say why, unlock the controls and offer to try again */
         console.error("dot plot load failed:", err);
         let msg = (err && err.message) ? err.message : String(err);
+        exprStatusEnd();
         let plotEl = getById("tpExprViewPlot");
         if (plotEl) {
             let htmls = [];
@@ -12203,30 +12291,13 @@ var cellbrowser = function() {
             }
         }
 
-        function buildProgressBar(domId) {
-            var progressDiv = $( "#"+domId );
-            var progressLabel = progressDiv.children().first();
-            progressDiv.progressbar({
-              value: false,
-              complete: function() {
-                progressLabel.text( "Creating plot..." );
-              }
-            });
-        }
-
-        let exprContent = getById("tpExprViewPlot");
-        exprContent.innerHTML =
-            '<div id="progressBarExpr" style="width:500px"><div class="progress-label">Loading expression values...</div></div><br>'+
-            '<div id="progressBarMeta" style="width:500px"><div class="progress-label">Loading annotation labels...</div></div>';
-
-        buildProgressBar('progressBarExpr');
-        buildProgressBar('progressBarMeta');
+        exprStatusStart();
 
         function onExprDataDone (exprData) {
             /* done loading expression data, now do the plotting */
             if (loadId!==gExprLoadId) // the user changed something meanwhile, a newer load is running
                 return;
-            exprStatusThen("progressBarExpr", "Drawing the plot...", function() { drawExprData(exprData); },
+            exprStatusThen("draw", function() { drawExprData(exprData); },
                 onExprLoadError);
         }
 
@@ -12723,6 +12794,8 @@ var cellbrowser = function() {
         let reqId = ++gExprViolinReq;
         let plotEl = getById("tpExprViewPlot");
         let showStatus = function(text) {
+            /* an error: replaces the plot */
+            exprStatusEnd();
             if (plotEl)
                 plotEl.innerHTML = "<div style='padding:10px; color:#666'>"+text+"</div>";
         };
@@ -12739,7 +12812,9 @@ var cellbrowser = function() {
                 return;
             }
             let geneId = geneIds[i];
-            showStatus("Computing violin plots: loading "+htmlEscape(geneId)+" ("+(i+1)+" of "+geneIds.length+")...");
+            if (!gExprStatus)
+                exprStatusStart();
+            exprStatusSet("Computing violin plots", i+" of "+geneIds.length+(geneIds.length===1 ? " gene" : " genes"), i/geneIds.length);
             db.loadExprAndDiscretize(geneId, function(exprArr) {
                 if (reqId!==gExprViolinReq)
                     return;
@@ -13035,6 +13110,7 @@ var cellbrowser = function() {
                 return;
             }
         }
+        exprStatusEnd();
         var splitFilter = getExprFilterIndices("tpExprSplitFilterPanel");
         var subsplitFilter = getExprFilterIndices("tpExprSubsplitFilterPanel");
         var filteredData = {};
