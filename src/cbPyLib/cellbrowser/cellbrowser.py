@@ -2075,7 +2075,7 @@ def isMtx(path):
         logging.debug("%s is not an MTX file" % path)
         return False
 
-def exprDecode(geneCompr, matType):
+def exprDecode(geneCompr, matType, sampleCount=None):
     """ inverse of exprEncode: given the compressed bytes for one gene (as stored at the
     [offset, length] recorded in exprMatrix.json), return (geneDesc, exprArr) where exprArr
     is a numpy array in cell order. """
@@ -2085,6 +2085,9 @@ def exprDecode(geneCompr, matType):
     arrBytes = geneStr[2+geneIdLen:]
     dtype = "<f4" if matType=="float" else "<u4"
     exprArr = np.frombuffer(arrBytes, dtype=dtype)
+    if sampleCount is not None and matType!="float" and len(arrBytes)==8*sampleCount:
+        # integer matrices built without numpy before 2026-12 have 8 bytes per value, see exprEncode()
+        exprArr = np.frombuffer(arrBytes, dtype="<u8").astype("uint32")
     return geneDesc, exprArr
 
 def exprEncodeQuantized(geneDesc, exprArr):
@@ -2179,7 +2182,11 @@ def exprEncode(geneDesc, exprArr, matType):
         if matType=="float":
             arrType = "f"
         elif matType=="int" or matType=="forceInt":
-            arrType = "L"
+            # "I", not "L": "L" is 8 bytes on 64-bit Linux, but the format and the browser need
+            # 4-byte unsigned ints (Uint32). With "L", every gene had twice as many values as
+            # cells, so the expression in the browser was wrong (opc-dev, built without numpy).
+            arrType = "I"
+            assert(array.array(arrType).itemsize==4)
         else:
             assert(False) # internal error
 
@@ -3242,6 +3249,7 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
     fileCount = 0
     sanNames = set()
     topMarkers = {}
+    compareMarkers = {} # cluster -> top 200 symbols, for the "Compare datasets" tool: one file instead of one per cluster
     for clusterName, rows in iterItems(data):
         logging.debug("Cluster: %s" % clusterName)
         sanName = sanitizeName(clusterName)
@@ -3320,12 +3328,28 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
             topSyms = [row[1] for row in rows[:topMarkerCount]]
         topMarkers[clusterName] = topSyms
 
+        # same rule as cbCompare.js: rows with logFC <= 0 are not markers of this cluster
+        cmpRows = enrichedRows if logFcIdx is not None else rows
+        cmpSyms = []
+        for row in cmpRows:
+            sym = row[1] or row[0]
+            if sym not in cmpSyms:
+                cmpSyms.append(sym)
+            if len(cmpSyms) >= 200:
+                break
+        compareMarkers[clusterName] = cmpSyms
+
         ofh.close()
 
         runGzip(outFname)
 
         fileCount += 1
     logging.info("Wrote %d .tsv.gz files into directory %s" % (fileCount, outDir))
+    if not isAtac:
+        cmpFname = join(outDir, "topMarkers.json")
+        with open(cmpFname, "w") as ofh:
+            json.dump(compareMarkers, ofh)
+        logging.info("Wrote %s" % cmpFname)
     return data.keys(), topMarkers
 
 def syncFiles(inFnames, outDir):
@@ -4281,7 +4305,7 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
             offset, length = geneOffsets[matrixKey]
             bf.seek(offset)
             data = bf.read(length)
-            geneDesc, exprArr = exprDecode(data, matType)
+            geneDesc, exprArr = exprDecode(data, matType, len(sampleNames))
             # geneDesc is a JSON array ["symbol", annot1, ...] when gene annotations were added at
             # import time (see convertExprMatrix/geneAnnots); the display symbol is just the first
             # element. The JS does the same unwrapping for the live-computed path.
@@ -4606,7 +4630,7 @@ def convertMarkers(inConf, outConf, geneToSym, clusterLabels, matrixGeneIds, out
         # from the tab that used to live here survive and get served under the
         # new tab's name -- wrong columns, wrong numbers, no warning. Wipe it.
         if isdir(markerDir):
-            old = glob.glob(join(markerDir, "*.tsv.gz")) + glob.glob(join(markerDir, "*.tsv"))
+            old = glob.glob(join(markerDir, "*.tsv.gz")) + glob.glob(join(markerDir, "*.tsv")) + glob.glob(join(markerDir, "topMarkers.json"))
             if old:
                 logging.info("Clearing %d stale file(s) from %s" % (len(old), markerDir))
                 for fn in old:
@@ -4753,6 +4777,22 @@ def checkFieldNames(outConf, fieldNames, validFieldNames, metaConf, labelField):
                 #if fieldConf["type"]!=="enum":
                     #errAbort("labelField column '%s' is not an enum field
 
+def checkSampleField(outConf):
+    """ sampleField is the biological replicate (donor, patient, animal...), used by the proportion plot.
+    It must be a categorical field. Accepts the field name or its label. """
+    if "sampleField" not in outConf or not outConf.get("metaFields"):
+        return
+    val = outConf["sampleField"]
+    for fieldConf in outConf.get("metaFields", []):
+        if val in (fieldConf.get("name"), fieldConf.get("label")):
+            if fieldConf.get("type")!="enum":
+                errAbort("cellbrowser.conf: sampleField '%s' must be a categorical field (donor, patient, ...), "
+                    "but it is of type '%s'" % (val, fieldConf.get("type")))
+            outConf["sampleField"] = fieldConf["name"]
+            return
+    errAbort("cellbrowser.conf: sampleField '%s' is not a field in the meta data. Valid field names are: %s" % \
+        (val, ", ".join(f["name"] for f in outConf.get("metaFields", []))))
+
 def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     """ convert the meta data to binary files. The new meta is re-ordered, so it's in the same
     order as the samples in the expression matrix.
@@ -4784,7 +4824,7 @@ def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     outConf["metaFields"] = fieldConf
 
     labelField = outConf.get("labelField")
-    checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField"], validFieldNames, \
+    checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField", "sampleField"], validFieldNames, \
             fieldConf, labelField)
 
     useLongLongMeta = indexMeta(finalMetaFname, metaIdxFname)
@@ -5341,9 +5381,11 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
         # they are just here for backwards-compatibility and will eventually get removed
         "body_parts", "organisms", "diseases", "projects", "life_stages", "domains", "sources", "assays",
         # facets are taking their place now
-        "facets", "multiModal", "showHeatmap", "perturbationField",
+        "facets", "multiModal", "showHeatmap", "perturbationField", "sampleField",
         ]:
         copyConf(inConf, outConf, tag)
+
+    checkSampleField(outConf)
 
     # must run after the copyConf loop above: outConf["clusterField"]/["defColorField"] are not
     # reliably set yet any earlier in this function.
@@ -7523,7 +7565,7 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
     #ofh.write('<script src="ext/cbLibs.js?%s"></script>\n' % md5[:MD5LEN])
 
     ourJsFnames = [
-        "js/cellBrowser.js", "js/cbData.js", "js/maxPlot.js", "js/maxHeat.js",
+        "js/cellBrowser.js", "js/cbData.js", "js/maxPlot.js", "js/maxHeat.js", "js/cbStats.js", "js/cbCompare.js",
         ]
 
     for jsFname in ourJsFnames:

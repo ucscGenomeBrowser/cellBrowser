@@ -13,7 +13,7 @@
 # Last Updated: 2026-07-30, Status: in development
 
 set -beEu -o pipefail
-set -x
+#set -x
 
 DIR_TO_WATCH="/hive/data/inside/cells/datasets/"
 BASELINE="/hive/data/inside/cells/datasets/previous_dirs.txt"

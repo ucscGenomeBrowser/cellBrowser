@@ -105,6 +105,18 @@ These settings must be present in every ``cellbrowser.conf``.
 
       labelField = "WGCNAcluster"
 
+``sampleField``
+   Optional. The field with the unit of biological replication: donor, patient, animal, organoid
+   line. It is not the sequencing library: for hashtag- or genotype-multiplexed pools, use the
+   demultiplexed donor field, not the pool ID. The proportion plot (Tools > Proportion plot)
+   preselects it as the replicate and uses it to compute p-values. Without it, the proportion plot
+   guesses a field from its name (donor, sample, patient, ...). cbBuild stops with an error if the
+   field does not exist or is not categorical.
+
+   ::
+
+      sampleField = "donor"
+
 ``geneIdType``
    Specifies how gene identifiers in the expression matrix should be interpreted. Accepted
    values:
