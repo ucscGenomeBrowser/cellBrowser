@@ -10766,10 +10766,12 @@ var cellbrowser = function() {
         return maxWidth;
     }
 
-    var cRowHideWidth = 30; // the x and the drag icon in front of the row labels in the dot plot
+    var cRowHideWidth = 18; // the x in front of the row labels in the dot plot
+    var cRowGripWidth = 16; // the up-down drag arrow after the row labels, at the left edge of the plot
 
-    function plotDotRowLabels(htmls, minX, minY, rowDist, labels, fill, fontSize) {
-        /* plot the names of the meta values downwards on the left, each with an x to hide the row.
+    function plotDotRowLabels(htmls, minX, minY, rowDist, labels, fill, fontSize, plotX) {
+        /* plot the names of the meta values downwards on the left, each with an x to hide the row
+         * and an up-down arrow to drag it. plotX: left edge of the plot, the arrows end there.
          * The hover box is in buildExprDotplot. */
         let x = minX+cRowHideWidth;
         for (let i=0; i < labels.length; i++) {
@@ -10777,8 +10779,8 @@ var cellbrowser = function() {
             let y = minY+(i*rowDist)+fontSize;
             htmls.push("<text class='tpExprRowHide tpExprUiOnly' data-row='"+i+"' font-family='sans-serif' font-size='"+fontSize+"' fill='"+fill+"' "+
                 "alignment-baseline='bottom' text-anchor='start' x='"+minX+"' y='"+y+"' style='cursor:pointer'>ⓧ</text>");
-            // up-down arrow: the row can be dragged
-            let gx = minX+21, gy = y-5;
+            // up-down arrow, flush with the left edge of the plot: the row can be dragged
+            let gx = plotX-cRowGripWidth/2, gy = y-5;
             htmls.push("<g class='tpExprRowGrip tpExprUiOnly' data-row='"+i+"'><rect x='"+(gx-5)+"' y='"+(gy-8)+"' width='10' height='16' fill='transparent'/>"+
                 "<path d='M"+gx+","+(gy-7)+" L"+gx+","+(gy+7)+" M"+(gx-3)+","+(gy-4)+" L"+gx+","+(gy-7)+" L"+(gx+3)+","+(gy-4)+
                 " M"+(gx-3)+","+(gy+4)+" L"+gx+","+(gy+7)+" L"+(gx+3)+","+(gy+4)+"' stroke='"+fill+"' stroke-width='1.3' fill='none'/></g>");
@@ -11244,7 +11246,7 @@ var cellbrowser = function() {
         let cellCountColWidth = 50;
 
         let fontSize = 14;
-        let rowLabelWidth = 10+cRowHideWidth+svgMaxTextLength(parentEl, fontSize, rowLabels);
+        let rowLabelWidth = 4+cRowHideWidth+svgMaxTextLength(parentEl, fontSize, rowLabels)+cRowGripWidth;
         // the bold header over the row labels must fit too, or it runs under the slanted gene names
         let headerLabel = exprData.metaFieldLabel ? exprData.metaFieldLabel.replace(/_/g, " ") : null;
         if (headerLabel)
@@ -11283,7 +11285,7 @@ var cellbrowser = function() {
             htmls.push("<text font-family='sans-serif' font-weight='bold' font-size='"+fontSize+"' fill='"+textColor+
                 "' alignment-baseline='bottom' text-anchor='start' x='"+leftPad+"' y='"+(topPad+colLabelHeight-20)+
                 "'>"+headerLabel+"</text>");
-        plotDotRowLabels(htmls, leftPad, colLabelHeight, rowHeight, rowLabels, textColor, fontSize);
+        plotDotRowLabels(htmls, leftPad, colLabelHeight, rowHeight, rowLabels, textColor, fontSize, leftPad+rowLabelWidth);
 
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
@@ -15567,13 +15569,13 @@ var cellbrowser = function() {
         htmls.push("<label for='tpExprPlotType' style='margin-left:6px; margin-right:6px; margin-bottom:0'>Plot type</label>");
         buildComboBox(htmls, "tpExprPlotType", [["dot", "Dot plot"], ["violin", "Violin plot"], ["heat", "Heatmap"]],
             ["dot", "violin", "heat"].indexOf(gExprPlotType), "Plot type", 150);
-        htmls.push("<button id='tpExprOrderSim' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
+        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
             "to each other: hierarchical clustering with optimal leaf ordering'>Order by similarity</button>");
-        htmls.push("<button id='tpExprOrderReset' style='margin-left:6px' title='Show the rows in their original order "+
+        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' style='margin-left:6px' title='Show the rows in their original order "+
             "and the genes in the order in which they were added'>Reset order</button>");
         htmls.push("<span id='tpExprExportRow' style='margin-left:30px'>");
-        htmls.push("<button id='tpExprExportSvg' title='Save the plot as a vector image'>Export SVG</button>");
-        htmls.push("<button id='tpExprExportTsv' title='Save the average expression and percent-expressed values behind the plot' style='margin-left:6px'>Export TSV</button>");
+        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot as a vector image'>Export SVG</button>");
+        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot' style='margin-left:6px'>Export TSV</button>");
         htmls.push("</span>");
         htmls.push("</div>");
 
@@ -15590,10 +15592,10 @@ var cellbrowser = function() {
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprLabel" for="tpGeneExprGeneCombo">Show expression of </label>');
         htmls.push('<select style="width:250px" id="tpGeneExprGeneCombo" placeholder="Gene" class="tpCombo"></select>');
-        htmls.push('<button id="tpGeneExprAddMulti" style="padding-left: 15px; padding-right: 15px; padding-bottom: 5px; padding-top: 5px; margin-left: 6px">Add multiple genes</button>');
+        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn" style="margin-left: 6px">Add multiple genes</button>');
         // favorite genes are gene symbols, they do not make sense for ATAC peaks
         if (!db.peakOffsets)
-            htmls.push('<button id="tpGeneExprAddFavs" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset" style="padding-left: 15px; padding-right: 15px; padding-bottom: 5px; padding-top: 5px; margin-left: 6px">Load all favorite genes</button>');
+            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset" style="margin-left: 6px">Load all favorite genes</button>');
         htmls.push("</div>"); // tpExprHeaderRow row1
 
         // try to use the current color field, but you cannot split on a number, so fall back to the default color field
@@ -15625,9 +15627,9 @@ var cellbrowser = function() {
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
-        htmls.push("<button id='tpExprRename' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
+        htmls.push("<button id='tpExprRename' class='tpExprBtn' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
             "The new names are saved as a custom annotation field.'>Rename</button>");
-        htmls.push("<button id='tpExprShowAllRows' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
+        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
         htmls.push("</div>"); // tpExprHeaderRow row2
 
         // Row 3: subsplit by + filter
