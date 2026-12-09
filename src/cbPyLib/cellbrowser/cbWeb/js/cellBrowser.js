@@ -4328,6 +4328,20 @@ var cellbrowser = function() {
         return (v === "on" || v === "true" || v === "1" || v === "yes");
     }
 
+    function cbPropCmpEnabled() {
+        /* Are the Proportion plot and Compare datasets tools turned on for this
+         * site? Gated behind the "showPropCompare" flag in cb.conf, like
+         * showDiffExp above, and off by default so they stay hidden on installs
+         * like cells.ucsc.edu until they are released. Also off if cbStats.js or
+         * cbCompare.js were not loaded, e.g. an index.html written before they existed. */
+        if (gClientConf === null)
+            return false;
+        if (typeof cbStats === "undefined" || typeof cbCompare === "undefined")
+            return false;
+        var v = (gClientConf["showPropCompare"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
     function deAvailable() {
         /* DE is on for this site and the open dataset has a gene matrix. ATAC
          * datasets index peaks, not genes, and the server refuses them. */
@@ -5301,8 +5315,10 @@ var cellbrowser = function() {
          htmls.push('<ul class="dropdown-menu">');
          //htmls.push('<li><a href="#" id="tpRenameClusters">Rename clusters...<span class="dropmenu-item-content"></span></a></li>');
          htmls.push('<li><a href="#" id="tpCustomAnnotsMgr" class="dropmenu-item"><span class="dropmenu-item-label">Manage Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
-         htmls.push('<li><a href="#" id="tpPropMenu" class="dropmenu-item"><span class="dropmenu-item-label">Proportion plot...</span><span class="dropmenu-item-content"></span></a></li>');
-         htmls.push('<li><a href="#" id="tpCmpMenu" class="dropmenu-item"><span class="dropmenu-item-label">Compare cell types with another dataset...</span><span class="dropmenu-item-content"></span></a></li>');
+         if (cbPropCmpEnabled()) {
+             htmls.push('<li><a href="#" id="tpPropMenu" class="dropmenu-item"><span class="dropmenu-item-label">Proportion plot...</span><span class="dropmenu-item-content"></span></a></li>');
+             htmls.push('<li><a href="#" id="tpCmpMenu" class="dropmenu-item"><span class="dropmenu-item-label">Compare cell types with another dataset...</span><span class="dropmenu-item-content"></span></a></li>');
+         }
          if (cbDeEnabled())
              htmls.push('<li><a href="#" id="tpDeMenu" class="dropmenu-item"><span class="dropmenu-item-label" style="font-weight:600">Differential expression&hellip;</span><span class="dropmenu-item-content"><span style="font-size:9px;font-weight:600;letter-spacing:0.08em;color:#337ab7;border:1px solid #cfe0f0;border-radius:3px;padding:1px 4px">NEW</span></span></a></li>');
          //htmls.push('<li><a href="#" id="tpCluster">Run clustering...<span class="dropmenu-item-content"></span></a></li>');
@@ -13343,6 +13359,8 @@ var cellbrowser = function() {
 
     function openPropView(fromUrl) {
         /* Tools > Proportion plot: open the dialog. fromUrl: take the settings from the prop= URL argument */
+        if (!cbPropCmpEnabled())
+            return;
         if (!db || !db.conf || !db.conf.metaFields) {
             alert("Please open a dataset first.");
             return;
@@ -14978,6 +14996,8 @@ var cellbrowser = function() {
 
     function openComparePicker() {
         /* a search box over all datasets, favorites and recently opened datasets first */
+        if (!cbPropCmpEnabled())
+            return;
         if (!db || !db.conf || !db.conf.metaFields) {
             alert("Please open a dataset first.");
             return;
@@ -15058,6 +15078,8 @@ var cellbrowser = function() {
     urlViewRegister("compare", openCompareFromUrl);
 
     function openCompareFromUrl() {
+        if (!cbPropCmpEnabled())
+            return;
         let st = urlViewLoad("compare", true);
         if (!st) {
             let raw = getVar("compare");
@@ -15890,8 +15912,10 @@ var cellbrowser = function() {
 
         //if (!db.conf.atacSearch)
         htmls.push('<button id="tpOpenExprButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Open Gene Expression Dot Plot Viewer" data-placement="bottom">Gene Expression Plots</button>');
-        htmls.push('<button id="tpOpenPropButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell type composition between conditions, e.g. sex or disease" data-placement="bottom">Proportion plot</button>');
-        htmls.push('<button id="tpOpenCmpButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell types of this dataset with those of another dataset, by their marker genes" data-placement="bottom">Compare datasets</button>');
+        if (cbPropCmpEnabled()) {
+            htmls.push('<button id="tpOpenPropButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell type composition between conditions, e.g. sex or disease" data-placement="bottom">Proportion plot</button>');
+            htmls.push('<button id="tpOpenCmpButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell types of this dataset with those of another dataset, by their marker genes" data-placement="bottom">Compare datasets</button>');
+        }
 
         if (db.conf.markers && db.conf.markers.length > 0) {
             var labelMetaInfo = db.findMetaInfo(db.conf.labelField);
@@ -16840,9 +16864,11 @@ var cellbrowser = function() {
         htmls.push("<div style='margin-bottom:8px'><b>Annotations</b></div>");
         htmls.push("<button id='tpToolsNameSel' style='width:100%;margin-bottom:6px'>Name Selection</button>");
         htmls.push("<button id='tpToolsCustomAnnot' style='width:100%'>Manage Custom Annotations</button>");
-        htmls.push("<div style='margin:12px 0 8px'><b>Cell type composition</b></div>");
-        htmls.push("<button id='tpToolsProp' style='width:100%'>Proportion plot&hellip;</button>");
-        htmls.push("<button id='tpToolsCmp' style='width:100%; margin-top:6px'>Compare with another dataset&hellip;</button>");
+        if (cbPropCmpEnabled()) {
+            htmls.push("<div style='margin:12px 0 8px'><b>Cell type composition</b></div>");
+            htmls.push("<button id='tpToolsProp' style='width:100%'>Proportion plot&hellip;</button>");
+            htmls.push("<button id='tpToolsCmp' style='width:100%; margin-top:6px'>Compare with another dataset&hellip;</button>");
+        }
         if (deAvailable()) {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
