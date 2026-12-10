@@ -11410,19 +11410,20 @@ var cellbrowser = function() {
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
+        let violinRows = null; // violin mode: the stats of each row and gene, also for the hover box
+        let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
         if (plotType==="heat") {
             plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
             legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
         } else if (plotType==="violin") {
-            let violinRows = exprData._origRowIdx.map(function(origIdx) {
+            violinRows = exprData._origRowIdx.map(function(origIdx) {
                 return exprData.geneIds.map(function(g) {
                     let v = (exprData._master || exprData)._violins[g];
                     return v ? v[origIdx] : null;
                 });
             });
             plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
-            let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
             legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
                 "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
@@ -11462,6 +11463,10 @@ var cellbrowser = function() {
                         (headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
                         "Expressed in: "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
                         "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
+                    // violin mode: the tick in the violin is the median, on the violin's scale
+                    let vStats = violinRows ? violinRows[rowI][colI] : null;
+                    if (vStats && vStats.n > 0)
+                        lines.push((doLog2 ? "Median, log2(value+1): " : "Median: ")+vStats.median.toFixed(2));
                     if (exprData.perturbLabel)
                         lines.push("Perturbation: "+exprData.perturbLabel);
                     exprTipShow(lines, this);
