@@ -3229,7 +3229,7 @@ var cellbrowser = function() {
         htmls.push("<div class='tpAnnDlgSection'>");
         htmls.push("<label class='tpAnnDlgHead' for='tpFieldSel'>Add to annotation</label>");
         htmls.push("<div class='tpAnnDlgHelp'>An annotation groups cells, like <i>Cell Type</i> or <i>Cluster</i>. "+
-            "Add to an existing annotation you created, or start a new one.</div>");
+            "Add to an existing annotation you created, or make a new one.</div>");
         htmls.push('<select class="tpAnnDlgInput" id="tpFieldSel">');
         existingLabels.forEach(function(lbl, i) {
             var selStr = (!isNew && i===0) ? " selected" : "";
