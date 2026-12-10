@@ -8,6 +8,33 @@ import shutil
 import csv
 from datetime import datetime, timedelta
 
+# the web upload form (tusd) writes every file here, as <hash> plus <hash>.info with the metadata
+UPLOAD_DIR = "/hive/data/inside/cells/upload"
+# every copied file is appended here, see log_copy(). Set in main() to <uploadDir>/cbMove.log
+LOG_FILE = None
+LOG_HEADER = "#date\tuser\tdataset\tfilename\tsource\ttarget\tbytes\taction"
+
+def log_copy(dataset, fname, source, target, action):
+    """ append one line to the cbMove log, a tab-separated file. A failure to write it is only a warning. """
+    if LOG_FILE is None:
+        return
+    try:
+        size = os.path.getsize(target)
+    except OSError:
+        size = ""
+    row = [datetime.now().strftime("%Y-%m-%d %H:%M:%S"), os.environ.get("USER", ""), dataset, fname,
+        source, target, str(size), action]
+    try:
+        isNew = not os.path.exists(LOG_FILE)
+        with open(LOG_FILE, "a") as fh:
+            if isNew:
+                fh.write(LOG_HEADER+"\n")
+            fh.write("\t".join(row)+"\n")
+        if isNew:
+            os.chmod(LOG_FILE, 0o666) # other wranglers append to it, too
+    except Exception as e:
+        print(f"[WARN] Could not write to the log file {LOG_FILE}: {e}", file=sys.stderr)
+
 def parse_timestamp(s):
     for fmt in ("%H:%M", "%Y-%m-%d"):
         try:
@@ -27,12 +54,14 @@ def compute_start_time(args):
         return args.date
     return None
 
-def find_info_files(dataset_name):
-    """Scan current directory for .info files matching the given dataset name."""
+def find_info_files(dataset_name, upload_dir):
+    """Scan upload_dir for .info files matching the given dataset name.
+    Returns a list of (full path of .info file, uploaded filename, mtime)."""
     results = []
-    for f in os.listdir('.'):
-        if not f.endswith('.info'):
+    for fname in os.listdir(upload_dir):
+        if not fname.endswith('.info'):
             continue
+        f = os.path.join(upload_dir, fname)
         try:
             with open(f) as fh:
                 metadata = json.load(fh)
@@ -43,6 +72,15 @@ def find_info_files(dataset_name):
         except Exception as e:
             print(f"[SKIP] Failed to parse {f}: {e}")
     return results
+
+def resolve_info_path(f, upload_dir):
+    """ a .info file given with -f or -l: as given, relative to the current directory, or else in upload_dir """
+    if os.path.exists(f):
+        return f
+    inUpload = os.path.join(upload_dir, os.path.basename(f))
+    if os.path.exists(inUpload):
+        return inUpload
+    return None
 
 def get_file_list_from_table(file_path):
     file_list = []
@@ -61,7 +99,10 @@ def is_file_in_time_range(path, start_time=None, end_time=None):
         return False
     return True
 
-def cb_push_to_orig(file, cb_dir, subdir=None):
+def cb_push_to_orig(file, cb_dir, subdir=None, delete=False):
+    """ copy one uploaded file to the orig directory. file is a .info file (the data file is next to it,
+    without .info) or a data file. With delete=True, the data file and the .info file are deleted after
+    the copy, if the copy has the same size. Returns the filename or None on error. """
 
     if subdir:
         output_dir = os.path.join("/hive/data/inside/cells/datasets", cb_dir, "orig", subdir)
@@ -82,6 +123,12 @@ def cb_push_to_orig(file, cb_dir, subdir=None):
             return None
         file_base = os.path.splitext(os.path.basename(file))[0]
         file_path = os.path.join(os.path.dirname(file), file_base)
+        # an upload that is still running, or was interrupted, is smaller than the size in the .info file
+        expSize = metadata.get("Size")
+        if expSize is not None and os.path.exists(file_path) and os.path.getsize(file_path) != expSize:
+            print(f"[ERROR] Upload of {fname} is not complete: {file_path} has {os.path.getsize(file_path)} bytes, "
+                f"the upload has {expSize} bytes. Not copied. Still uploading? Try again later.", file=sys.stderr)
+            return None
     else:
         fname = os.path.basename(file)
         file_path = os.path.abspath(file)
@@ -91,10 +138,62 @@ def cb_push_to_orig(file, cb_dir, subdir=None):
     os.makedirs(output_dir, exist_ok=True)
     try:
         shutil.copy(file_path, dest_path)
-        return fname
     except Exception as e:
-        print(f"[ERROR] Copy failed for {fname}: {e}", file=sys.stderr)
+        print(f"[ERROR] Copy failed for {fname}, from {file_path} to {dest_path}: {e}", file=sys.stderr)
         return None
+
+    action = "copied, upload kept"
+    if delete and file_ext == "info":
+        srcSize = os.path.getsize(file_path)
+        destSize = os.path.getsize(dest_path)
+        if srcSize != destSize:
+            print(f"[ERROR] {dest_path} has {destSize} bytes, {file_path} has {srcSize}. Not deleting the upload.",
+                file=sys.stderr)
+            log_copy(cb_dir, fname, file_path, dest_path, f"copy has wrong size, {srcSize} bytes expected")
+            return None
+        try:
+            os.remove(file_path)
+            os.remove(file)
+            action = "copied, upload deleted"
+        except Exception as e:
+            print(f"[ERROR] Copied {fname}, but could not delete the upload {file_path} and {file}: {e}", file=sys.stderr)
+            action = "copied, could not delete upload"
+    log_copy(cb_dir, fname, file_path, dest_path, action)
+    return fname
+
+def incomplete_upload(info_file):
+    """ return an error message if the upload of info_file is still running or was interrupted:
+    its data file is missing or smaller than the size in the .info file. None if it is complete or not a .info file. """
+    if not info_file.endswith(".info"):
+        return None
+    data_file = info_file[:-len(".info")]
+    try:
+        with open(info_file) as fh:
+            metadata = json.load(fh)
+    except Exception:
+        return None # reported later, when copying
+    fname = metadata.get("MetaData", {}).get("filename", "")
+    exp_size = metadata.get("Size")
+    if not os.path.exists(data_file):
+        return f"{fname}: data file {data_file} does not exist"
+    if exp_size is not None and os.path.getsize(data_file) != exp_size:
+        return f"{fname}: {data_file} has {os.path.getsize(data_file)} of {exp_size} bytes"
+    return None
+
+def humanSize(size):
+    """ return a file size in bytes as a short string like 3.2 MB """
+    for unit in ["bytes", "KB", "MB", "GB"]:
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
+
+def walk_submit_files(submit_dir):
+    """ yield (relative path, full path) of all files under submit_dir, sorted """
+    for root, dirs, files in os.walk(submit_dir):
+        dirs.sort()
+        rel = os.path.relpath(root, submit_dir)
+        for f in sorted(files):
+            yield (os.path.join(rel, f) if rel != "." else f), os.path.join(root, f)
 
 def submit_need_to_copy(submit_dir, output_dir):
     """
@@ -136,7 +235,7 @@ def copy_submit_dir(cb_dir, out_dir=None, subdir=None, force=False):
         display_path = f"{out_dir}/orig"
     
     if not os.path.isdir(submit_dir):
-        print(f"[INFO] No directory found for {cb_dir} in submit directory, skipping.")
+        print(f"\nSUBMIT: [INFO] No directory {submit_dir}, nothing to copy from the submit directory.")
         return 0
 
     os.makedirs(output_dir, exist_ok=True)
@@ -144,13 +243,30 @@ def copy_submit_dir(cb_dir, out_dir=None, subdir=None, force=False):
     # Skip if destination already contains files and not forcing
     if not force and not submit_need_to_copy(submit_dir, output_dir):
         print(f"\nSUBMIT: Copying files from submit directory to {display_path}:")
-        print(f"  [SKIP] Already copied. Use --submit to refresh.")
+        count = 0
+        for relPath, src in walk_submit_files(submit_dir):
+            print(f"  [SKIP] {relPath} ({humanSize(os.path.getsize(src))}), already in {display_path}")
+            count += 1
+        print(f"  {count} files skipped, they were copied before. Use --submit to copy them again.")
         return 0
 
     try:
         print(f"\nSUBMIT: Copying files from submit directory to {display_path}:")
-        shutil.copytree(submit_dir, output_dir, dirs_exist_ok=True)
-        print(f"  [OK] Files successfully copied.")
+        # copy file by file instead of shutil.copytree, so we can print what was copied
+        # also create empty directories, submit_need_to_copy() checks that they exist
+        for root, dirs, files in os.walk(submit_dir):
+            for d in dirs:
+                os.makedirs(os.path.join(output_dir, os.path.relpath(os.path.join(root, d), submit_dir)), exist_ok=True)
+        count = 0
+        for relPath, src in walk_submit_files(submit_dir):
+            dst = os.path.join(output_dir, relPath)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            note = " (replaced existing file)" if os.path.exists(dst) else ""
+            shutil.copy2(src, dst)
+            log_copy(out_dir, relPath, src, dst, "copied from submit dir" + (", replaced existing file" if note else ""))
+            print(f"  ✓ {relPath} ({humanSize(os.path.getsize(dst))}){note}")
+            count += 1
+        print(f"  [OK] {count} files copied.")
         return 0
     except Exception as e:
         print(f"[ERROR] Failed to copy files from submit directory: {e}", file=sys.stderr)
@@ -170,8 +286,20 @@ def main():
     parser.add_argument("--min", type=int, help="Limit to last N minutes")
     parser.add_argument("-a", "--all", action="store_true", help="List all .info files in the current directory matching the dataset name")
     parser.add_argument("--submit", action="store_true", help="Re-copy files from submit directory")
+    parser.add_argument("--skipIncomplete", action="store_true", help="Uploads that are not complete (still running, "
+        "or abandoned) make cbMove stop without copying anything. With this option, they are skipped instead and "
+        "only the complete uploads are copied.")
+    parser.add_argument("--keep", action="store_true", help="Do not delete the uploaded files after copying them. "
+        "By default, an uploaded file and its .info file are deleted from the upload directory once the copy "
+        "is complete. The submit directory is never deleted. Every copied file is logged to cbMove.log in the "
+        "upload directory.")
+    parser.add_argument("--uploadDir", default=UPLOAD_DIR, help="Directory with the uploaded files and their .info files, "
+        "default %(default)s. The current directory does not matter.")
 
     args = parser.parse_args()
+
+    global LOG_FILE
+    LOG_FILE = os.path.join(args.uploadDir, "cbMove.log")
 
     search_names = [args.dir] if not args.name or args.name == args.dir else [args.dir, args.name]
 
@@ -179,11 +307,14 @@ def main():
         seen = set()
         results = []
         for name in search_names:
-            for item in find_info_files(name):
+            for item in find_info_files(name, args.uploadDir):
                 if item[0] not in seen:
                     seen.add(item[0])
                     results.append(item)
         start_time = compute_start_time(args)
+
+        if not results:
+            print(f"No uploads found for dataset {' or '.join(search_names)} in {args.uploadDir}")
 
         current_year = None
         for f, actual_file, mtime in sorted(results, key=lambda x: x[2], reverse=True):
@@ -196,7 +327,7 @@ def main():
                 print(f"--- {file_dt.year} ---")
                 current_year = file_dt.year
             time_str = file_dt.strftime('%Y-%m-%d %H:%M:%S')
-            print(f"{time_str}  {f} → {actual_file}")
+            print(f"{time_str}  {os.path.basename(f)} → {actual_file}")
 
         sys.exit(0)
 
@@ -212,10 +343,12 @@ def main():
         seen = set()
         file_list = []
         for name in search_names:
-            for f, _, _ in find_info_files(name):
+            for f, _, _ in find_info_files(name, args.uploadDir):
                 if f not in seen:
                     seen.add(f)
                     file_list.append(f)
+        if not file_list:
+            print(f"[WARN] No uploads found for dataset {' or '.join(search_names)} in {args.uploadDir}")
     
     orig_subdir = None if not args.subdir or args.subdir == "orig" else args.subdir
     out_dir = args.name if args.name else args.dir
@@ -225,9 +358,11 @@ def main():
     to_copy = []
     skipped = []
     for f in file_list:
-        if not os.path.exists(f):
-            skipped.append(f"File not found: {f}")
+        found = resolve_info_path(f, args.uploadDir)
+        if found is None:
+            skipped.append(f"File not found: {f}, not in the current directory {os.getcwd()} nor in {args.uploadDir}")
             continue
+        f = found
         if is_file_in_time_range(f, start_time, end_time):
             to_copy.append(f)
         else:
@@ -239,12 +374,45 @@ def main():
             except Exception:
                 skipped.append(f"{f} (outside time range)")
 
-    print(f"UPLOAD: Copying {len(to_copy)} files from upload directory to {display_path}...")
+    # an upload in progress: stop before copying anything, the wrangler should run cbMove again later
+    # With --skipIncomplete, copy the complete ones and leave the others in the upload directory.
+    incomplete = [(f, msg) for f, msg in ((f, incomplete_upload(f)) for f in to_copy) if msg]
+    if incomplete and args.skipIncomplete:
+        print(f"[WARN] Skipping {len(incomplete)} uploads that are not complete (--skipIncomplete), they stay in "
+            f"{args.uploadDir}:")
+        for f, msg in incomplete:
+            print(f"  [SKIP] {msg}")
+        incompleteFiles = set(f for f, msg in incomplete)
+        to_copy = [f for f in to_copy if f not in incompleteFiles]
+    elif incomplete:
+        print(f"[ERROR] {len(incomplete)} uploads for this dataset are not complete, they may still be uploading:",
+            file=sys.stderr)
+        for f, msg in incomplete:
+            print(f"  {msg}", file=sys.stderr)
+        print("Nothing was copied. Run cbMove again when the uploads are done. If they were abandoned, use "
+            "--skipIncomplete to copy only the complete ones, or select files with -f, -l or --date/--time/--min.",
+            file=sys.stderr)
+        sys.exit(1)
+
+    print(f"UPLOAD: Copying {len(to_copy)} files from {args.uploadDir} to {display_path}...")
+    copied = 0
     for f in to_copy:
-        fname = cb_push_to_orig(f, out_dir, subdir=orig_subdir)
+        fname = cb_push_to_orig(f, out_dir, subdir=orig_subdir, delete=not args.keep)
         if fname:
-            print(f"  ✓ {fname}")
-    print("Successfully copied!")
+            note = " (upload deleted)" if not args.keep and not os.path.exists(f) else ""
+            print(f"  ✓ {fname}{note}")
+            copied += 1
+    if copied == len(to_copy) and copied > 0:
+        if args.keep:
+            print("Successfully copied! The uploads were kept (--keep).")
+        else:
+            left = [f for f in to_copy if os.path.exists(f)]
+            if left:
+                print(f"Successfully copied! But {len(left)} uploads could not be deleted, see the errors above.")
+            else:
+                print(f"Successfully copied! The uploads were deleted from {args.uploadDir}.")
+    elif copied < len(to_copy):
+        print(f"[WARN] Only {copied} of {len(to_copy)} files were copied, see the errors above.")
 
     if skipped:
         print(f"\nSkipped files ({len(skipped)}):")

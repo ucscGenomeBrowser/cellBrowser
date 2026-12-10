@@ -684,7 +684,10 @@ def cbCellrangerCli_parseArgs(showHelp=False):
 
 def cbImportScanpy_parseArgs(showHelp=False):
     " setup logging, parse command line arguments and options. -h shows auto-generated help page "
-    parser = optparse.OptionParser("""usage: %prog [options] -i inFilename -o outDir - convert Scanpy AnnData object to cellbrowser. inFilename can be an .h5ad or .loom file. 
+    parser = optparse.OptionParser("""usage: %prog [options] -i inFilename -o outDir - convert Scanpy AnnData object to cellbrowser. inFilename can be an .h5ad, .loom or 10x Loupe .cloupe file.
+    From .cloupe files, the gene expression matrix, all projections and all clusterings (including categories
+    made in Loupe Browser) are exported. The default cluster field is the last Loupe category, or else Cell Ranger's
+    graph-based clustering. 
     Exports raw.X by default, or .X alternatively, see --proc and --layer.
     Exports all meta data. Writes .tsv by default, or alternatively .mtx.gz.
 
@@ -780,6 +783,9 @@ def cbImportScanpyCli():
         errAbort("the --atac option needs to be in the format <assembly>.<genemodel> e.g. hg38.gencode-42")
 
     ad = readMatrixAnndata(inFname, reqCoords=True)
+    isCloupe = inFname.endswith(".cloupe")
+    if isCloupe and clusterField is None:
+        clusterField = ad.uns.get("cloupeClusterField")
 
     scanpyToCellbrowser(ad, outDir, datasetName, skipMatrix=options.skipMatrix, useRaw=(not options.useProc),
             markerField=markerField, clusterField=clusterField, skipMarkers=skipMarkers, matrixFormat=matrixFormat, atac=atac, layer=layer)
@@ -788,7 +794,8 @@ def cbImportScanpyCli():
         gi.annotateMarkerFileInPlace(join(outDir, "markers.tsv"), force=options.annotMarkers)
 
     copyFileIfDiffSize(inFname, join(outDir, basename(inFname)))
-    generateDataDesc(datasetName, outDir, other={"supplFiles": [{"label":"Scanpy H5AD", "file":basename(inFname)}]})
+    supplLabel = "Loupe Browser file" if isCloupe else "Scanpy H5AD"
+    generateDataDesc(datasetName, outDir, other={"supplFiles": [{"label":supplLabel, "file":basename(inFname)}]})
 
     if options.port and not options.htmlDir:
         errAbort("--port requires --htmlDir")

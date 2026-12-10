@@ -395,7 +395,7 @@ Papers that are purely computational methods, reviews, re-analyses of existing p
 
 Respond ONLY with a JSON array. Each element must have these fields:
 - "doi": the paper DOI
-- "data_types": array of strings, a subset of  [scRNA-seq, snRNA-seq, scATAC-seq, snATAC-seq, spatial, multiome, lineage, clone CITE-seq, other_sc, not_relevant]
+- "data_types": array of strings, a subset of  [scRNA-seq, snRNA-seq, cutAndRun, scATAC-seq, snATAC-seq, spatial, multiome, lineage, clone CITE-seq, other_sc, not_relevant]
 - "has_new_data": true if the paper generated new data, false if re-analysis or methods-only
 - "summary": one-line description of the dataset/paper
 
@@ -679,8 +679,11 @@ def get_biorxiv_record(doi: str) -> dict:
     for api_url in [BIO_RXIV_API, MEDRXIV_API]:
         url = f"{api_url}/{doi_encoded}/na/json"
         resp = requests.get(url, timeout=30)
-        if resp.status_code == 200:
-            data = resp.json()
+        if resp.status_code == 200 and resp.text.strip():
+            try:
+                data = resp.json()
+            except ValueError:
+                continue
             collection = data.get("collection", [])
             if collection:
                 return collection[0]
@@ -730,8 +733,9 @@ Do not include any other text besides lines in the above format.
     for attempt in range(MAX_RETRIES):
         try:
             response = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model="claude-sonnet-5",
                 max_tokens=4096,
+                thinking={"type": "disabled"},
                 tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 10}],
                 messages=[{"role": "user", "content": prompt}]
             )
@@ -762,7 +766,8 @@ Do not include any other text besides lines in the above format.
     return results
 
 
-def personalize_email_with_claude(template: str, record: dict, recipient_name: str, dataset_name: str = None) -> dict:
+def personalize_email_with_claude(template: str, record: dict, recipient_name: str, dataset_name: str = None,
+                                  first_name: str = None, extra_text: str = None) -> dict:
     """
     Use Claude to personalize the email template based on paper metadata.
     Returns dict with 'subject' and 'body' keys.
@@ -792,7 +797,7 @@ def personalize_email_with_claude(template: str, record: dict, recipient_name: s
         ds_instructions = f'Replace $DATASET_NAME with "{dataset_name}" exactly as given.'
     else:
         ds_instructions = f"""Replace $DATASET_NAME with a suggested shortname of the dataset. A good dataset shortname is shorter than 20 characters, ideally shorter, but can be a little longer if needed, e.g. < 25 letters. Never include the word "human", as most datasets are human. Never include "singlecell" or "sc" into the name, as all datasets are from single cells. The name usually includes the organ and the disease, the most important one of the paper,
-or the cell line or condition that the paper focusses on. If the paper has mostly ATAC or spatial data, add -atac or -spatial to the dataset name. You can add the celltype if the paper focuses on a celltype. Abbreviate parts of the name to shorten the name if necessary. Only dashes are allowed in the name and lowercase characters. Example dataset names are: cortex-dev for a paper about the developing cortex, cortex-atac, for ATAC-seq on the cortex. Other examples: mouse-liver-scaring, ciona-regeneration, zebrafish-dev, hindbrain-dev, mouse-olig-dev. ms is usually multiple sclerosis, common acronyms for diseases are fine to use as acronyms. We do not usually abbreviate "organoid", so leave that as a word. Use an acronym if possible from the abstract, e.g. if the abstract mentions "HSC" as hematopoietic stem cells, then create a dataset with that acronym it, e.g. hsc-reprogram.
+or the cell line or condition that the paper focusses on. If the paper has mostly ATAC/Cut'n'Run or spatial data, add -atac or -spatial to the dataset name. You can add the celltype if the paper focuses on a celltype. Abbreviate parts of the name to shorten the name if necessary. Only dashes are allowed in the name and lowercase characters. Example dataset names are: cortex-dev for a paper about the developing cortex, cortex-atac, for ATAC-seq on the cortex. Other examples: mouse-liver-scaring, ciona-regeneration, zebrafish-dev, hindbrain-dev, mouse-olig-dev. ms is usually multiple sclerosis, common acronyms for diseases are fine to use as acronyms. We do not usually abbreviate "organoid", so leave that as a word. Use an acronym if possible from the abstract, e.g. if the abstract mentions "HSC" as hematopoietic stem cells, then create a dataset with that acronym it, e.g. hsc-reprogram.
 Try to use one or two parts separated by dashes, and not to use more than three parts separated by dashes. If the dataset is from mouse or another non-human species, prefix the dataset with the name of the species.
 
 Here are example dataset names, as examples, do not use any of these literally, to avoid conflicts, but use them as inspiration: {dsNameString}
@@ -801,6 +806,18 @@ Do not use these words in dataset names:
     - homo
     - hetero
     - cells"""
+
+    if first_name:
+        name_instructions = f'The greeting must be exactly "Dear {first_name}," -- use this first name verbatim.'
+    else:
+        name_instructions = '(Use only their first name in the greeting, e.g., "Dear John," not "Dear Dr. Smith,")'
+
+    if extra_text:
+        extra_text_instructions = ('Additionally, include the following text verbatim as its own paragraph in the body, '
+                                   'placed naturally before the signature. Do not reword or paraphrase it:\n'
+                                   f'"""{extra_text}"""')
+    else:
+        extra_text_instructions = ""
 
     prompt = f"""You are helping to personalize an outreach email to a researcher about their preprint.
 
@@ -815,7 +832,7 @@ Here is information about the paper:
 - Abstract: {abstract}
 
 The recipient is: {recipient_name}
-(Use only their first name in the greeting, e.g., "Dear John," not "Dear Dr. Smith,")
+{name_instructions}
 
 Here is the email template to personalize:
 ---
@@ -826,9 +843,11 @@ Please rewrite this email to make it specific to this paper. Reference specific 
 
 {ds_instructions}
 
-If the abstract suggests that the paper contains ATAC-seq or Chip-Seq or "chromatin accessibility" data or other cis-regulatory data, replace the placeholder "UCSC Genome Browser tracks note for ATAC-seq datasets" with a text like the following: "Since your paper seems to include Chip-Seq or ATAC-seq data, note that we have support for this assay: You can send us your bigWig files and we convert them to UCSC Genome Browser Tracks, that can be loaded from the single cell browser or can be loaded via the UCSC Genome Browser public hubs page."
+If the abstract suggests that the paper contains ATAC-seq, Cut'n'Run or Chip-Seq or "chromatin accessibility" data or other cis-regulatory data, replace the placeholder "UCSC Genome Browser tracks note for ATAC-seq datasets" with a text like the following: "Since your paper seems to include Chip-Seq or ATAC-seq data, note that we have support for this assay: You can send us your bigWig files and we convert them to UCSC Genome Browser Tracks, that can be loaded from the single cell browser or can be loaded via the UCSC Genome Browser public hubs page."
 
 If the abstract suggests that the paper contains lineage tracing or clone tracking data, add a sentence like: "Your paper seems to include lineage tracing data, our website has special support for this, and can import from e.g. Monocle3 or URD."
+
+{extra_text_instructions}
 
 IMPORTANT: Your response must be in this exact format with no other text:
 DATASET_NAME: <the exact dataset shortname you used to replace $DATASET_NAME>
@@ -1048,12 +1067,18 @@ def scan_pubmed(start_date=None, end_date=None, query="single cell"):
 def main():
     parser = argparse.ArgumentParser(
         description="Extract author emails from bioRxiv/medRxiv preprints or PubMed articles "
-                    "and send outreach emails about the UCSC Cell Browser.")
+                    "and send outreach emails about the UCSC Cell Browser. "
+                    "Nothing is sent without confirmation: the email is shown for review "
+                    "and you must press Enter to send it (or 'q' to quit).")
     parser.add_argument("identifier", nargs="?",
                         help="A bioRxiv/medRxiv DOI or a PubMed ID (PMID)")
     parser.add_argument("emails", nargs="*", help="Email addresses (skips the email search step)")
     parser.add_argument("--name", dest="dataset_name",
                         help="Dataset name to use. Skips Claude-based name generation.")
+    parser.add_argument("--first", dest="first_name",
+                        help="First name to use in the greeting (overrides the name detected from the author list).")
+    parser.add_argument("--text", dest="extra_text",
+                        help="Extra text to include in the email body, inserted verbatim as its own paragraph.")
     parser.add_argument("--scanPre", nargs="?", const="today", metavar="DATE",
                         help="Scan bioRxiv/medRxiv for single-cell papers. "
                              "No date=today, one date=that day, or START/END for a range "
@@ -1196,7 +1221,8 @@ def main():
     last_author_name = authors[-1] if authors else "Researcher"
 
     try:
-        personalized = personalize_email_with_claude(EMAIL_TEMPLATE, record, last_author_name, dataset_name)
+        personalized = personalize_email_with_claude(EMAIL_TEMPLATE, record, last_author_name, dataset_name,
+                                                      first_name=args.first_name, extra_text=args.extra_text)
 
         if not personalized["subject"] or not personalized["body"]:
             print("\nError: Could not personalize email", file=sys.stderr)

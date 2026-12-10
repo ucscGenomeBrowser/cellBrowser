@@ -1,0 +1,17 @@
+# The DE worker's python (deenv). "make setup-annot" in ucsc/ builds it from
+# /usr/bin/python3.13 (the RHEL 9 python3.13 package).
+
+# runDeJob.py: pinned to the versions the numpy Wilcoxon was checked against
+numpy==2.4.6
+scipy==1.17.1
+pandas==3.0.5
+
+# cbExprReader.py: ISA-L zlib decoder, about twice as fast as zlib on the matrix
+# (binary wheel, bundles ISA-L; falls back to zlib if missing)
+isal==1.9.1
+
+# deWorker.py reads and writes the cbDeJobs table; same versions as the web service
+SQLAlchemy==2.0.51
+PyMySQL==1.2.3
+greenlet==3.2.5
+typing_extensions==4.15.0

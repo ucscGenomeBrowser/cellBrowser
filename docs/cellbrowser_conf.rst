@@ -70,6 +70,7 @@ These settings must be present in every ``cellbrowser.conf``.
    - ``shortLabel``: (required) human-readable label shown in the layout dropdown
    - ``flipY``: set to ``True`` if y-coordinates need to be flipped (common with R/Matplotlib output). Default: ``False``
    - ``colorOnMeta``: a metadata field name to automatically color on when this layout is activated
+   - ``showLabels``: set to ``False`` to hide the cluster labels on this layout only, e.g. on a spatial slide where the labels of cell types spread over the whole slide would pile up in the middle. Overrides the dataset-wide ``showLabels``. Default: the dataset-wide setting
    - ``lineFile``: path to a TSV file with columns ``x1, x2, y1, y2`` to overlay lines (e.g. trajectory trees) on top of cells
    - ``lineFlipY``: set to ``True`` to flip the y-axis of the lines relative to the points. Default: ``False``
    - ``annots``: a list of ``[x, y, "text"]`` entries to manually add text annotations at specific positions
@@ -103,6 +104,18 @@ These settings must be present in every ``cellbrowser.conf``.
    ::
 
       labelField = "WGCNAcluster"
+
+``sampleField``
+   Optional. The field with the unit of biological replication: donor, patient, animal, organoid
+   line. It is not the sequencing library: for hashtag- or genotype-multiplexed pools, use the
+   demultiplexed donor field, not the pool ID. The proportion plot (Tools > Proportion plot)
+   preselects it as the replicate and uses it to compute p-values. Without it, the proportion plot
+   guesses a field from its name (donor, sample, patient, ...). cbBuild stops with an error if the
+   field does not exist or is not categorical.
+
+   ::
+
+      sampleField = "donor"
 
 ``geneIdType``
    Specifies how gene identifiers in the expression matrix should be interpreted. Accepted
@@ -374,6 +387,7 @@ Visual Display Settings
 
 ``showLabels``
    Whether cluster labels are shown on the scatter plot by default. Default: ``True``.
+   To turn labels off for only one layout, use ``showLabels`` inside that layout's entry in ``coords``.
 
    ::
 
@@ -484,11 +498,40 @@ Genome Browser Integration
    URL to a UCSC track hub with BAM file reads and expression values, or a full link
    to a UCSC Genome Browser session. When set, "genome" links appear next to gene symbols
    in the marker gene pop-up and clicking them opens the Genome Browser centered on
-   that gene.
+   that gene. The dataset information page shows the line "Genome browser tracks: Open on
+   UCSC Genome Browser | Open in IGV", and the toolbar gets the buttons "Genome Browser"
+   and "IGV". "Open in IGV" reads the hub.txt, collects the bigWig, bigBed, BAM and VCF
+   files of the ``ucscDb`` assembly and sends them to IGV Desktop on the user's
+   computer, which must be running (it listens on port 60151). If IGV cannot be reached,
+   a dialog explains how to start it and lists the file URLs for loading by hand.
+
+   The hub.txt path can be relative to the dataset directory, e.g. ``hub/hub.txt`` or,
+   in a dataset of a collection, ``../hub/hub.txt``. It is always given to the Genome
+   Browser as a full URL on the server that serves the dataset. Use this instead of a
+   hand-written Genome Browser link in ``other_url`` of ``desc.conf``.
+
+   For a relative path, ``cbBuild`` checks the hub: it stops with an error if the hub.txt
+   exists neither in the input nor in the output directory. It reads the hub.txt,
+   genomes.txt, trackDb files and includes, and copies the hub.txt and every file they
+   refer to (bigDataUrl and its .bai/.tbi index, html, description pages, ...) into the
+   output directory, at the same relative path, when the file is missing there or older
+   than the input file. Other files in the hub directory are not copied. A hub directory
+   in the output that is a symlink to the input directory is left alone. A value without
+   a slash is the name of a native track on genome.ucsc.edu (e.g. ``tabulaMuris``) and is
+   not checked.
 
    ::
 
+      hubUrl = "hub/hub.txt"
       hubUrl = "http://cells.ucsc.edu/cortex-dev/hub/hub.txt"
+
+``ucscDb``
+   UCSC assembly name of the track hub files, e.g. ``hg38``, ``hg19``, ``mm10``.
+   Required with ``hubUrl``.
+
+   ::
+
+      ucscDb = "hg38"
 
 
 Split-Screen Startup

@@ -683,6 +683,7 @@ function MaxPlot(div, top, left, width, height, args) {
         self.selCells = new CellSelection(0);  // selected cells (drawn in black), sized in setCoords
 
         self.fatIdx = null;        // Index of value that is in "fat mode" (=cells bigger, all other cells in light-grey)
+        self.hoverLabelIdx = null; // index of the cluster label under the mouse, drawn bigger
 
         self.doDrawLabels = true;  // should cluster labels be drawn?
         self.initPort(args);
@@ -1713,6 +1714,10 @@ function MaxPlot(div, top, left, width, height, args) {
             const ppu = Math.min((canvas.width - 2*margin) / spanX, (canvas.height - 2*margin) / spanY);
             const centerX = (minX + maxX) / 2;
             const centerY = (minY + maxY) / 2;
+            // the data range that ends up at clip space -1..1, needed to place the background image and labels
+            const halfX = canvas.width / 2 / ppu;
+            const halfY = canvas.height / 2 / ppu;
+            self.coords.glRange = {minX: centerX-halfX, maxX: centerX+halfX, minY: centerY-halfY, maxY: centerY+halfY};
             for(let i = 0; i < coords.length / 2; i++) {
                 scaledCoords[2*i]   = (coords[i*2]   - centerX) * ppu / (canvas.width  / 2);
                 scaledCoords[2*i+1] = (coords[i*2+1] - centerY) * ppu / (canvas.height / 2);
@@ -1720,6 +1725,10 @@ function MaxPlot(div, top, left, width, height, args) {
         } else {
             const trueHalfSpanX = 1 - ((2 * margin) / canvas.width);
             const trueHalfSpanY = 1 - ((2 * margin) / canvas.height);
+            const halfX = spanX / 2 / trueHalfSpanX;
+            const halfY = spanY / 2 / trueHalfSpanY;
+            if (self.coords)
+                self.coords.glRange = {minX: minX+spanX/2-halfX, maxX: minX+spanX/2+halfX, minY: minY+spanY/2-halfY, maxY: minY+spanY/2+halfY};
             for(let i = 0; i < coords.length / 2; i++) {
                 const x = coords[i*2];
                 const y = coords[i*2 + 1];
@@ -2000,16 +2009,65 @@ function MaxPlot(div, top, left, width, height, args) {
         // cannot draw violin plots in SVG - no library for it
     };
 
-    function drawLabels(ctx, labelCoords, winWidth, winHeight, zoomFact, doGrey) {
+    function spreadLabels(ctx, labelCoords, winHeight) {
+        /* move overlapping labels apart vertically, so labels with close midpoints stay readable.
+         * labelCoords is an array of [x, y, text] or null, as made by scaleLabels(), changed in place. */
+        if (!labelCoords)
+            return;
+        const gap = 2; // min. pixels between two labels
+        const boxes = [];
+        ctx.save();
+        ctx.font = "bold "+gTextSize+"px Sans-serif";
+        for (const coord of labelCoords)
+            if (coord!==null)
+                boxes.push({coord: coord, halfW: ctx.measureText(coord[2]).width/2});
+        ctx.restore();
+        // the pairwise check gets slow with many labels, and so many labels overlap anyway
+        if (boxes.length < 2 || boxes.length > 300)
+            return;
+
+        // labels only move vertically, so sort them by x once and only compare labels close enough in x
+        boxes.sort((a, b) => a.coord[0] - b.coord[0]);
+        const maxHalfW = Math.max(...boxes.map(b => b.halfW));
+        const maxY = Math.max(winHeight - gTextSize, 0);
+
+        // a fixed number of passes, so the same view always gives the same label positions
+        for (let pass = 0; pass < 100; pass++) {
+            let moved = false;
+            for (let i = 0; i < boxes.length; i++) {
+                for (let j = i+1; j < boxes.length; j++) {
+                    const a = boxes[i].coord;
+                    const b = boxes[j].coord;
+                    if (b[0]-a[0] >= boxes[i].halfW + maxHalfW + gap)
+                        break; // all further labels are even further to the right
+                    if (b[0]-a[0] >= boxes[i].halfW + boxes[j].halfW + gap)
+                        continue;
+                    const overlap = gTextSize + gap - Math.abs(a[1]-b[1]);
+                    if (overlap <= 0)
+                        continue;
+                    // push the upper label up and the lower one down, by half of the overlap each
+                    // labels pushed off the canvas would not be drawn at all, so the edges stop them
+                    const [upper, lower] = (a[1] <= b[1]) ? [a, b] : [b, a];
+                    upper[1] = Math.max(upper[1] - Math.ceil(overlap/2), 0);
+                    lower[1] = Math.min(lower[1] + Math.ceil(overlap/2), maxY);
+                    moved = true;
+                }
+            }
+            if (!moved)
+                break;
+        }
+    }
+
+    function drawLabels(ctx, labelCoords, winWidth, winHeight, zoomFact, doGrey, hoverIdx) {
         /* given an array of [x, y, text], draw the text. returns bounding
-         * boxes as array of [x1, y1, x2, y2]  */
+         * boxes as array of [x1, y1, x2, y2]. The label at hoverIdx is drawn bigger and on top. */
         if (labelCoords===undefined)
             return undefined;
 
         if(DEBUG) console.time("labels");
 
         // Lazy-init the bitmap cache on first use after a reset.
-        // Key: "<text>|<n|g>|<lightMode>" so light/dark and grey-annot variants are separate.
+        // Key: "<text>|<n|g>|<lightMode>|<size>" so light/dark, grey-annot and hover sizes are separate.
         if (!self._labelCache) self._labelCache = {};
 
         // We need ctx.font set for measureText even though we draw via drawImage below.
@@ -2018,6 +2076,41 @@ function MaxPlot(div, top, left, width, height, args) {
 
         ctx.save();
         ctx.font = FONT;
+
+        function getLabelBitmap(text, size) {
+            /* return {canvas, textWidth} with the label pre-rendered at a font size, cached */
+            var cacheKey = text + "|" + (doGrey ? "g" : "n") + "|" + self.lightMode + "|" + size;
+            var entry = self._labelCache[cacheKey];
+            if (entry)
+                return entry;
+            var font = "bold "+size+"px Sans-serif";
+            ctx.font = font;
+            var textWidth = Math.round(ctx.measureText(text).width);
+            ctx.font = FONT;
+            var oc    = document.createElement('canvas');
+            oc.width  = textWidth + CACHE_PAD * 2;
+            oc.height = size + CACHE_PAD * 2;
+            var octx  = oc.getContext('2d');
+            octx.font         = font;
+            octx.textBaseline = "top";
+            octx.textAlign    = "left";
+            if (doGrey===undefined) {
+                octx.strokeStyle = "rgba(200, 200, 200, 0.3)";
+                octx.lineWidth   = 5;
+                octx.miterLimit  = 2;
+                octx.fillStyle   = "rgba(0,0,0,0.8)";
+                octx.shadowBlur  = 6;
+                octx.shadowColor = "white";
+                octx.strokeText(text, CACHE_PAD, CACHE_PAD);
+                octx.fillText  (text, CACHE_PAD, CACHE_PAD);
+            } else {
+                octx.fillStyle = self.isLight() ? "rgba(0,0,0,1.0)" : "rgba(255,255,255,1.0)";
+                octx.fillText(text, CACHE_PAD, CACHE_PAD);
+            }
+            entry = { canvas: oc, textWidth: textWidth };
+            self._labelCache[cacheKey] = entry;
+            return entry;
+        }
 
         var addMargin = 1; // how many pixels to extend the bbox around the text, make clicking easier
         var bboxArr = []; // array of click hit boxes
@@ -2033,35 +2126,7 @@ function MaxPlot(div, top, left, width, height, args) {
             var y     = coord[1];
             var text  = coord[2];
 
-            // --- bitmap cache lookup / build ---
-            var cacheKey = text + "|" + (doGrey ? "g" : "n") + "|" + self.lightMode;
-            var entry = self._labelCache[cacheKey];
-
-            if (!entry) {
-                var textWidth = Math.round(ctx.measureText(text).width);
-                var oc    = document.createElement('canvas');
-                oc.width  = textWidth + CACHE_PAD * 2;
-                oc.height = gTextSize  + CACHE_PAD * 2;
-                var octx  = oc.getContext('2d');
-                octx.font         = FONT;
-                octx.textBaseline = "top";
-                octx.textAlign    = "left";
-                if (doGrey===undefined) {
-                    octx.strokeStyle = "rgba(200, 200, 200, 0.3)";
-                    octx.lineWidth   = 5;
-                    octx.miterLimit  = 2;
-                    octx.fillStyle   = "rgba(0,0,0,0.8)";
-                    octx.shadowBlur  = 6;
-                    octx.shadowColor = "white";
-                    octx.strokeText(text, CACHE_PAD, CACHE_PAD);
-                    octx.fillText  (text, CACHE_PAD, CACHE_PAD);
-                } else {
-                    octx.fillStyle = self.isLight() ? "rgba(0,0,0,1.0)" : "rgba(255,255,255,1.0)";
-                    octx.fillText(text, CACHE_PAD, CACHE_PAD);
-                }
-                entry = { canvas: oc, textWidth: textWidth };
-                self._labelCache[cacheKey] = entry;
-            }
+            var entry = getLabelBitmap(text, gTextSize);
 
             // center label on origX, align top to y (matching original behaviour)
             var x = origX - Math.round(entry.textWidth * 0.5);
@@ -2072,9 +2137,21 @@ function MaxPlot(div, top, left, width, height, args) {
                 continue;
             }
 
-            ctx.drawImage(entry.canvas, x - CACHE_PAD, y - CACHE_PAD);
+            // the hovered label is drawn bigger below, the normal one would show through it
+            if (i!==hoverIdx)
+                ctx.drawImage(entry.canvas, x - CACHE_PAD, y - CACHE_PAD);
 
             bboxArr.push( [x-addMargin, y-addMargin, x+entry.textWidth+addMargin, y+gTextSize+addMargin] );
+        }
+
+        // the label under the mouse: draw it again on top, bigger, so it is clear which one it is
+        if (hoverIdx!==undefined && hoverIdx!==null && bboxArr[hoverIdx]) {
+            const coord = labelCoords[hoverIdx];
+            const hoverScale = 1.15;
+            const big = getLabelBitmap(coord[2], Math.round(gTextSize*hoverScale));
+            const bigX = coord[0] - Math.round(big.textWidth * 0.5);
+            const bigY = coord[1] - Math.round(gTextSize*(hoverScale-1)/2); // keep it centered on the label
+            ctx.drawImage(big.canvas, bigX - CACHE_PAD, bigY - CACHE_PAD);
         }
         ctx.restore();
         if(DEBUG) console.timeEnd("labels");
@@ -2461,8 +2538,12 @@ function MaxPlot(div, top, left, width, height, args) {
         ctx.uniform1f(self.u_Layer, 0);
         ctx.drawArrays(self.ctx.POINTS, 0, count);
         if(fatIdx !== null) {
+            // bigger like in the 2D renderer, and at least 1.5 pixels: on datasets with millions of
+            // cells the radius is below one pixel and the highlighted cells disappear among the grey ones
+            ctx.uniform1f(self.u_Radius, Math.max(radius * 1.5, 1.5));
             ctx.uniform1f(self.u_Layer, 1);
             ctx.drawArrays(self.ctx.POINTS, 0, count);
+            ctx.uniform1f(self.u_Radius, radius);
         }
         if(selCells.size > 0) {
             ctx.uniform1f(self.u_Radius, radius * 2);
@@ -2484,20 +2565,16 @@ function MaxPlot(div, top, left, width, height, args) {
             return;
         if(DEBUG) console.time("image");
 
-        //var ctxWidth = ctx.canvas.width; // size of the canvas on the screen in pixels
-        //var ctxHeight = ctx.canvas.height;
-
-        //var clipWidth = backuwidth;
-        //var clipHeight = back.height;
-
-        // arguments are: (imgObject, x/y coord on image for clipping, width / height of clipped image, where to place the image, width/height of image)
-        //var a = getSafeRect(back.image.width, back.image.height, back.clipX, back.clipY, back.image.width, back.image.height, 0, 0, ctxWidth, ctxHeight);
-        //if(DEBUG) console.log("drawing fixed coords", a.sx, a.sy, a.sw, a.sh, a.dx, a.dy, a.dw, a.dh);
-        //ctx.drawImage(back.image, a.sx, a.sy, a.sw, a.sh, a.dx, a.dy, a.dw, a.dh);
-        //ctx.drawImage(back.image, a.sx, a.sy, back.width, back.height, a.dx, a.dy, a.dw, a.dh);
-        if(DEBUG) console.log("drawImage sx, sy, sw, sh, dx, dy, dw, dh", back.sx, back.sy, back.sw, back.sh, back.dx,back.dy, back.dw, back.dh);
-        //ctx.drawImage(back.image, back.sx, back.sy, back.width, back.height, 0, 0, ctxWidth, ctxHeight);
-        ctx.drawImage(back.image, back.sx, back.sy, back.sw, back.sh, back.dx, back.dy, back.dw, back.dh);
+        // When zoomed out, the shown rectangle reaches past the edges of the image. Trim it to the image
+        // ourselves: Chrome and Firefox do this, but Safari stretches the image over the whole destination
+        // instead. ext/drawImage-clipper.js was meant to catch this, but its feature test uses a canvas
+        // as the source, which newer Safaris (seen in 27.2) handle fine, so it switches itself off.
+        var img = back.image;
+        var a = getSafeRect(img.naturalWidth || img.width, img.naturalHeight || img.height,
+            back.sx, back.sy, back.sw, back.sh, back.dx, back.dy, back.dw, back.dh);
+        if(DEBUG) console.log("drawImage sx, sy, sw, sh, dx, dy, dw, dh", a);
+        if (a[2] > 0 && a[3] > 0)
+            ctx.drawImage(img, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 
         if(DEBUG) console.timeEnd("image");
     }
@@ -2652,8 +2729,29 @@ function MaxPlot(div, top, left, width, height, args) {
         self.drawDots();
     };
 
-    this.setBackground = function(img) {
-        /* */
+    this.syncChildProjection = function() {
+        /* spatial split screen: the child panel has its own projection, copy our zoom/pan to it
+         * if it shows the same layout */
+        const child = self.childPlot;
+        if (!child || child.port.projection === self.port.projection || child.coords.orig !== self.coords.orig)
+            return;
+        // the panels can have different clip spaces (different canvas sizes), so go through data coordinates
+        const zr = self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height);
+        const gr = child.glRange();
+        const toGlX = (x) => 2 * (x - gr.minX) / (gr.maxX - gr.minX) - 1;
+        const toGlY = (y) => 2 * (y - gr.minY) / (gr.maxY - gr.minY) - 1;
+        child.port.projection.setBounds(toGlX(zr.minX), toGlX(zr.maxX), toGlY(zr.maxY), toGlY(zr.minY), false);
+        child.calcRadius();
+    };
+
+    this.glRange = function() {
+        /* return the data range that WebGL clip space -1..1 covers */
+        return (self.coords && self.coords.glRange) || self.port.initZoom;
+    };
+
+    this.setBackground = function(img, noShare) {
+        /* set the background image. In split screen, also give it to the other panel if it still
+         * shows the same layout as this one. noShare is used for that call, to avoid a loop. */
         if (self.background===undefined || self.background===null)
             self.background = {};
         self.background.image = img;
@@ -2666,8 +2764,10 @@ function MaxPlot(div, top, left, width, height, args) {
             // so it extends zoomRange for aspect-ratio AND recomputes coords.px to match.
             self.scaleData();
         }
-        if (self.childPlot)
-            self.childPlot.setBackground(img);
+        // a split from the URL happens before the image is loaded, so the image arrives here later
+        const other = self.childPlot || self.parentPlot;
+        if (other && !noShare && self.shareBackground && other.shareBackground)
+            other.setBackground(img, true);
     };
 
     function getSafeRect(width, height, sx, sy, sw, sh, dx, dy, dw, dh)  {
@@ -2694,6 +2794,14 @@ function MaxPlot(div, top, left, width, height, args) {
         const w_ratio = dw / sw;
         const h_ratio = dh / sh;
 
+        // the part of the destination that the trimmed source rectangle covers
+        return [
+            x1, y1, x2 - x1, y2 - y1,
+            dx + (x1 - sx) * w_ratio,
+            dy + (y1 - sy) * h_ratio,
+            (x2 - x1) * w_ratio,
+            (y2 - y1) * h_ratio
+        ];
     }
 
     this.scaleBackground = function(background, dataRange, zoomRange) {
@@ -2721,9 +2829,14 @@ function MaxPlot(div, top, left, width, height, args) {
         // Since WebGL uses a projection matrix, this is determined differently depending on draw mode, but we will need the pixel range for later.
         let zr;
         if(zoomRange instanceof Matrix4) {
-            if(canvScaleX > canvScaleY) {
+            // The clip space -1..1 covers glRange, which has the canvas shape for keepAspectRatio
+            // coords but the data shape otherwise. Make the projection show data units at the same
+            // size on both axes, extending (never cropping) the view.
+            const glRange = self.glRange();
+            const glRatio = (glRange.maxX - glRange.minX) / (glRange.maxY - glRange.minY);
+            const newViewHeight = zoomRange.width * glRatio * canvHeight / canvWidth;
+            if(newViewHeight >= zoomRange.height) {
                 // Extend zoom range height to match width
-                const newViewHeight = zoomRange.width * canvHeight / canvWidth;
                 const viewYMidpoint = (zoomRange.top + zoomRange.bottom) / 2;
 
                 const newBottom = viewYMidpoint - newViewHeight / 2;
@@ -2732,7 +2845,7 @@ function MaxPlot(div, top, left, width, height, args) {
                 zoomRange.setBounds(zoomRange.left, zoomRange.right, newTop, newBottom, false);
             } else {
                 // Extend zoom range width to match height
-                const newViewWidth = zoomRange.height * canvWidth / canvHeight;
+                const newViewWidth = zoomRange.height / glRatio * canvWidth / canvHeight;
                 const viewXMidpoint = (zoomRange.right + zoomRange.left) / 2;
 
                 const newLeft = viewXMidpoint - newViewWidth / 2;
@@ -2741,7 +2854,7 @@ function MaxPlot(div, top, left, width, height, args) {
                 zoomRange.setBounds(newLeft, newRight, zoomRange.top, zoomRange.bottom, false);
             }
 
-            zr = zoomRange.pxBounds(dataRange, canvWidth, canvHeight);
+            zr = zoomRange.pxBounds(glRange, canvWidth, canvHeight);
         } else {
             const viewWidth = zoomRange.maxX - zoomRange.minX;
             const viewHeight = zoomRange.maxY - zoomRange.minY;
@@ -3284,6 +3397,7 @@ function MaxPlot(div, top, left, width, height, args) {
         if (self._suppressDraw) return;
         // nothing can be drawn with WebGL until the browser restores the context. SVG export does not need it.
         if (self.glContextLost && doSvg===undefined) return;
+        self.drawCount = (self.drawCount || 0) + 1; // lets onMouseMove see if a callback already redrew
         if(DEBUG) console.time("draw");
 
         self.clear();
@@ -3319,10 +3433,6 @@ function MaxPlot(div, top, left, width, height, args) {
             drawBackground(self.ctx, self.background);
         }
 
-        // if the labels are not shown, fattening should not be active
-        if (self.fatIdx && !self.doDrawLabels)
-            self.fatIdx = null;
-
         if (!self.usesWebGL() && radius===0) {
             count = drawPixels(self.ctx, self.canvas.width, self.canvas.height, coords,
                 colArr, pal, alpha, self.selCells, self.fatIdx);
@@ -3354,7 +3464,7 @@ function MaxPlot(div, top, left, width, height, args) {
             if(DEBUG) console.time("draw lines");
             // If we're using webGL, we must scale the lines and draw to a separate canvas
             if(self.usesWebGL()) {
-                const projZoom = self.port.projection.pxBounds(self.port.initZoom, self.canvas.width, self.canvas.height);
+                const projZoom = self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height);
                 self.coords.pxLines = scaleLines(self.coords.lines, projZoom, self.canvas.width, self.canvas.height);
                 drawLines(self.labelCtx, self.coords.pxLines, self.canvas.width, self.canvas.height, self.coords.lineAttrs);
             } else if(self.coords.pxLines) {
@@ -3382,26 +3492,37 @@ function MaxPlot(div, top, left, width, height, args) {
     this.drawLabels = function() {
         /* draw only the labels */
         if (self.doDrawLabels && self.plotLabels && self.plotLabels.length > 0) {
-            self.plotPxLabels = scaleLabels(
+            const pxLabels = scaleLabels(
                 self.plotLabels,
-                self.usesWebGL() ? self.port.projection.pxBounds(self.port.initZoom, self.canvas.width, self.canvas.height) : self.port.zoomRange,
+                self.usesWebGL() ? self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height) : self.port.zoomRange,
                 self.port.radius,
                 self.canvas.width,
                 self.canvas.height
             );
+            // redraws without a change of view (e.g. on mouse hover) reuse the last spread positions,
+            // so the labels do not jump around
+            const spreadKey = JSON.stringify(pxLabels) + "|" + self.canvas.height;
+            if (spreadKey !== self.labelSpreadKey) {
+                spreadLabels(self.usesWebGL() ? this.labelCtx : self.ctx, pxLabels, self.canvas.height);
+                self.labelSpreadKey = spreadKey;
+                self.labelSpreadPx = pxLabels;
+            }
+            self.plotPxLabels = self.labelSpreadPx;
             self.plotLabelBbox = drawLabels(
                 self.usesWebGL() ? this.labelCtx : self.ctx,
                 self.plotPxLabels,
                 self.canvas.width,
                 self.canvas.height,
-                self.port.zoomFact
+                self.port.zoomFact,
+                undefined,
+                self.hoverLabelIdx
             );
         }
 
         // draw annotations - look like labels, but cannot be clicked
         self.coords.pxAnnots = scaleLabels(
             self.coords.coordInfo.annots,
-            self.usesWebGL() ? self.port.projection.pxBounds(self.port.initZoom, self.canvas.width, self.canvas.height) : self.port.zoomRange,
+            self.usesWebGL() ? self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height) : self.port.zoomRange,
             self.port.radius,
             self.canvas.width,
             self.canvas.height
@@ -3518,6 +3639,7 @@ function MaxPlot(div, top, left, width, height, args) {
             this.calcRadius();
             if (self.childPlot && self.childPlot.port.projection !== p)
                 self.childPlot.calcRadius();
+            self.syncChildProjection();
 
             // Redraw
             this.drawDots();
@@ -3564,6 +3686,7 @@ function MaxPlot(div, top, left, width, height, args) {
 
             // Resize the radius accordingly
             this.calcRadius();
+            self.syncChildProjection();
         } else {
             var zr = self.port.zoomRange;
             var iz = self.port.initZoom;
@@ -3602,7 +3725,7 @@ function MaxPlot(div, top, left, width, height, args) {
         }
 
         // a special case for connected plots that are not sharing our pixel coordinates
-        if (self.childPlot && self.coords===self.childPlot.coords) {
+        if (self.childPlot && self.coords.orig===self.childPlot.coords.orig) {
             if (self.usesWebGL()) {
                 self.childPlot.calcRadius();
             } else {
@@ -3654,6 +3777,7 @@ function MaxPlot(div, top, left, width, height, args) {
 
             // Translate the projection matrix
             self.port.projection.translate(-x, y);
+            self.syncChildProjection();
 
             self.drawDots();
         } else {
@@ -4041,7 +4165,7 @@ function MaxPlot(div, top, left, width, height, args) {
         self.scaleData();
 
         // a special case for connected plots that are not sharing our pixel coordinates
-        if (self.childPlot && self.coords===self.childPlot.coords) {
+        if (self.childPlot && self.coords.orig===self.childPlot.coords.orig) {
             self.childPlot.moveBy(xDiff, yDiff);
         }
     };
@@ -4267,6 +4391,9 @@ function MaxPlot(div, top, left, width, height, args) {
         // when the cursor is over a label, change it to a hand, but only when there is no marquee
         if (self.plotLabelBbox!==null && self.mouseDownX === null) {
             var labelInfo = self.labelAt(xCanvas, yCanvas);
+            const oldHoverIdx = self.hoverLabelIdx;
+            self.hoverLabelIdx = (labelInfo===null) ? null : labelInfo[1];
+            const drawCount = self.drawCount;
             if (labelInfo===null) {
                 self.canvas.style.cursor = self.canvasCursor;
                 self.onNoLabelHover(ev);
@@ -4275,6 +4402,9 @@ function MaxPlot(div, top, left, width, height, args) {
                 if (self.onLabelHover!==null)
                     self.onLabelHover(labelInfo[0], labelInfo[1], ev);
                 }
+            // the hover callbacks usually redraw (to fatten the cluster), but not always
+            if (self.hoverLabelIdx!==oldHoverIdx && self.drawCount===drawCount)
+                self.drawDots();
         }
 
         // when the cursor is over a line, trigger callback
@@ -4318,6 +4448,17 @@ function MaxPlot(div, top, left, width, height, args) {
         // save mouse pos for onNoMouseMove timer handler and WebGL panning
         self.lastMouseX = ev.clientX;
         self.lastMouseY = ev.clientY;
+    };
+
+    this.onMouseLeave = function(ev) {
+        /* when the mouse leaves the canvas while over a label, stop showing that label as hovered */
+        if (self.hoverLabelIdx===null)
+            return;
+        self.hoverLabelIdx = null;
+        const drawCount = self.drawCount;
+        self.onNoLabelHover(ev);
+        if (self.drawCount===drawCount)
+            self.drawDots();
     };
 
     this.onNoMouseMove = function() {
@@ -4562,6 +4703,7 @@ function MaxPlot(div, top, left, width, height, args) {
        // setup the mouse callbacks
        canvas.addEventListener('mousedown', self.onMouseDown);
        canvas.addEventListener("mousemove", self.onMouseMove);
+       canvas.addEventListener("mouseleave", self.onMouseLeave);
        canvas.addEventListener("mouseup", self.onMouseUp);
        // when the user moves the mouse, the mouse is often NOT on the canvas,
        // but on the marquee box, so connect this one, too.
@@ -4573,6 +4715,10 @@ function MaxPlot(div, top, left, width, height, args) {
     this.setShowLabels = function(trueOrFalse) {
         /* this is separate from setLabelField, so you can switch it off and on quickly */
         self.doDrawLabels = trueOrFalse;
+        // a label that is hidden cannot be hovered: end its fattening. Hovering the legend fattens a
+        // cluster also when the labels are hidden.
+        if (!trueOrFalse)
+            self.fatIdx = null;
     }
         
     this.setLabelField = function(fieldName) {
@@ -4608,7 +4754,7 @@ function MaxPlot(div, top, left, width, height, args) {
 
         self.plotPxLabels = scaleLabels(
             self.plotLabels,
-            self.usesWebGL() ? self.port.projection.pxBounds(self.port.initZoom, self.canvas.width, self.canvas.height) : self.port.zoomRange,
+            self.usesWebGL() ? self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height) : self.port.zoomRange,
             self.port.radius,
             self.canvas.width,
             self.canvas.height
@@ -4617,7 +4763,7 @@ function MaxPlot(div, top, left, width, height, args) {
         if (self.coords.annots) {
             let pxAnnots = scaleLabels(
                 self.coords.annots,
-                self.usesWebGL() ? self.port.projection.pxBounds(self.port.initZoom, self.canvas.width, self.canvas.height) : self.port.zoomRange,
+                self.usesWebGL() ? self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height) : self.port.zoomRange,
                 self.port.radius,
                 self.canvas.width,
                 self.canvas.height
@@ -4778,6 +4924,9 @@ function MaxPlot(div, top, left, width, height, args) {
         plot2.plotPxLabels  = self.plotPxLabels;
         plot2.plotLabelBbox = self.plotLabelBbox;
         plot2.activeLabelField = self.activeLabelField;
+        // labels turned off by the layout (showLabels in coords): the new panel shows the same layout,
+        // so it starts the same way, and switching it to a layout with labels turns them back on
+        plot2.labelsHiddenByLayout = self.labelsHiddenByLayout;
 
         plot2.col = {};
         plot2.col.arr = self.col.arr;
@@ -4785,6 +4934,9 @@ function MaxPlot(div, top, left, width, height, args) {
 
         if (self.background)
             plot2.setBackground (self.background.image);
+        // both panels show the same layout until one of them changes it, see setBackground()
+        self.shareBackground = true;
+        plot2.shareBackground = true;
 
         self.setSize(newWidth, newHeight, false); // will call scaleData(), but not redraw.
         self.statusLine.style.width = (newWidth * 2) + "px"; // span both panels
@@ -4800,8 +4952,12 @@ function MaxPlot(div, top, left, width, height, args) {
         plot2.onWebglEvent = self.onWebglEvent;
 
         if(self.usesWebGL()) {
-            // Initialiaze WebGL buffers on child plot
-            plot2.bindBuffer(2, plot2.a_Position, plot2.coords.gl, plot2.ctx.FLOAT);
+            // Initialiaze WebGL buffers on child plot. keepAspectRatio coords depend on the canvas
+            // size, so the narrower child panel needs its own.
+            if (plot2.coords.keepAspectRatio)
+                plot2.setCoordsWebGL();
+            else
+                plot2.bindBuffer(2, plot2.a_Position, plot2.coords.gl, plot2.ctx.FLOAT);
 
             plot2.bindColors();     // binds a_Color and a_ColID
             plot2._bindSelected();  // binds a_Selected from shared selCells
@@ -4809,10 +4965,12 @@ function MaxPlot(div, top, left, width, height, args) {
             plot2.bindBuffer(1, plot2.a_Hidden, plot2.coords.hidden, plot2.ctx.UNSIGNED_BYTE);
         }
 
-        plot2.drawDots();
-
         self.childPlot = plot2;
         plot2.parentPlot = self;
+        if (self.usesWebGL())
+            self.syncChildProjection(); // start the child at our view
+
+        plot2.drawDots();
 
         const _borderStyle = `3px solid ${this.isLight() ? "black" : "white"}`;
         self.activeBorderDiv.style.borderTop    = _borderStyle;

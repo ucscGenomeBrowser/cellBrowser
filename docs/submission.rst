@@ -56,6 +56,7 @@ with us. We accept the following file types:
 
 * Seurat RDS, Rdata, or Robj files
 * Scanpy h5ad or Loom files
+* 10x Loupe Browser .cloupe files
 * A collection of tsv or csv files
 
 After you have your data in one of the formats above,

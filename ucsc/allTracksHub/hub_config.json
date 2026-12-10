@@ -33,7 +33,8 @@
   "_exclude_dirs_wip_doc": "Path segments marking work-in-progress/throwaway hubs. NOTE: hub_out is intentionally NOT here (it is cbHub's normal output dir).",
   "exclude_track_paths": [
     ["^brainvar/gene-activity/hub/bw/(ExN|Glia|InN|NN)-TileSize-100-normMethod-ReadsInTSS-ArchR\\.bw$", "BrainVar cell-type aggregate: superseded by the prenatal/ and postnatal/ pair of the same cell type"],
-    ["^neuro-degen-atac/peaks\\.bb$", "superseded by peaks.v2.bb, which is what the dataset's own hub.txt serves as 'track peaks' (the peaks.bb bigDataUrl line is commented out there). peaks.bb survives only as an unreferenced file on disk, so it is an orphan the walk picks up; both files collide on the same track id and shipped as two indistinguishable 'All cell types, peaks' tracks."]
+    ["^neuro-degen-atac/peaks\\.bb$", "superseded by peaks.v2.bb, which is what the dataset's own hub.txt serves as 'track peaks' (the peaks.bb bigDataUrl line is commented out there). peaks.bb survives only as an unreferenced file on disk, so it is an orphan the walk picks up; both files collide on the same track id and shipped as two indistinguishable 'All cell types, peaks' tracks."],
+    ["^opc-dev/fragments\\.bw$", "raw fragment coverage at the dataset root: in no hub.txt, not served from htdocs (so its bigDataUrl would 404), and opc-dev is not on cells.ucsc.edu. It was gated out only by the desc_placeholder check until opc-dev got a real desc.conf, which let it into the build as a lone mm10 track with Cell type 'Fragments'."]
   ],
   "_exclude_track_paths_doc": "Hand-curated per-file denylist, for individual track files that are technically fine (so no other rule catches them) but should not ship. Ordered [regex, note] pairs; the regex is re.search-matched against the file's path relative to /hive/data/inside/cells/datasets, and the note says why. A match sets excluded=1 with reason 'manually_excluded' and is listed by path in inventory-report.md. Anchor patterns with ^...$ so a pattern cannot reach a same-named file in another dataset -- e.g. the BrainVar aggregates share their basenames with the submitter-files/ copies (already dropped as orig_source_file) and with the prenatal/postnatal files, which differ only by directory. Applied to extra_collections roots too. This is the LAST resort: prefer a rule that describes the class of file (exclude_dirs_wip, orphan_drop_name_patterns, ...) so new datasets are handled without another hand edit.",
   "orig_source_dirs": [
@@ -444,7 +445,7 @@
     ]
   ],
   "_celltype_rollup_regex_doc": "Applied in rollup_celltype after the overrides: if a Cell type matches, the WHOLE value becomes the replacement. Folds fetal-chromatin marker-gene clusters ('Igfbp1 dkk1 positive', 'Skor2 npsr1 positive', ...) and unannotated clusters ('Cerebrum unknown.3', 'Kidney unknown.7', 'Unknown neurons', cortex-dev 'Unknown N') into a single 'Unannotated' bucket. Fine label kept in _name.",
-  "_celltype_rollup_doc": "Collapse-in-place rollup of the Cell type facet to a higher level (the full fine label stays in the track Name/_name). rollup_celltype(): strip a trailing parenthetical qualifier ('Fibroblast (General)'->'Fibroblast', 'Smooth muscle (Colon)'->'Smooth muscle') and a trailing subtype number ('T lymphocyte 1 (CD4+)'->'T lymphocyte', 'Diffuse bipolar 3a'->'Diffuse bipolar'), then apply celltype_rollup_overrides. celltype_rollup_protect_regex guards names where the trailing number is part of the identity, not a subtype index (Alveolar type 1/2 = AT1/AT2, kept distinct). Overrides fix merges the rules miss (Endothelial<->Endothelial cell) and re-singularize plurals. Applied AFTER the tissue override so celltype_tissue still matches the fine name. Conservative first pass; extend overrides to collapse further (e.g. named retina bipolar or cortex-dev regional subtypes) if wanted.",
+  "_celltype_rollup_doc": "Rollup of a cell type to a higher level. Since 2026-12 the rolled-up name is used only for the shortLabel and the broad class/color lookup; the Cell type column and the longLabel show the fine name (Cell class replaced Cell type as the facet, so the rollup no longer has to keep that column short). rollup_celltype(): strip a trailing parenthetical qualifier ('Fibroblast (General)'->'Fibroblast', 'Smooth muscle (Colon)'->'Smooth muscle') and a trailing subtype number ('T lymphocyte 1 (CD4+)'->'T lymphocyte', 'Diffuse bipolar 3a'->'Diffuse bipolar'), then apply celltype_rollup_overrides. celltype_rollup_protect_regex guards names where the trailing number is part of the identity, not a subtype index (Alveolar type 1/2 = AT1/AT2, kept distinct). Overrides fix merges the rules miss (Endothelial<->Endothelial cell) and re-singularize plurals. Applied AFTER the tissue override so celltype_tissue still matches the fine name. Conservative first pass; extend overrides to collapse further (e.g. named retina bipolar or cortex-dev regional subtypes) if wanted.",
   "celltype_expansions_global": {
     "OPC": "Oligodendrocyte precursor cells",
     "OPCs": "Oligodendrocyte precursor cells",
@@ -517,7 +518,10 @@
     "mouse-lvcp-multiome": "celltype-crosswalks/clean5.tsv",
     "mouse-epi-juv-brain": "celltype-crosswalks/clean5.tsv",
     "olg-dyn-eae-multiome": "celltype-crosswalks/clean5.tsv",
-    "olg-eae-ms": "celltype-crosswalks/clean5.tsv"
+    "olg-eae-ms": "celltype-crosswalks/clean5.tsv",
+    "fetal-lung-atlas": "celltype-crosswalks/fetal-lung-atlas.tsv",
+    "putamen-asd": "celltype-crosswalks/putamen-asd.tsv",
+    "neuron-activation-multiomics": "celltype-crosswalks/neuron-activation-multiomics.tsv"
   },
   "_collection_celltype_colors_doc": "Per-collection cell-type crosswalk. Each value is a TSV (relative to the build dir) with columns: <hub cellType> <TAB> <canonical cellType> <TAB> <R,G,B> [<TAB> tissue <TAB> life_stage <TAB> condition]. build_stanzas rewrites the Cell_type facet value to the canonical (2nd) column -- harmonizing split labels, e.g. SEA-AD's MTG 'Astro' vs PFC 'Astrocyte' both -> 'Astrocyte' -- and colors each track with the 3rd column, so the genome-browser tracks share cell-type colors across datasets/assemblies (colored by broad cell class, colorblind-conscious palette; see build_celltype_crosswalks.py). The optional 4th-6th columns override the Tissue/Life_stage/Condition facet for that track (used e.g. to fill the CATLAS aging atlas's per-track tissue and age). Codes are paper-curated (Li 2021, Zhang 2022, Zhu 2021, Allen taxonomy); see celltype-crosswalks/.",
   "collection_ignore_hub_stanzas": [
@@ -526,9 +530,9 @@
   ],
   "_collection_ignore_hub_stanzas_doc": "Collections whose source hub stanzas are unusable, so every track in them is built as if the collection had no curated hub at all: the Cell type comes from the manifest original_track_name (the source FILENAME) and the stanza is generated (bigWigInfo data range + autoScale on) instead of copied. Normally the wrangler-written stanza is better and is preferred everywhere -- corpus-wide its shortLabel classifies 1245 tracks the filename cannot. These two are the exception, and they fail in TWO independent ways. (1) Labels: SEA-AD files are 'ADNC0L2-3IT.bw' but its hub stanzas are named 'L2/3IT_ADNC:0' -- the ADNC neuropathology token moves from the front to the back and the layer name loses its hyphen, so label_sub (^ADNC(\\d+)), celltype_leading_strip_regex (which strips a LEADING ADNC token) and the keys of sea-ad-celltype-crosswalk.tsv ('L2-3IT', 'L5-6NP', 'Lamp5-Lhx6', 'Sst-Chodl') all miss; 72 hg38 cortical-layer tracks and 89 mm10 allen-basal-ganglia tracks lose their broad cell class and their shared-palette colour. (2) Scaling: both hubs declare a bare 'type bigWig' with no data range, so 184 hg38 + 89 mm10 tracks lose the default viewLimits that bigWigInfo would supply. Ignoring the stanzas outright fixes both and reproduces the output that was visually QA'd on 2026-08-03. Add a collection here only when its hub stanzas are genuinely a different naming scheme from its curation -- the fix for a merely MISSING crosswalk row is to add the row.",
   "collection_cells_dataset": {
-    "sea-ad-brain-atac": "sea-ad-mtg+cohort"
+    "sea-ad-brain-atac": "sea-ad+regions+mtg"
   },
-  "_collection_cells_dataset_doc": "Override the Cell Browser dataset slug used for a collection's Dataset facet link (subtrackUrls turns it into https://cells.ucsc.edu/?ds=<slug>). Only needed where the collection name is not itself a served slug: sea-ad-brain-atac is served as the cohort dataset of the sea-ad-mtg collection, so linking it by collection name returns 404. Verify a slug with curl -sI https://cells.ucsc.edu/<slug>/dataset.json (the ?ds= page always returns 200 -- it is the single-page-app shell -- so it cannot be used to test).",
+  "_collection_cells_dataset_doc": "Override the Cell Browser dataset slug used for a collection's Dataset facet link (subtrackUrls turns it into https://cells.ucsc.edu/?ds=<slug>). Only needed where the collection name is not itself a served slug: sea-ad-brain-atac (MTG and PFC ATAC tracks) has no Cell Browser dataset of its own, so it links to the MTG snRNA-seq dataset of the sea-ad collection (sea-ad/regions/mtg; was sea-ad-mtg/cohort before the 2026-12 move into sea-ad). Verify a slug with curl -sI https://cells.ucsc.edu/<slug>/dataset.json (the ?ds= page always returns 200 -- it is the single-page-app shell -- so it cannot be used to test).",
   "track_type_short": {
     "": "Signal & Peaks",
     "Histone": "Histone Marks",
@@ -685,9 +689,10 @@
     "catlas-paired-tag": "CATLAS Adult Mouse Brain Paired-Tag",
     "sea-ad-brain-atac": "SEA-AD Brain ATAC",
     "allen-basal-ganglia-atac": "Allen Basal Ganglia ATAC",
-    "flybrain-atac": "Fly Brain"
+    "flybrain-atac": "Fly Brain",
+    "brainvar": "BrainVar"
   },
-  "_dataset_labels_doc": "Override for dataset_label(collection) when a collection has no cellbrowser.conf on disk (e.g. the extra_collections track dumps). Checked before the cellbrowser.conf lookup.",
+  "_dataset_labels_doc": "Override for dataset_label(collection) when a collection has no cellbrowser.conf on disk (e.g. the extra_collections track dumps). Checked before the cellbrowser.conf lookup. Also used to keep a label short when the cellbrowser.conf shortLabel already carries a parenthetical: brainvar's is \"Human Brain Development (BrainVar)\", which nests inside the \"(dataset)\" suffix of every longLabel.",
   "extra_collections": [
     {
       "collection": "catlas-mouse-brain",

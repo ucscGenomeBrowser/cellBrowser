@@ -470,6 +470,11 @@ def loadConfig(fname, ignoreName=False, reqTags=[], addTo=None, addName=False):
 
     conf["inDir"] = dirname(fname)
 
+    # shortLabel=['x'] (or a stray trailing comma, which makes a tuple) shows up as "['x']" in lists
+    if isinstance(conf.get("shortLabel"), (list, tuple)):
+        logging.warning("%s: shortLabel should be text, not a list: %s. Using the text." % (fname, repr(conf["shortLabel"])))
+        conf["shortLabel"] = " ".join(str(x) for x in conf["shortLabel"])
+
     if "name" in conf and ignoreName:
         logging.debug("%s: 'name' entry in cellbrowser.conf is ignored" % fname)
 
@@ -2075,7 +2080,7 @@ def isMtx(path):
         logging.debug("%s is not an MTX file" % path)
         return False
 
-def exprDecode(geneCompr, matType):
+def exprDecode(geneCompr, matType, sampleCount=None):
     """ inverse of exprEncode: given the compressed bytes for one gene (as stored at the
     [offset, length] recorded in exprMatrix.json), return (geneDesc, exprArr) where exprArr
     is a numpy array in cell order. """
@@ -2085,6 +2090,9 @@ def exprDecode(geneCompr, matType):
     arrBytes = geneStr[2+geneIdLen:]
     dtype = "<f4" if matType=="float" else "<u4"
     exprArr = np.frombuffer(arrBytes, dtype=dtype)
+    if sampleCount is not None and matType!="float" and len(arrBytes)==8*sampleCount:
+        # integer matrices built without numpy before 2026-12 have 8 bytes per value, see exprEncode()
+        exprArr = np.frombuffer(arrBytes, dtype="<u8").astype("uint32")
     return geneDesc, exprArr
 
 def exprEncodeQuantized(geneDesc, exprArr):
@@ -2179,7 +2187,11 @@ def exprEncode(geneDesc, exprArr, matType):
         if matType=="float":
             arrType = "f"
         elif matType=="int" or matType=="forceInt":
-            arrType = "L"
+            # "I", not "L": "L" is 8 bytes on 64-bit Linux, but the format and the browser need
+            # 4-byte unsigned ints (Uint32). With "L", every gene had twice as many values as
+            # cells, so the expression in the browser was wrong (opc-dev, built without numpy).
+            arrType = "I"
+            assert(array.array(arrType).itemsize==4)
         else:
             assert(False) # internal error
 
@@ -2682,6 +2694,21 @@ def readMatrixSampleNames(fname):
         names = readHeaders(fname)[1:]
         return names
 
+def isMeasurement(values, cellCount):
+    """ return True if all values are numbers or empty/NA, like percent.mt or spot deconvolution scores.
+    Whole numbers that are different in every single cell are row numbers or numeric cell IDs, return False. """
+    hasDecimals = False
+    for val in values:
+        if val in ["", "NA", "nan", "NaN", "None"]:
+            continue
+        try:
+            num = float(val)
+        except ValueError:
+            return False
+        if not num.is_integer():
+            hasDecimals = True
+    return hasDecimals or len(values) < cellCount
+
 def metaReorderFilter(matrixFname, metaFname, fixedMetaFname, keepFields):
     """ check and reorder the meta data, has to be in the same order as the
     expression matrix, write to fixedMetaFname. Remove single value fields from the meta data, except if they are in keepFields. """
@@ -2753,7 +2780,9 @@ def metaReorderFilter(matrixFname, metaFname, fixedMetaFname, keepFields):
                     "but check with submitter if this makes sense." % fieldName)
             else:
                 skipFields.add(fieldIdx)
-        elif len(values)>maxValCount:
+        elif len(values)>maxValCount and fieldName not in keepFields and not isMeasurement(values, len(metaToRow)):
+            # fields with a different value in nearly every cell are leftover IDs or barcodes. Measurements
+            # like percent.mt or spot deconvolution scores are naturally different everywhere, keep them.
             logging.info("Field %d, '%s', has more than %d different values. Too many. Removing this field from meta data." %
                     (fieldIdx, fieldName, maxValCount))
             skipFields.add(fieldIdx)
@@ -3225,6 +3254,7 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
     fileCount = 0
     sanNames = set()
     topMarkers = {}
+    compareMarkers = {} # cluster -> top 200 symbols, for the "Compare datasets" tool: one file instead of one per cluster
     for clusterName, rows in iterItems(data):
         logging.debug("Cluster: %s" % clusterName)
         sanName = sanitizeName(clusterName)
@@ -3303,12 +3333,28 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
             topSyms = [row[1] for row in rows[:topMarkerCount]]
         topMarkers[clusterName] = topSyms
 
+        # same rule as cbCompare.js: rows with logFC <= 0 are not markers of this cluster
+        cmpRows = enrichedRows if logFcIdx is not None else rows
+        cmpSyms = []
+        for row in cmpRows:
+            sym = row[1] or row[0]
+            if sym not in cmpSyms:
+                cmpSyms.append(sym)
+            if len(cmpSyms) >= 200:
+                break
+        compareMarkers[clusterName] = cmpSyms
+
         ofh.close()
 
         runGzip(outFname)
 
         fileCount += 1
     logging.info("Wrote %d .tsv.gz files into directory %s" % (fileCount, outDir))
+    if not isAtac:
+        cmpFname = join(outDir, "topMarkers.json")
+        with open(cmpFname, "w") as ofh:
+            json.dump(compareMarkers, ofh)
+        logging.info("Wrote %s" % cmpFname)
     return data.keys(), topMarkers
 
 def syncFiles(inFnames, outDir):
@@ -3504,6 +3550,140 @@ def parseImageTsv(fname):
         out.append(sectDict)
 
     return out
+
+# settings in a track hub that point to files. Track settings are relative to the trackDb file,
+# genome settings to genomes.txt, hub settings to hub.txt
+cHubTrackFileKeys = ["bigDataUrl", "bigDataIndex", "linkDataUrl", "summary", "frames",
+    "barChartMatrixUrl", "barChartSampleUrl", "searchTrix", "html"]
+cHubGenomeFileKeys = ["trackDb", "htmlPath", "twoBitPath", "twoBitBptUrl", "groups", "chromSizes",
+    "chromAliasBb", "descriptionUrl"]
+
+def readHubRa(fname):
+    " return the (key, value) pairs of a track hub .ra file, ignoring the stanzas "
+    pairs = []
+    with io.open(fname, encoding="utf8", errors="replace") as ifh:
+        for line in ifh:
+            parts = line.strip().split(None, 1)
+            if len(parts)==2 and not parts[0].startswith("#"):
+                pairs.append((parts[0], parts[1].strip()))
+    return pairs
+
+def hubLocalFiles(hubFname):
+    """ return the local files that a track hub refers to, as a list of absolute paths, including
+    hub.txt itself and the index files of bigDataUrl files. Also return the referenced paths that
+    do not exist. URLs are skipped. """
+    found, missing = [], []
+
+    def addFile(baseDir, path, altExts=[]):
+        " add a file to found or missing. If it does not exist, try the alternative extensions "
+        if "://" in path or path.startswith("/"):
+            return None
+        fname = os.path.normpath(join(baseDir, path))
+        for cand in [fname] + [fname+ext for ext in altExts]:
+            if isfile(cand):
+                if cand not in found:
+                    found.append(cand)
+                return cand
+        missing.append(fname)
+        return None
+
+    def addTrackFiles(key, val, baseDir):
+        if key=="html":
+            addFile(baseDir, val, [".html"])
+        elif key=="searchTrix":
+            fname = addFile(baseDir, val)
+            if fname:
+                addFile(dirname(fname), basename(fname)+"x")
+        elif key=="bigDataUrl":
+            fname = addFile(baseDir, val)
+            if fname: # bam, cram and vcf.gz need an index next to the file
+                for ext in [".bai", ".csi", ".crai", ".tbi"]:
+                    if isfile(fname+ext) and fname+ext not in found:
+                        found.append(fname+ext)
+        else:
+            addFile(baseDir, val)
+
+    def walkTrackDb(fname, baseDir, depth):
+        " includes are relative to the including file, all other paths are relative to the top trackDb file "
+        if depth > 10:
+            errAbort("Track hub include loop in %s" % fname)
+        for key, val in readHubRa(fname):
+            if key=="include":
+                incFname = addFile(dirname(fname), val.split()[0])
+                if incFname:
+                    walkTrackDb(incFname, baseDir, depth+1)
+            elif key in cHubTrackFileKeys:
+                addTrackFiles(key, val, baseDir)
+
+    found.append(os.path.normpath(hubFname))
+    hubDir = dirname(hubFname)
+    hubPairs = readHubRa(hubFname)
+    hubSettings = dict(hubPairs)
+    if hubSettings.get("useOneFile")=="on":
+        for key, val in hubPairs:
+            if key in cHubGenomeFileKeys and key!="trackDb": # the hub.txt is the trackDb, a trackDb line is ignored
+                addFile(hubDir, val)
+        walkTrackDb(hubFname, hubDir, 0)
+    else:
+        if "descriptionUrl" in hubSettings:
+            addFile(hubDir, hubSettings["descriptionUrl"])
+        genomesFname = addFile(hubDir, hubSettings.get("genomesFile", "genomes.txt"))
+        if genomesFname:
+            genomesDir = dirname(genomesFname)
+            for key, val in readHubRa(genomesFname):
+                if key=="trackDb":
+                    tdbFname = addFile(genomesDir, val)
+                    if tdbFname:
+                        walkTrackDb(tdbFname, dirname(tdbFname), 0)
+                elif key in cHubGenomeFileKeys:
+                    addFile(genomesDir, val)
+    return found, missing
+
+def checkCopyHub(inDir, hubUrl, outDir):
+    """ For a relative hubUrl: make sure that the hub exists, and copy hub.txt and all files it
+    refers to into the output directory if they are missing or older there. Aborts if the hub file
+    is neither in the input nor in the output directory. Absolute URLs are not checked, and neither are
+    values without a slash: these are track names on genome.ucsc.edu, see makeHubUrl() in cellBrowser.js """
+    if not hubUrl or "/" not in hubUrl or "://" in hubUrl or hubUrl.startswith("/"):
+        return
+    inHub = os.path.normpath(join(inDir, hubUrl))
+    outHub = os.path.normpath(join(outDir, hubUrl))
+    if not isfile(inHub):
+        if isfile(outHub):
+            logging.warning("hubUrl=%s: %s does not exist, but the output directory has %s. "
+                "Not checking the track hub files." % (hubUrl, inHub, outHub))
+            return
+        errAbort("hubUrl=%s in cellbrowser.conf: the track hub file %s does not exist, and it is also not in "
+            "the output directory as %s. Fix the path, it is relative to the directory of cellbrowser.conf." % \
+            (hubUrl, inHub, outHub))
+
+    inFnames, missing = hubLocalFiles(inHub)
+    inHubDir, outHubDir = dirname(inHub), dirname(outHub)
+
+    for inFname in missing:
+        outFname = os.path.normpath(join(outHubDir, relpath(inFname, inHubDir)))
+        if not isfile(outFname):
+            logging.warning("Track hub %s refers to %s, but this file does not exist, also not as %s" % \
+                (inHub, inFname, outFname))
+
+    copyCount = 0
+    for inFname in inFnames:
+        outFname = os.path.normpath(join(outHubDir, relpath(inFname, inHubDir)))
+        if isfile(outFname):
+            if os.path.samefile(inFname, outFname): # e.g. the output hub directory is a symlink to the input
+                continue
+            if getmtime(outFname) >= getmtime(inFname):
+                if getsize(outFname)!=getsize(inFname):
+                    logging.warning("Track hub file %s is newer than %s but has a different size, not overwriting it" % \
+                        (outFname, inFname))
+                continue
+        makeDir(dirname(outFname))
+        logging.info("Track hub: copying %s to %s" % (inFname, outFname))
+        tmpFname = outFname+".cbBuildTmp"
+        shutil.copy2(inFname, tmpFname) # keeps the mtime, so the file is not copied again next time
+        renameFile(tmpFname, outFname)
+        copyCount += 1
+    logging.info("Track hub %s: %d files referenced, %d copied to %s" % (hubUrl, len(inFnames), copyCount, outHubDir))
 
 def writeDatasetDesc(inDir, outConf, datasetDir, coordFiles=None, matrixFname=None):
     " write a json file that describes the dataset abstract/methods/downloads "
@@ -4085,7 +4265,6 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
     metaFname = join(datasetDir, "meta.tsv")
     with open(metaFname) as f:
         header = f.readline().rstrip("\n\r").split("\t")
-    idField = header[0]
     if clusterField not in header:
         logging.warn("Dot plot cache: clusterField '%s' not found in meta.tsv, skipping" % clusterField)
         return
@@ -4094,31 +4273,53 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
     # keep_default_na/na_filter=False: an empty cell in meta.tsv is a literal "" category elsewhere in
     # the build pipeline (e.g. a cell with no annotation), not a missing value. Without this, pandas'
     # default NaN-sniffing turns "" into NaN, pd.factorize codes it -1, and np.bincount rejects that.
-    metaDf = pd.read_csv(metaFname, sep="\t", usecols=[idField, clusterField], dtype=str, index_col=idField,
+    # select columns by position and set the index afterwards: the ID column header can be empty, and
+    # index_col= ignores dtype=str, so numeric-looking cell IDs would become ints and not match sampleNames
+    metaDf = pd.read_csv(metaFname, sep="\t", usecols=[0, header.index(clusterField)], dtype=str,
             keep_default_na=False, na_filter=False)
+    metaDf = metaDf.set_index(metaDf.columns[0])
     clusterSeries = metaDf.loc[sampleNames, clusterField]
     codes, uniqueLabels = pd.factorize(clusterSeries.values)
     codes = np.asarray(codes)
     nClusters = len(uniqueLabels)
+
+    # A quick gene can be written as geneId|label, where the label is the wrangler's own (e.g. a
+    # zebrafish name) and need not match the matrix, whose key is geneId|matrixSymbol or a bare
+    # geneId when the matrix has no symbol. parseGeneInfo only checks the geneId part, so fall back
+    # to that here.
+    # Only IDs that occur once are used: a peak named chr1|100|200 must never fall back to "chr1".
+    keyById = {}
+    dupIds = set()
+    for key in geneOffsets:
+        keyId = key.split("|")[0]
+        if keyId in keyById:
+            dupIds.add(keyId)
+        keyById[keyId] = key
+    for keyId in dupIds:
+        del keyById[keyId]
 
     cache = {}
     skipCount = 0
     with open(binFname, "rb") as bf:
         for quickGeneRow in quickGenes:
             geneId = quickGeneRow[0]
-            offsLen = geneOffsets.get(geneId)
-            if offsLen is None:
+            matrixKey = geneId if geneId in geneOffsets else keyById.get(geneId.split("|")[0])
+            if matrixKey is None:
                 skipCount += 1
                 continue
-            offset, length = offsLen
+            offset, length = geneOffsets[matrixKey]
             bf.seek(offset)
             data = bf.read(length)
-            geneDesc, exprArr = exprDecode(data, matType)
+            geneDesc, exprArr = exprDecode(data, matType, len(sampleNames))
             # geneDesc is a JSON array ["symbol", annot1, ...] when gene annotations were added at
             # import time (see convertExprMatrix/geneAnnots); the display symbol is just the first
             # element. The JS does the same unwrapping for the live-computed path.
             if geneDesc.startswith("["):
                 geneDesc = json.loads(geneDesc)[0]
+            elif "|" in matrixKey:
+                # geneId|symbol matrices store the geneId as the description; show the symbol, like
+                # the JS does when it computes the plot itself (cellBrowser.js, geneOffsets[id][2])
+                geneDesc = matrixKey.split("|", 1)[1]
             exprArr = exprArr.astype("float64")
 
             cellCounts = np.bincount(codes, minlength=nClusters)
@@ -4129,7 +4330,10 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
             geneRows = {}
             for i, label in enumerate(uniqueLabels):
                 geneRows[str(label)] = [int(cellCounts[i]), int(round(nonZeroCounts[i])), float(avgs[i])]
-            cache[geneId] = {"desc": geneDesc, "rows": geneRows}
+            # key by the geneId alone: for geneId|symbol matrices the JS looks genes up by the geneId
+            # (cbData.js indexGenes), so a geneId|symbol key would never be found. Symbol-only
+            # quick genes have no "|" and are unchanged.
+            cache[geneId.split("|")[0]] = {"desc": geneDesc, "rows": geneRows}
 
     if skipCount:
         logging.warn("Dot plot cache: %d of %d quick genes could not be found in the expression matrix, skipped" %
@@ -4320,6 +4524,8 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
             coordInfo["annots"] = inCoordInfo["annots"]
         if "colorOnMeta" in inCoordInfo:
             coordInfo["colorOnMeta"] = inCoordInfo["colorOnMeta"]
+        if "showLabels" in inCoordInfo:
+            coordInfo["showLabels"] = bool(inCoordInfo["showLabels"])
         if "keepAspectRatio" in inCoordInfo:
             coordInfo["keepAspectRatio"] = inCoordInfo["keepAspectRatio"]
         elif "spatial" in basename(coordFname).lower() or "spatial" in coordLabel.lower():
@@ -4429,7 +4635,7 @@ def convertMarkers(inConf, outConf, geneToSym, clusterLabels, matrixGeneIds, out
         # from the tab that used to live here survive and get served under the
         # new tab's name -- wrong columns, wrong numbers, no warning. Wipe it.
         if isdir(markerDir):
-            old = glob.glob(join(markerDir, "*.tsv.gz")) + glob.glob(join(markerDir, "*.tsv"))
+            old = glob.glob(join(markerDir, "*.tsv.gz")) + glob.glob(join(markerDir, "*.tsv")) + glob.glob(join(markerDir, "topMarkers.json"))
             if old:
                 logging.info("Clearing %d stale file(s) from %s" % (len(old), markerDir))
                 for fn in old:
@@ -4576,6 +4782,22 @@ def checkFieldNames(outConf, fieldNames, validFieldNames, metaConf, labelField):
                 #if fieldConf["type"]!=="enum":
                     #errAbort("labelField column '%s' is not an enum field
 
+def checkSampleField(outConf):
+    """ sampleField is the biological replicate (donor, patient, animal...), used by the proportion plot.
+    It must be a categorical field. Accepts the field name or its label. """
+    if "sampleField" not in outConf or not outConf.get("metaFields"):
+        return
+    val = outConf["sampleField"]
+    for fieldConf in outConf.get("metaFields", []):
+        if val in (fieldConf.get("name"), fieldConf.get("label")):
+            if fieldConf.get("type")!="enum":
+                errAbort("cellbrowser.conf: sampleField '%s' must be a categorical field (donor, patient, ...), "
+                    "but it is of type '%s'" % (val, fieldConf.get("type")))
+            outConf["sampleField"] = fieldConf["name"]
+            return
+    errAbort("cellbrowser.conf: sampleField '%s' is not a field in the meta data. Valid field names are: %s" % \
+        (val, ", ".join(f["name"] for f in outConf.get("metaFields", []))))
+
 def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     """ convert the meta data to binary files. The new meta is re-ordered, so it's in the same
     order as the samples in the expression matrix.
@@ -4607,7 +4829,7 @@ def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     outConf["metaFields"] = fieldConf
 
     labelField = outConf.get("labelField")
-    checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField"], validFieldNames, \
+    checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField", "sampleField"], validFieldNames, \
             fieldConf, labelField)
 
     useLongLongMeta = indexMeta(finalMetaFname, metaIdxFname)
@@ -5058,6 +5280,8 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
     the matrix won't be converted again, which saves a lot of time.
     """
     checkConfig(inConf, isTopLevel)
+    # before anything is written, so a wrong hubUrl does not leave a half-converted dataset behind
+    checkCopyHub(inDir, inConf.get("hubUrl"), datasetDir)
 
     inMatrixFname = getExprMatrixFname(inConf)
 
@@ -5131,6 +5355,12 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
 
     coordFiles, clusterLabels = convertCoords(inDir, inConf, outConf, sampleNames, outMetaFname, datasetDir)
 
+    # writeDatasetDesc() copies the track hub into desc.json, for the hub links on the dataset info page.
+    # The general pass-through of settings to outConf happens only further down, so copy them here.
+    for tag in ["hubUrl", "ucscDb"]:
+        if tag in inConf:
+            outConf[tag] = inConf[tag]
+
     foundConf = writeDatasetDesc(inConf["inDir"], outConf, datasetDir, coordFiles, outMatrixFname)
 
     if geneToSym==-1:
@@ -5156,9 +5386,11 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
         # they are just here for backwards-compatibility and will eventually get removed
         "body_parts", "organisms", "diseases", "projects", "life_stages", "domains", "sources", "assays",
         # facets are taking their place now
-        "facets", "multiModal", "showHeatmap", "perturbationField",
+        "facets", "multiModal", "showHeatmap", "perturbationField", "sampleField",
         ]:
         copyConf(inConf, outConf, tag)
+
+    checkSampleField(outConf)
 
     # must run after the copyConf loop above: outConf["clusterField"]/["defColorField"] are not
     # reliably set yet any earlier in this function.
@@ -5551,13 +5783,13 @@ def saveMarkers(adata, markerField, nb_marker, fname):
 
 def exportScanpySpatial(adata, outDir, configData, coordDescs):
     """ Export Scanpy image to JPEG files in outDir and add arguments to configData """
-    from scanpy.plotting._tools.scatterplots import _check_spatial_data, _check_img, _empty, _check_spot_size, \
-        _check_scale_factor, _check_crop_coord, _check_na_color
-
-
     if not ("spatial" in adata.obsm and "spatial" in adata.uns):
         logging.debug("No 'spatial' key found in adata.obsm")
         return configData, coordDescs
+
+    # import only here: these private functions do not exist in older scanpy versions
+    from scanpy.plotting._tools.scatterplots import _check_spatial_data, _check_img, _empty, _check_spot_size, \
+        _check_scale_factor, _check_crop_coord, _check_na_color
 
     import pandas as pd
     coordDf=pd.DataFrame(adata.obsm["spatial"],index=adata.obs.index)
@@ -6186,6 +6418,7 @@ def rebuildCollections(dataRoot, webRoot, collList):
 
         collInfo["md5"] = md5ForList([json.dumps(collInfo)])[:MD5LEN]
 
+        checkCopyHub(dirname(collFname), collInfo.get("hubUrl"), webCollDir)
         writeDatasetDesc(dirname(collFname), collInfo, webCollDir, coordFiles=None)
 
         writeJson(collInfo, collOutFname)
@@ -6339,8 +6572,23 @@ def _descFieldAsStr(val):
         return " ".join(str(v) for v in val if v)
     return str(val)
 
+# a layout with one of these words in its label or name is spatial data, even without a background image
+_spatialLayoutRe = re.compile(r"spatial|spacial|visium|merfish|xenium|slide-?seq|cosmx|starmap|stereo-?seq|seqfish", re.I)
+
+def _hasSpatialLayout(dsConf):
+    " True if one of the dataset's layouts has a background image or a spatial-sounding label or name "
+    for coord in dsConf.get("coords", []):
+        if coord.get("images"):
+            return True
+        if _spatialLayoutRe.search(str(coord.get("shortLabel", "")) + " " + str(coord.get("name", ""))):
+            return True
+    return False
+
 def _collectSearchDocs(conf, outDir, docs):
-    " recursively collect searchable dataset fields from dataset.json + desc.json files "
+    """ recursively collect searchable dataset fields from dataset.json + desc.json files.
+    A dataset whose own layouts or whose children's layouts are spatial gets "spatial" in its assays.
+    Returns True if any dataset in conf is spatial. """
+    anySpatial = False
     for ds in conf.get("datasets", []):
         if ds["name"] == "":
             continue # "" is the reserved sentinel for "whole site root" (see e.g. the "parents" field);
@@ -6353,8 +6601,14 @@ def _collectSearchDocs(conf, outDir, docs):
             continue
         dsConf = readJson(confPath)
         desc = readJson(descPath) if isfile(descPath) else {}
+        isSpatial = _hasSpatialLayout(dsConf)
         if dsConf.get("datasets"):
-            _collectSearchDocs(dsConf, outDir, docs)
+            if _collectSearchDocs(dsConf, outDir, docs):
+                isSpatial = True
+        anySpatial = anySpatial or isSpatial
+        assays = list(dsConf.get("assays") or [])
+        if isSpatial and "spatial" not in [a.lower() for a in assays]:
+            assays.append("spatial")
         name = ds["name"]
         paperUrl = _descFieldAsStr(desc.get("paper_url"))
         paperParts = paperUrl.split(" ")
@@ -6394,7 +6648,9 @@ def _collectSearchDocs(conf, outDir, docs):
             "body_parts":   " ".join(dsConf.get("body_parts") or []),
             "diseases":     " ".join(dsConf.get("diseases") or []),
             "tags":         " ".join(dsConf.get("tags") or []),
+            "assays":       " ".join(assays),
         })
+    return anySpatial
 
 def buildSearchJson(outDir):
     " write search.json to outDir: a JSON array of all searchable dataset fields "
@@ -6703,6 +6959,135 @@ def adataStringFix(adata):
         adata.var["gene_ids"] = adata.var["gene_ids"].str.decode("utf-8")
     return adata
 
+def readCloupe(fname, featureType="Gene Expression"):
+    """ read a 10x Loupe Browser .cloupe file and return an AnnData object.
+    The format is not documented. It starts with a JSON header that points to a gzipped JSON index.
+    The index lists blocks (byte ranges) for the matrix, the projections and the clusterings. A block is
+    uncompressed (CompressionType 0), gzip (1) or BGZF (2, read with gzip, too).
+    Exports: the matrix (only the features of featureType), all projections into obsm, all clusterings
+    (Cell Ranger's and the categories made in Loupe Browser) into obs.
+    ad.uns["cloupeClusterField"] is the clustering to use for markers and labels: the last one
+    that was not made by Cell Ranger, or else the graph-based clustering.
+    """
+    import gzip, json
+    import numpy as np
+    import pandas as pd
+    import scipy.sparse
+    import anndata
+
+    ifh = open(fname, "rb")
+    header = json.loads(ifh.read(4096).split(b"\0")[0])
+    logging.info("Reading .cloupe file %s, format version %s" % (fname, header.get("version")))
+
+    def readBlock(block):
+        ifh.seek(block["Start"])
+        data = ifh.read(block["End"]-block["Start"])
+        if block["CompressionType"]==0:
+            return data
+        if block["CompressionType"] in [1,2]:
+            return gzip.decompress(data)
+        errAbort("%s: unknown compression type %s" % (fname, block["CompressionType"]))
+
+    def readArr(block, dtypes):
+        " read numeric array, dtypes is a dict byteWidth -> numpy dtype, the width is size/ArraySize "
+        data = readBlock(block)
+        width = len(data) // block["ArraySize"]
+        return np.frombuffer(data, dtype=dtypes[width])
+
+    def readStrings(block):
+        " fixed-width, zero-padded strings "
+        data = readBlock(block)
+        w = block["ArrayWidth"]
+        return [data[i:i+w].rstrip(b"\0").decode("utf8") for i in range(0, len(data), w)]
+
+    def readJson(block):
+        return json.loads(readBlock(block))
+
+    index = readJson(header["indexBlock"])
+
+    mats = index["Matrices"]
+    if len(mats)!=1:
+        logging.warn("%s has %d matrices, using only the first one" % (fname, len(mats)))
+    mat = mats[0]
+    barcodes = readStrings(mat["Barcodes"])
+    featIds = readStrings(mat["FeatureIds"])
+    featNames = readStrings(mat["FeatureNames"])
+    cellCount, featCount = len(barcodes), len(featIds)
+    logging.info("Matrix: %d cells, %d features" % (cellCount, featCount))
+
+    # CSC: one column per cell
+    intTypes = {4:"<u4", 8:"<u8"}
+    ptrs = readArr(mat["CSCPointers"], intTypes).astype(np.int64)
+    idx = readArr(mat["CSCIndices"], intTypes).astype(np.int32)
+    vals = readArr(mat["CSCValues"], {4:"<f4", 8:"<f8"})
+    # Cell Ranger stores the UMI counts as floats: write them as integers, the .mtx is smaller
+    if np.array_equal(vals, np.round(vals)) and vals.max() < 2**31:
+        vals = vals.astype(np.int32)
+    else:
+        vals = vals.astype(np.float32)
+    X = scipy.sparse.csr_matrix((vals, idx, ptrs), shape=(cellCount, featCount))
+    del vals, idx
+
+    # feature types, e.g. Gene Expression, Peaks, Motifs. The features of type i are at
+    # typeIndices[offsets[i]:offsets[i+1]]
+    if "FeatureTypeOffsets" in mat and mat["FeatureTypeOffsets"] is not None:
+        typeInfo = readJson(mat["FeatureTypeOffsets"])
+        labels, offsets = typeInfo["labels"], typeInfo["offsets"]+[featCount]
+        typeIndices = readArr(mat["FeatureTypeIndices"], intTypes).astype(np.int64)
+        logging.info("Feature types: %s" % ", ".join(["%s (%d)" % (l, offsets[i+1]-offsets[i]) for i, l in enumerate(labels)]))
+        if featureType not in labels:
+            errAbort("%s: no features of type '%s', types are: %s" % (fname, featureType, labels))
+        i = labels.index(featureType)
+        keep = np.sort(typeIndices[offsets[i]:offsets[i+1]])
+        if len(keep)!=featCount:
+            logging.info("Keeping only the %d features of type '%s'" % (len(keep), featureType))
+            X = X[:, keep]
+            featIds = [featIds[k] for k in keep]
+            featNames = [featNames[k] for k in keep]
+
+    var = pd.DataFrame({"gene_ids":featIds}, index=featNames)
+    ad = anndata.AnnData(X=X, obs=pd.DataFrame(index=barcodes), var=var)
+    ad.var_names_make_unique()
+
+    for proj in index.get("Projections") or []:
+        dims = proj["Dims"]
+        coords = readArr(proj["Matrix"], {4:"<f4", 8:"<f8"}).reshape(dims).T
+        if coords.shape[0]!=cellCount:
+            logging.warn("Projection %s has %d cells, not %d, skipping it" % (proj["Name"], coords.shape[0], cellCount))
+            continue
+        ad.obsm["X_"+proj["Name"]] = np.array(coords)
+        logging.info("Projection: %s" % proj["Name"])
+
+    clusterField = None
+    for clust in index.get("Clusterings") or []:
+        name = clust["Name"]
+        meta = readJson(clust["Metadata"])
+        groups = meta["groups"]
+        assign = readArr(clust["Assignments"], {2:"<i2", 4:"<i4", 8:"<i8"}).astype(np.int64)
+        if len(assign)!=cellCount:
+            logging.warn("Clustering %s has %d cells, not %d, skipping it" % (name, len(assign), cellCount))
+            continue
+        # negative values = cell not assigned
+        labelArr = np.array(groups+["unassigned"], dtype=object)
+        assign[assign<0] = len(groups)
+        ad.obs[name] = pd.Categorical(labelArr[assign])
+        logging.info("Clustering: %s, %d groups, e.g. %s" % (name, len(groups), ", ".join(groups[:3])))
+        # Cell Ranger names its clusterings like "Graph-based", "K-means (K=2)", "GEX Graph-based"
+        isCellranger = name.split()[-1]=="Graph-based" or "K-means" in name
+        if not isCellranger:
+            clusterField = name
+        elif clusterField is None and name.endswith("Graph-based") and not name.startswith("ATAC"):
+            clusterField = name
+
+    if clusterField is None and len(ad.obs.columns)!=0:
+        clusterField = ad.obs.columns[0]
+    if clusterField is not None:
+        ad.uns["cloupeClusterField"] = clusterField
+        logging.info("Default cluster field: %s" % clusterField)
+
+    ifh.close()
+    return ad
+
 def readMatrixAnndata(matrixFname, samplesOnRows=False, genome="hg38", reqCoords=False):
     """ read an expression matrix and return an adata object. Supports .mtx.h5 and .tsv (not .tsv.gz)
     If reqCoords is True, will try to find and convert dim. reduc. coordinates in a file (loom).
@@ -6718,6 +7103,9 @@ def readMatrixAnndata(matrixFname, samplesOnRows=False, genome="hg38", reqCoords
 
     elif matrixFname.endswith(".loom"):
         adata = importLoom(matrixFname, reqCoords=reqCoords)
+
+    elif matrixFname.endswith(".cloupe"):
+        adata = readCloupe(matrixFname)
 
     elif isMtx(matrixFname):
         import pandas as pd
@@ -6905,10 +7293,14 @@ def copyAndReplace(inFname, outDir):
         ofh.write(data)
     logging.debug("Wrote version string %s into file %s, source was %s" % (repr(versionStr), inFname, outFname))
 
-MARKER_SOURCE_URL = "https://cells-test.gi.ucsc.edu/markers/"
+MARKER_SOURCE_URL = "https://cells.ucsc.edu/downloads/markers/"
 MARKER_SOURCE_DIR = "/usr/local/apache/htdocs-cells/downloads/markers/"
 
 MARKER_DB_FILES = [
+    # made by ucsc/processMarkers --curated from the tsv files in /hive/data/inside/cells/markers/curated/
+    # species "any": genes of several species, the browser matches gene names ignoring case
+    {"fname": "cbCurated.json", "label": "Cell Browser curated markers", "species": "any",
+     "dbUrl": None, "paperUrl": None},
     {"fname": "cellMarker2.0_human.json", "label": "CellMarker 2.0 (Human)", "species": "human",
      "dbUrl": "http://bio-bigdata.hrbmu.edu.cn/CellMarker/",
      "paperUrl": "https://doi.org/10.1093/nar/gkac947"},
@@ -6958,9 +7350,11 @@ def copyMarkers(outDir):
             else:
                 logging.warning("Could not find marker file locally or download from %s" % srcUrl)
 
+    # md5: cache-buster, the frontend loads the file as <name>?<md5>
     indexData = [
         {"name": e["fname"], "label": e["label"], "species": e["species"],
-         "dbUrl": e["dbUrl"], "paperUrl": e["paperUrl"]}
+         "dbUrl": e["dbUrl"], "paperUrl": e["paperUrl"],
+         "md5": md5WithPython(join(markerDir, e["fname"]))[:MD5LEN]}
         for e in MARKER_DB_FILES if e["fname"] in present
     ]
     indexPath = join(markerDir, "index.json")
@@ -6986,8 +7380,10 @@ def copyStatic(baseDir, outDir):
     copyAndReplace(join(baseDir, "js", "cellBrowser.js"), join(outDir, "js"))
     copyMarkers(outDir)
 
-def writeVersionedLink(ofh, mask, webDir, relFname, addVersion=True):
-    " write sprintf-formatted mask to ofh, but add ?md5 to jsFname first. Goal is to force cache reload in browser. "
+def writeVersionedLink(ofh, mask, webDir, relFname, addVersion=True, outDir=None):
+    """ write sprintf-formatted mask to ofh, but add ?md5 to jsFname first. Goal is to force cache reload in browser.
+    The md5 is of the file in outDir, the one the web server sends. The copy in webDir can differ:
+    cbUpgrade without --code copies nothing, and copyAndReplace changes cellBrowser.js while copying. """
     # hack for jquery - avoid jquery button overriding any other button function
     if relFname.endswith("jquery-ui.min.js"):
         ofh.write("""<script>
@@ -6997,6 +7393,8 @@ def writeVersionedLink(ofh, mask, webDir, relFname, addVersion=True):
 """)
 
     filePath = join(webDir, relFname)
+    if outDir is not None and isfile(join(outDir, relFname)):
+        filePath = join(outDir, relFname)
     md5 = md5WithPython(filePath)
     if addVersion:
         verFname = relFname+"?"+md5[:MD5LEN]
@@ -7134,7 +7532,7 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
     addVersion = not devMode
 
     for cssFname in cssFnames:
-        writeVersionedLink(ofh, '<link rel="stylesheet" href="%s">', baseDir, cssFname, addVersion=addVersion)
+        writeVersionedLink(ofh, '<link rel="stylesheet" href="%s">', baseDir, cssFname, addVersion=addVersion, outDir=outDir)
 
     extJsFnames = ["ext/FileSaver.1.1.20151003.min.js", "ext/jquery.3.1.1.min.js",
         "ext/palette.js", "ext/spectrum.min.js", "ext/jsurl2.js",
@@ -7172,14 +7570,14 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
     #ofh.write('<script src="ext/cbLibs.js?%s"></script>\n' % md5[:MD5LEN])
 
     ourJsFnames = [
-        "js/cellBrowser.js", "js/cbData.js", "js/maxPlot.js", "js/maxHeat.js",
+        "js/cellBrowser.js", "js/cbData.js", "js/maxPlot.js", "js/maxHeat.js", "js/cbStats.js", "js/cbCompare.js",
         ]
 
     for jsFname in ourJsFnames:
-        writeVersionedLink(ofh, '<script src="%s"></script>', baseDir, jsFname, addVersion=addVersion)
+        writeVersionedLink(ofh, '<script src="%s"></script>', baseDir, jsFname, addVersion=addVersion, outDir=outDir)
 
     for jsFname in extJsFnames:
-        writeVersionedLink(ofh, '<script src="%s"></script>', baseDir, jsFname, addVersion=addVersion)
+        writeVersionedLink(ofh, '<script src="%s"></script>', baseDir, jsFname, addVersion=addVersion, outDir=outDir)
 
     # at UCSC, for grant reports, we need to get some idea how many people are using the cell browser
     ofh.write('<script async defer src="https://cells.ucsc.edu/js/cbTrackUsage.js"></script>\n')
@@ -7225,8 +7623,16 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
 </script>
    ''')
     ofh.write('<script>\n')
+    # cache-buster for downloads/markers/index.json, which has the md5s of the marker databases.
+    # copyMarkers() runs before this, in copyStatic()
+    markerIndex = join(outDir, "downloads", "markers", "index.json")
+    markerMd5 = ""
+    if isfile(markerIndex):
+        markerMd5 = md5WithPython(markerIndex)
+
     ofh.write("var rootMd5 = '%s';\n" % md5[:MD5LEN])
-    ofh.write('cellbrowser.main(rootMd5);\n')
+    ofh.write("var markerMd5 = '%s';\n" % markerMd5[:MD5LEN])
+    ofh.write('cellbrowser.main(rootMd5, markerMd5);\n')
     ofh.write('</script>\n');
     ofh.write('</html>\n')
 

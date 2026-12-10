@@ -29,7 +29,9 @@ re-run.
 
 Input X is the (cells x genes) log-space matrix (sparse CSR or dense).
 """
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy import sparse as sp
@@ -94,6 +96,100 @@ def _finite(x):
     return None if (np.isnan(x) or np.isinf(x)) else x
 
 
+# Where the rank step switches method (see _rank_sums_a), measured on hgwdev.
+SPARSE_MIN_CELLS = 5000
+THREADED_MIN_CELLS = 20000
+
+
+def default_threads():
+    """Threads for the rank step: DE_STAT_THREADS if set, else DE_CPU_LIMIT,
+    capped at 16 and at the host's cores (the same rule as the matrix reader)."""
+    val = os.environ.get("DE_STAT_THREADS") or os.environ.get("DE_CPU_LIMIT")
+    try:
+        n = int(val) if val else 16
+    except ValueError:
+        n = 16
+    return max(1, min(n, 16, os.cpu_count() or 1))
+
+
+def _sparse_rank_sum(data, rows, n1, N):
+    """Rank sum of group A (rows < n1) for one gene, given only its nonzero
+    values. Equal to summing rankdata() over all N cells: the zeros are one tie
+    block whose average rank is known without sorting them, so only the nonzeros
+    get ranked. Ranks are multiples of 1/2, so the sums are exact in float64 and
+    match the dense path bit for bit."""
+    nzmask = data != 0                       # ignore any stored explicit zeros
+    if not nzmask.all():
+        data, rows = data[nzmask], rows[nzmask]
+    if np.isnan(data).any():
+        return np.nan                        # as rankdata does over the column
+    nnz = data.size
+    zeros = N - nnz
+    rk = rankdata(data)                      # average ties among the nonzeros
+    nneg = int((data < 0).sum())
+    if zeros:
+        rk[data > 0] += zeros                # positives rank above the zero block
+    in_a = rows < n1
+    zeros_a = n1 - int(in_a.sum())
+    zero_rank = nneg + (zeros + 1) / 2.0
+    return float(rk[in_a].sum()) + zeros_a * zero_rank
+
+
+def _rank_sums_a(Xsub, n1, kcols, progress=None, threads=None):
+    """Rank sums of the first n1 rows over all rows of Xsub, for columns kcols.
+
+    Small comparisons (or dense input) rank blocks of genes with one vectorized
+    rankdata call, which is fastest when there are few cells. Larger sparse ones
+    are ranked one gene at a time on the nonzeros only, and from THREADED_MIN_CELLS
+    up that runs on a thread pool (numpy's sort releases the GIL). On 100k cells
+    at 34% nonzero that is about 7x faster than the block path. All three give the
+    same sums bit for bit."""
+    N = Xsub.shape[0]
+    total = kcols.size
+    R1 = np.empty(total, dtype=float)
+    if not sp.issparse(Xsub) or N < SPARSE_MIN_CELLS:
+        csc = Xsub.tocsc() if sp.issparse(Xsub) else np.asarray(Xsub)
+        step = max(1, 2_000_000 // max(N, 1))
+        for lo in range(0, total, step):
+            block = csc[:, kcols[lo:lo + step]]
+            block = block.toarray() if sp.issparse(block) else block
+            R1[lo:lo + step] = rankdata(block, axis=0)[:n1].sum(axis=0)
+            if progress is not None:
+                done = min(lo + step, total)
+                progress(done / total, done, total)
+        return R1
+
+    C = Xsub.tocsc()
+    C.sort_indices()
+    indptr, indices, data = C.indptr, C.indices, C.data
+    if threads is None:
+        threads = default_threads() if N >= THREADED_MIN_CELLS else 1
+    # genes per task: enough work to amortize the pool, small enough for progress
+    step = 64
+
+    def run(lo):
+        for j in range(lo, min(lo + step, total)):
+            c = kcols[j]
+            a, b = indptr[c], indptr[c + 1]
+            R1[j] = _sparse_rank_sum(data[a:b], indices[a:b], n1, N)
+        return min(lo + step, total) - lo
+
+    starts = range(0, total, step)
+    done = 0
+    if threads <= 1:
+        for lo in starts:
+            done += run(lo)
+            if progress is not None:
+                progress(done / total, done, total)
+        return R1
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        for n in pool.map(run, starts):
+            done += n
+            if progress is not None:
+                progress(done / total, done, total)
+    return R1
+
+
 def wilcoxon_np(X, a_mask, b_mask, var_names, params=None, progress=None):
     """Two-group Wilcoxon DE of A vs B, numpy/scipy only. Returns a list of dicts
     (schema: symbol, log2FC, pValue, pAdj, auc, meanA, meanB, pctA, pctB), sorted
@@ -140,23 +236,9 @@ def wilcoxon_np(X, a_mask, b_mask, var_names, params=None, progress=None):
         keep[:] = True
     kcols = np.flatnonzero(keep)
 
-    # ---- rank sums of A over the combined cells, kept genes only, in chunks --
+    # ---- rank sums of A over the combined cells, kept genes only -------------
     both = np.concatenate([a_idx, b_idx])
-    Xsub = X[both]
-    if sp.issparse(Xsub):
-        Xsub = Xsub.tocsc()                                # cheap column slicing
-    R1 = np.empty(kcols.size, dtype=float)
-    total = kcols.size
-    step = max(1, 2_000_000 // max(N, 1))
-    for lo in range(0, total, step):
-        cols = kcols[lo:lo + step]
-        block = Xsub[:, cols]
-        block = block.toarray() if sp.issparse(block) else np.asarray(block)
-        ranks = rankdata(block, axis=0)                    # average ties, per gene
-        R1[lo:lo + step] = ranks[:n1].sum(axis=0)
-        if progress is not None:
-            done = min(lo + step, total)
-            progress(done / total, done, total)
+    R1 = _rank_sums_a(X[both], n1, kcols, progress=progress)
 
     std = np.sqrt(n1 * n2 * (N + 1) / 12.0)
     z = (R1 - n1 * (N + 1) / 2.0) / std

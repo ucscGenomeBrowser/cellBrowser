@@ -78,10 +78,12 @@ var cellbrowser = function() {
 
     // last 10 genes
     var gRecentGenes = [];
+    var gHistoryReplace = false; // true while going back/forward: changeUrl() then replaces the URL, it does not push
 
     // precomputed marker gene databases
     var gMarkerCellTypes = null; // [{cellType, tissue?, genes:[]}] for the currently loaded db
     var gMarkerDbUrl = null;     // URL of the last loaded marker db
+    var gMarkerMd5 = null;       // md5 of downloads/markers/index.json from index.html, the cache-buster
     var gMarkerBrowseCellTypes = null; // cell types loaded in the browse popup
     var gMarkerBrowseIndexData = null; // filtered index entries for the browse popup dropdown
     var gMarkerBrowseSelectedUrl = null;  // URL last selected in the browse popup
@@ -98,6 +100,7 @@ var cellbrowser = function() {
     var gSearchIndex = null;         // MiniSearch instance, built on first use
     var gSearchIndexLoading = false; // true while search.json is being fetched
     var gSearchIndexCallbacks = [];  // queued callbacks waiting for the index
+    var gRunDatasetSearch = null;    // runSearch(query) of the open dataset dialog, so a filter change can re-run it
 
     // depending on the type of data, single cell or bulk RNA-seq, we call a circle a
     // "sample" or a "cell". This will adapt help menus, menus, etc.
@@ -637,6 +640,24 @@ var cellbrowser = function() {
         return outArr;
     }
 
+    function htmlEscape(s) {
+        /* s as text that is safe inside HTML, including a quoted attribute
+         * value (single or double quotes). Use it for anything that did not come
+         * from this file: labels, gene names, values from datasets or users. */
+        return String(s==null ? "" : s).replace(/[&<>"']/g, function(c) {
+            return {"&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"}[c]; });
+    }
+
+    function sheetText(s) {
+        /* s as one text cell of a downloaded TSV or CSV file: tabs and line
+         * breaks become spaces so it can't split into more cells or rows, and a
+         * leading = + - @ gets a ' in front, so a spreadsheet shows it as text
+         * instead of running it as a formula. Only for text columns: a negative
+         * number would get the ' too. */
+        s = String(s==null ? "" : s).replace(/[\t\r\n]+/g, " ");
+        return /^[=+\-@]/.test(s) ? "'" + s : s;
+    }
+
     function slugify(str) {
         /* "Human Breast Cell Atlas" -> "human-breast-cell-atlas", for URLs */
         return String(str).toLowerCase().replace(/[^a-z0-9]+/g, "-")
@@ -894,6 +915,13 @@ var cellbrowser = function() {
         //var md5 = datasetInfo.md5;
         // the UCSC apache serves latin1, so we force it back to utf8
         gOpenDataset = datasetInfo; // for click handlers in the right panel
+        let favBtn = $("#tpFavDsBtn");
+        if (datasetInfo.isSummary || datasetInfo.isCollection)
+            favBtn.hide();
+        else {
+            favBtn.attr("data-name", datasetInfo.name).attr("data-label", datasetInfo.shortLabel || datasetInfo.name).show();
+            favDatasetsRefreshUi();
+        }
 
         $.ajaxSetup({
             'beforeSend' : function(xhr) {
@@ -907,7 +935,7 @@ var cellbrowser = function() {
         if (datasetInfo.hasFiles && datasetInfo.hasFiles.indexOf("datasetDesc")!==-1) {
             // description is not through html files but a json file
             var jsonUrl = cbUtil.dataUrl([datasetName, "desc.json"]) +"?"+md5;
-            fetch(jsonUrl)
+            cbUtil.fetch(jsonUrl)
               .then(function(response) {
                 if(!response.ok) {
                     throw new Error('Could not find desc.json file');
@@ -1024,11 +1052,6 @@ var cellbrowser = function() {
                 url = url.slice(0,spcPos);
             }
 
-            if (key==="hubUrl") {
-                url = makeHubUrl(null);
-                urlLabel = "Connect Track Hub";
-            }
-
             if (!url.startsWith("http"))
                 url = descUrls[key]+url;
 
@@ -1128,8 +1151,6 @@ var cellbrowser = function() {
                     htmls.push("</p>");
                 }
 
-                htmls.push("<p><i><a style='float:right; padding-left: 100px'; target=_blank href='https://cellbrowser.readthedocs.io/en/master/load.html'>Help: Load matrix/meta into Seurat or Scanpy</a></i></p>");
-
                 htmls.push("<p><b>Cell meta annotations:</b> <a target=_blank href='"+cbUtil.dataUrl([datasetInfo.name, "meta.tsv"]));
                 htmls.push("'>meta.tsv</a>");
                 if (desc.metaNote)
@@ -1153,6 +1174,8 @@ var cellbrowser = function() {
                 htmls.push("<code style='display:inline-block; background:#f4f4f4; border:1px solid #ddd; padding:4px 8px; border-radius:3px; font-size:12px; user-select:all'>");
                 htmls.push("rsync -avzp hgdownload.gi.ucsc.edu::cells/"+datasetInfo.name+"/ ./"+datasetInfo.name+"/");
                 htmls.push("</code></p>");
+
+                htmls.push("<p><i><a target=_blank href='https://cellbrowser.readthedocs.io/en/master/load.html'>Help: Load matrix/meta into Seurat or Scanpy</a></i></p>");
 
                 $( "#pane3" ).html(htmls.join(""));
                 $( "#pane3" ).show();
@@ -1353,7 +1376,7 @@ var cellbrowser = function() {
         htmlAddLink(htmls, desc, "biorxiv_url");
         htmlAddLink(htmls, desc, "paper_url");
         htmlAddLink(htmls, desc, "other_url");
-        htmlAddLink(htmls, db.conf, "hubUrl");
+        htmlAddHubLinks(htmls, desc, datasetInfo.name);
         htmlAddLink(htmls, desc, "geo_series");
         htmlAddLink(htmls, desc, "pmid");
         htmlAddLink(htmls, desc, "dbgap");
@@ -1571,7 +1594,9 @@ var cellbrowser = function() {
                 //}
             //}
             var labelAttr = dataset.shortLabel.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-            htmls.push('<span class="tpDatasetLabel" data-label="' + labelAttr + '">' + dataset.shortLabel + '</span></a>');
+            let favStar = (!dataset.isSummary && isFavDataset(dataset.name)) ?
+                "<span class='tpFavStar' title='One of your favorite datasets' style='color:#e6a700'>&#9733; </span>" : "";
+            htmls.push(favStar+'<span class="tpDatasetLabel" data-label="' + labelAttr + '">' + dataset.shortLabel + '</span></a>');
         }
         htmls.push("</div>"); // list-group
         return selIdx;
@@ -1610,31 +1635,56 @@ var cellbrowser = function() {
         return Object.entries(valLabels);
     }
 
-    function loadSearchIndex(onDone) {
-        /* fetch search.json once and build a MiniSearch index; cache for the session */
+    // facets of the top-level datasets, added to the search.json documents
+    const cSearchFacets = ['assays', 'domains', 'projects', 'life_stages'];
+    // facets that the search can be limited to, with the label of the button, see showFacetChips()
+    const cSearchFacetLabels = [['organisms', 'Species'], ['body_parts', 'Organ'], ['diseases', 'Disease'],
+        ['assays', 'Assay'], ['projects', 'Project'], ['life_stages', 'Life stage'], ['domains', 'Domain']];
+
+    function loadSearchIndex(datasetList, onDone) {
+        /* fetch search.json once and build a MiniSearch index; cache for the session.
+         * datasetList is the top-level collection: its facets (assays etc.) are added to the documents,
+         * a child dataset gets the facets of its top-level dataset. */
         if (gSearchIndex) { onDone(gSearchIndex); return; }
         gSearchIndexCallbacks.push(onDone);
         if (gSearchIndexLoading) return;
         gSearchIndexLoading = true;
         $.getJSON(cbUtil.dataUrl("search.json"), function(docs) {
+            var topByName = {};
+            for (var ds of (datasetList || []))
+                topByName[ds.name] = ds;
+            for (var doc of docs) {
+                var top = topByName[doc.parent || doc.name] || {};
+                if (Array.isArray(doc.shortLabel))  // shortLabel=['x'] in cellbrowser.conf
+                    doc.shortLabel = doc.shortLabel.join(" ");
+                // search.json can have some of these already (cbBuild adds "spatial" to assays), keep both
+                for (var facet of cSearchFacets)
+                    doc[facet] = ((doc[facet] || "") + " " + (top[facet] || []).join(" ")).trim();
+            }
             var ms = new MiniSearch({
-                fields: ['shortLabel', 'title', 'abstract', 'paper', 'organisms', 'body_parts',
+                // "name" is the dataset directory, e.g. "whole-brain-perturb"; the tokenizer splits it on "-"
+                fields: ['name', 'shortLabel', 'title', 'abstract', 'paper', 'organisms', 'body_parts',
                          'diseases', 'lab', 'submitter', 'authors', 'institution',
                          'geo_series', 'arrayexpress', 'sra_study', 'bioproject',
                          'ega_study', 'ega_dataset', 'hca_dcp', 'zenodo', 'dbgap',
-                         'pmid', 'pmcid', 'doi', 'psypheno', 'tags'],
+                         'pmid', 'pmcid', 'doi', 'psypheno', 'tags'].concat(cSearchFacets),
                 storeFields: ['name', 'shortLabel', 'md5', 'parent', 'title', 'authors', 'institution', 'lab', 'submitter', 'paper',
                              'geo_series', 'pmid', 'pmcid', 'doi',
                              'arrayexpress', 'sra_study', 'bioproject', 'ega_study', 'ega_dataset', 'hca_dcp', 'zenodo', 'dbgap',
                              'psypheno', 'snippet'],
                 searchOptions: {
-                    boost: { title: 3, shortLabel: 3,
+                    boost: { name: 3, title: 3, shortLabel: 3, assays: 6,
                              geo_series: 2, arrayexpress: 2, sra_study: 2, bioproject: 2,
                              ega_study: 2, ega_dataset: 2, hca_dcp: 2, zenodo: 2, dbgap: 2,
                              psypheno: 2,
-                             pmid: 2, pmcid: 2, doi: 2 },
-                    fuzzy:  0.2,
-                    prefix: true,
+                             pmid: 2, pmcid: 2, doi: 2,
+                             abstract: 0.5 },
+                    // every word must match. With OR, "whole brain perturb" matched 573 documents
+                    combineWith: 'AND',
+                    // only the last word can be a prefix: it is the one still being typed
+                    prefix: function(term, i, terms) { return i === terms.length - 1; },
+                    // allow one typo, but only in longer words: short words matched too much
+                    fuzzy:  function(term) { return term.length >= 6 ? 0.2 : false; },
                 }
             });
             ms.addAll(docs);
@@ -1652,6 +1702,7 @@ var cellbrowser = function() {
 
     function highlightTerms(html, terms) {
         /* wrap each term in <mark> tags, skipping matches inside HTML tag attributes */
+        html = String(html); // a shortLabel written as a list in cellbrowser.conf arrives as an array
         if (!terms || terms.length === 0) return html;
         var escaped = terms.map(function(t) {
             return t.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
@@ -1750,14 +1801,13 @@ var cellbrowser = function() {
         filterDatasetsDom();
     }
 
-    function filterDatasetsDom() {
-        /* keep only datasets that fulfill the filters */
+    const cFilterCategories = ["Body", "Dis", "Org", "Proj", "Stage", "Dom", "Assay", "Source"];
 
-        // read the current filter values of the dropboxes
-        var categories = ["Body", "Dis", "Org", "Proj", "Stage", "Dom", "Assay", "Source"];
+    function readDatasetFilters() {
+        /* return the values selected in the filter dropdowns: {vals: {category: [cleaned values]}, count: n} */
         var filtVals = {};
         var activeFilterCount = 0;
-        for (var category of categories) {
+        for (var category of cFilterCategories) {
             var vals = $("#tp"+category+"Combo").val();
             if (vals===undefined || vals===null)
                 vals = [];
@@ -1770,7 +1820,52 @@ var cellbrowser = function() {
 
             filtVals[category] = cleanVals;
         }
+        return {vals: filtVals, count: activeFilterCount};
+    }
 
+    function datasetPassesFilters(el, filters) {
+        /* true if the dataset list element el has one of the selected values in every filter category */
+        for (var category of cFilterCategories) {
+            var filtList = filters.vals[category];
+            if (filtList.length===0)
+                continue;
+            var domList = el.getAttribute("data-"+category.toLowerCase()) || "";
+            let found = false;
+            for (var filtVal of filtList)
+                if (domList.indexOf(filtVal)!=-1)
+                    found = true;
+            if (!found)
+                return false;
+        }
+        return true;
+    }
+
+    function updateFilterNote(activeFilterCount) {
+        /* note next to the "Filters" header, so active filters are visible when it is collapsed */
+        var noteEl = $('#tpFilterNote');
+        if (activeFilterCount===0)
+            noteEl.empty();
+        else {
+            var filtWord = (activeFilterCount===1 ? " filter is" : " filters are");
+            noteEl.html(": "+activeFilterCount+filtWord+" active, "+
+                "<span id='tpFilterClear' class='link'>click here to clear filters and show all datasets</span>");
+            $('#tpFilterClear').click(function(ev) {
+                ev.preventDefault(); // a click inside <summary> would also open/close the filters
+                clearDatasetFilters();
+            });
+        }
+    }
+
+    function filterDatasetsDom() {
+        /* keep only datasets that fulfill the filters. If there is text in the search box,
+         * re-run the search instead: it applies the filters to its results. */
+        var query = ($("#tpDatasetSearch").val() || "").trim();
+        if (query !== "" && gRunDatasetSearch) {
+            gRunDatasetSearch(query);
+            return;
+        }
+
+        var filters = readDatasetFilters();
         let elList = $(".tpListItem");
         var shownCount = 0;
         var hideCount = 0;
@@ -1778,31 +1873,7 @@ var cellbrowser = function() {
             // never touch the first/summary element
             if (el.getAttribute("data-body")==="summary")
                 continue
-            // read the values of the current DOM element
-            var domVals = {};
-            for (var category of categories)
-                domVals[category] = el.getAttribute("data-"+category.toLowerCase());
-
-            var isShown = true;
-            // now compare filtVals and domVals
-            for (var category of categories) {
-                var filtList = filtVals[category];
-                var domList = domVals[category];
-
-                let found = false;
-                if (filtList.length===0)
-                    found = true;
-                for (var filtVal of filtList)
-                    if (domList.indexOf(filtVal)!=-1)
-                        found = true;
-
-                if (!found) {
-                    isShown = false;
-                    break;
-                }
-            }
-            
-            if (isShown) {
+            if (datasetPassesFilters(el, filters)) {
                 el.style.display="";
                 shownCount++;
             }
@@ -1816,19 +1887,7 @@ var cellbrowser = function() {
         else
             $('#tpDatasetCount').text("("+shownCount+" dataset collections)");
 
-        // note next to the "Filters" header, so active filters are visible when it is collapsed
-        var noteEl = $('#tpFilterNote');
-        if (activeFilterCount===0)
-            noteEl.empty();
-        else {
-            var filtWord = (activeFilterCount===1 ? " filter is" : " filters are");
-            noteEl.html(": "+activeFilterCount+filtWord+" active, "+
-                "<span id='tpFilterClear' class='link'>click here to clear filters and show all datasets</span>");
-            $('#tpFilterClear').click(function(ev) {
-                ev.preventDefault(); // a click inside <summary> would also open/close the filters
-                clearDatasetFilters();
-            });
-        }
+        updateFilterNote(filters.count);
     }
 
     function openDatasetDialog(openDsInfo, selName, openTab) {
@@ -1845,8 +1904,8 @@ var cellbrowser = function() {
 
         // inline functions
         function openCollOrDataset(selDatasetIdx) {
-            /* click handler, opens either a collection or a dataset */
-            history.pushState({}, "Cell Browser Main Page", window.location.href);
+            /* click handler, opens either a collection or a dataset. Both change the URL, which adds the
+             * history entry that the browser's back button returns to. */
             var dsInfo = datasetList[selDatasetIdx];
             var datasetName = dsInfo.name;
             if (dsInfo.isCollection)
@@ -1927,22 +1986,60 @@ var cellbrowser = function() {
             filterDatasetsDom();
         }
 
-        function applySearchResults(nameSet, childMap, resultMap, terms) {
-            childMap = childMap || {};
-            resultMap = resultMap || {};
-            terms = terms || [];
+        function setListOrder(names) {
+            /* move the dataset list items into the order of names (best match first), the rest after them
+             * in their original order. names=null restores the original order. */
+            var items = $(".tpListItem").get();
+            if (items.length === 0) return;
+            var rank = {};
+            (names || []).forEach(function(name, i) { rank[name] = i; });
+            items.sort(function(a, b) {
+                var ra = rank[a.getAttribute("data-name")], rb = rank[b.getAttribute("data-name")];
+                // the summary item always stays at the top
+                if (a.getAttribute("data-body") === "summary") ra = -1;
+                if (b.getAttribute("data-body") === "summary") rb = -1;
+                if (ra === undefined) ra = Infinity;
+                if (rb === undefined) rb = Infinity;
+                if (ra !== rb) return ra - rb;
+                return a.getAttribute("data-datasetid") - b.getAttribute("data-datasetid");
+            });
+            var parent = items[0].parentNode;
+            items.forEach(function(el) { parent.appendChild(el); });
+        }
+
+        function clearSearchDom() {
+            /* remove everything the search added to the dataset list */
             $(".tpSearchChild").remove();
             $(".tpSearchHint").remove();
-            // restore any previously highlighted labels
+            $(".tpSearchMore").remove();
             $(".tpDatasetLabel").each(function() {
                 var orig = this.getAttribute("data-label");
                 if (orig) this.innerHTML = orig;
             });
+        }
+
+        function applySearchResults(nameSet, childMap, resultMap, terms, opts) {
+            /* show only the datasets in nameSet or childMap. opts.order: dataset names, best first.
+             * opts.weak: names that match only in the abstract, folded away behind a "show more" link.
+             * opts.note: text after the match count */
+            childMap = childMap || {};
+            resultMap = resultMap || {};
+            terms = terms || [];
+            opts = opts || {};
+            var weak = opts.weak || {};
+            clearSearchDom();
+            setListOrder(opts.order || null);
+            var filters = readDatasetFilters();
+            var filteredOut = 0; // matches hidden by the filter dropdowns
             var matchCount = 0;
             $(".tpListItem").each(function() {
                 if (this.getAttribute("data-body") === "summary") return;
                 var name = this.getAttribute("data-name");
                 var shown = name && (nameSet[name] !== undefined || childMap[name]);
+                if (shown && !datasetPassesFilters(this, filters)) {
+                    shown = false;
+                    filteredOut++;
+                }
                 this.style.display = shown ? "" : "none";
                 if (!shown) return;
                 matchCount++;
@@ -1997,7 +2094,42 @@ var cellbrowser = function() {
                     $(this).after($details);
                 }
             });
-            $("#tpDatasetCount").text("(" + matchCount + " datasets match)");
+
+            // datasets that only mention the words in their abstract: hide them behind a link
+            var $weakItems = $(".tpListItem").filter(function() {
+                return this.style.display !== "none" && weak[this.getAttribute("data-name")];
+            });
+            var weakCount = $weakItems.length;
+            if (weakCount > 0 && weakCount < matchCount) {
+                $weakItems.each(function() {
+                    this.style.display = "none";
+                    $(this).next(".tpSearchChild").hide();
+                });
+                var $more = $('<a role="button" class="list-group-item tpSearchMore" style="color:#337ab7; font-size:12px; padding:6px 10px"></a>')
+                    .text("Show " + weakCount + " more dataset" + (weakCount > 1 ? "s" : "") +
+                          " that only mention" + (weakCount > 1 ? "" : "s") + " this in the abstract");
+                $more.on("click", function() {
+                    $weakItems.each(function() {
+                        this.style.display = "";
+                        $(this).next(".tpSearchChild").show();
+                    });
+                    $more.remove();
+                });
+                $weakItems.first().before($more);
+                matchCount -= weakCount;
+            } else
+                weakCount = 0;
+
+            var countText = matchCount + " dataset" + (matchCount === 1 ? "" : "s") + " match";
+            if (matchCount === 1) countText += "es";
+            if (weakCount > 0)
+                countText += ", " + weakCount + " more mention it";
+            if (filteredOut > 0)
+                countText += "; " + filteredOut + " more hidden by the filters";
+            if (opts.note)
+                countText += "; " + opts.note;
+            $("#tpDatasetCount").text("(" + countText + ")");
+            updateFilterNote(filters.count);
         }
 
         function runLocalSearch(q) {
@@ -2021,23 +2153,157 @@ var cellbrowser = function() {
             applySearchResults(nameSet);
         }
 
+        function searchTokens(text) {
+            /* lowercase words of text, split like the MiniSearch tokenizer. Text in () is dropped,
+             * so "Mouse (M. musculus)" is just "mouse" */
+            return text.toLowerCase().replace(/\([^)]*\)/g, " ").split(/[\s\p{P}]+/u).filter(Boolean);
+        }
+
+        function phrasePos(tokens, phrase) {
+            /* index of the word sequence phrase in tokens, or -1 */
+            for (var i = 0; i + phrase.length <= tokens.length; i++) {
+                var found = true;
+                for (var j = 0; j < phrase.length; j++)
+                    if (tokens[i+j] !== phrase[j]) { found = false; break; }
+                if (found) return i;
+            }
+            return -1;
+        }
+
+        function getFacetValues() {
+            /* all facet values of the datasets in this list: [{field, label, value, tokens, key}] */
+            if (facetValues) return facetValues;
+            facetValues = [];
+            var seen = {};
+            for (var [field, label] of cSearchFacetLabels) {
+                for (var ds of datasetList) {
+                    for (var val of (ds[field] || [])) {
+                        var tokens = searchTokens(String(val));
+                        var key = field + "|" + tokens.join(" ");
+                        if (tokens.length === 0 || seen[key]) continue;
+                        seen[key] = true;
+                        var shown = String(val).replace(/\([^)]*\)/g, "").trim();
+                        facetValues.push({field: field, label: label, value: shown, tokens: tokens, key: key});
+                    }
+                }
+            }
+            return facetValues;
+        }
+
+        function findFacetMatches(tokens) {
+            /* facet values whose words appear in tokens, in the same order. A value inside a longer match
+             * of the same field is skipped: "whole brain" gives Organ: whole brain, not also Organ: brain */
+            var matches = getFacetValues().filter(function(fv) { return phrasePos(tokens, fv.tokens) !== -1; });
+            return matches.filter(function(fv) {
+                return !matches.some(function(other) {
+                    return other !== fv && other.field === fv.field && other.tokens.length > fv.tokens.length &&
+                        phrasePos(other.tokens, fv.tokens) !== -1;
+                });
+            });
+        }
+
+        function showFacetChips(q, matches) {
+            /* the "Limit to:" buttons under the search box, one per facet value found in the query.
+             * A pressed button searches its words only in that facet, a second click undoes it. */
+            var $div = $("#tpSearchFacets");
+            if (matches.length === 0) {
+                $div.empty().hide();
+                return;
+            }
+            $div.empty().append("<span style='margin-right:4px'>Limit to:</span>");
+            matches.forEach(function(fv) {
+                var isOn = facetLocks[fv.key] !== undefined;
+                var $chip = $("<button type='button' class='tpFacetChip'></button>")
+                    .text(fv.label + ": " + fv.value + (isOn ? " \u00d7" : ""))
+                    .attr("title", isOn ?
+                        "Click to search \"" + fv.tokens.join(" ") + "\" in all text again" :
+                        "Only find datasets where " + fv.label + " is \"" + fv.value + "\", not those that only mention it")
+                    .css({"border": "1px solid " + (isOn ? "#337ab7" : "#bbb"), "border-radius": "10px",
+                          "background": isOn ? "#337ab7" : "#fff", "color": isOn ? "#fff" : "#333",
+                          "padding": "0 8px", "margin": "0 4px 2px 0", "font-size": "12px"});
+                $chip.on("click", function() {
+                    if (isOn)
+                        delete facetLocks[fv.key];
+                    else
+                        facetLocks[fv.key] = fv;
+                    $("#tpDatasetSearch").focus(); // so typing goes on in the search box
+                    runSearch(q);
+                });
+                $div.append($chip);
+            });
+            $div.show();
+        }
+
         function runSearch(q) {
-            loadSearchIndex(function(ms) {
+            loadSearchIndex(datasetList, function(ms) {
                 if (ms) {
-                    var results = ms.search(q, { limit: 50 });
+                    var tokens = searchTokens(q);
+                    var facetMatches = findFacetMatches(tokens);
+                    // forget pressed facet buttons whose words are no longer in the query
+                    for (var key of Object.keys(facetLocks))
+                        if (!facetMatches.some(function(fv) { return fv.key === key; }))
+                            delete facetLocks[key];
+                    showFacetChips(q, facetMatches);
+
+                    // the words of a pressed facet button are searched only in that facet field,
+                    // without typos or prefixes. The other words are searched as usual.
+                    var subQueries = [];
+                    var freeTokens = tokens.slice();
+                    for (var fv of Object.values(facetLocks)) {
+                        var pos = phrasePos(freeTokens, fv.tokens);
+                        if (pos !== -1)
+                            freeTokens.splice(pos, fv.tokens.length);
+                        subQueries.push({queries: fv.tokens, fields: [fv.field], combineWith: 'AND',
+                                         prefix: false, fuzzy: false});
+                    }
+
+                    // all words must match (the index default). If nothing does, accept any word.
+                    // MiniSearch has no "limit" option, all results come back, sorted by score.
+                    var note = "";
+                    var results;
+                    if (subQueries.length === 0) {
+                        results = ms.search(q);
+                        if (results.length === 0) {
+                            results = ms.search(q, { combineWith: 'OR' });
+                            if (results.length !== 0)
+                                note = "none has all the words, showing those with any";
+                        }
+                    } else {
+                        if (freeTokens.length !== 0)
+                            subQueries.push(freeTokens.join(" "));
+                        results = ms.search({combineWith: 'AND', queries: subQueries});
+                    }
                     var nameSet = {};
                     var childMap = {};
                     var resultMap = {};
-                    var terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+                    var topScore = {};  // top-level dataset -> best score of itself or a child
+                    var strong = {};    // top-level datasets that match outside of an abstract
+                    // the same split as the MiniSearch tokenizer, so "whole-brain-perturb" highlights each word
+                    var terms = q.toLowerCase().split(/[\s\p{P}]+/u).filter(Boolean);
                     results.forEach(function(r) {
                         nameSet[r.name] = r.score;
                         resultMap[r.name] = r;
+                        var top = r.parent || r.name;
                         if (r.parent) {
                             if (!childMap[r.parent]) childMap[r.parent] = [];
                             childMap[r.parent].push(r);
                         }
+                        topScore[top] = Math.max(topScore[top] || 0, r.score);
+                        Object.keys(r.match).forEach(function(term) {
+                            if (r.match[term].some(function(field) { return field !== "abstract"; }))
+                                strong[top] = true;
+                        });
                     });
-                    applySearchResults(nameSet, childMap, resultMap, terms);
+                    var weak = {};
+                    Object.keys(topScore).forEach(function(name) {
+                        if (!strong[name]) weak[name] = true;
+                    });
+                    // strong matches first, then abstract-only ones, each by score
+                    var order = Object.keys(topScore).sort(function(a, b) {
+                        if (!weak[a] !== !weak[b]) return weak[a] ? 1 : -1;
+                        return topScore[b] - topScore[a];
+                    });
+                    applySearchResults(nameSet, childMap, resultMap, terms, {order: order, weak: weak, note: note});
                 } else {
                     runLocalSearch(q);
                 }
@@ -2045,6 +2311,10 @@ var cellbrowser = function() {
         }
 
         // -- end inline functions
+
+        gRunDatasetSearch = runSearch;
+        var facetValues = null; // filled by getFacetValues()
+        var facetLocks = {};    // pressed "Limit to:" buttons: facet value key -> facet value
 
         gOpenDataset = openDsInfo;
         var activeIdx = 0;
@@ -2097,7 +2367,8 @@ var cellbrowser = function() {
                 "<input id='tpDatasetSearch' type='search' placeholder='Search datasets...' " +
                 "style='width:250px; padding:4px 8px; font-size:13px; border:1px solid #ccc; border-radius:3px'>" +
                 "<span id='tpDatasetCount' style='white-space:nowrap; color:#666; font-size:12px'></span>" +
-                "</div>");
+                "</div>" +
+                "<div id='tpSearchFacets' style='display:none; margin-bottom:6px; font-size:12px; color:#666'></div>");
 
             if (doFilters) {
                 noteLines.push("<details id='tpFilterDetails' style='margin-bottom:6px'>" +
@@ -2180,10 +2451,20 @@ var cellbrowser = function() {
             leftPaneWidth = 0;
             htmls.push("<div></div>"); // keep structure of the page the same, skip the left pane
         } else {
+            // the user's favorite datasets first, after the Overview entry
+            let favNames = favDatasetsLoad().map(function(d) { return d.name; });
+            let head = datasetList.filter(function(d) { return d.isSummary; });
+            let favs = datasetList.filter(function(d) { return !d.isSummary && favNames.indexOf(d.name)!==-1; });
+            let rest = datasetList.filter(function(d) { return !d.isSummary && favNames.indexOf(d.name)===-1; });
+            let reordered = head.concat(favs, rest);
+            datasetList.length = 0;
+            Array.prototype.push.apply(datasetList, reordered);
             activeIdx = buildListPanel(datasetList, listGroupHeight, leftPaneWidth, htmls, selName);
             htmls.push("<div id='tpOpenDialogDatasetDesc' style='width:"+tabsWidth+"px; float:right; left: " + (leftPaneWidth + 10) + "px; margin-top: 1em; border: 0'>");
         }
 
+        htmls.push("<div style='text-align:right; margin-bottom:-28px; position:relative; z-index:1'>"+
+            "<button id='tpFavDsBtn' class='btn btn-default btn-xs' style='display:none'></button></div>");
         htmls.push("<div id='tpOpenDialogTabs' style='border: 0'>");
         htmls.push("<ul class='nav nav-tabs'>");
         htmls.push("<li class='active'><a class='tpDatasetTab' id='tabLink1' data-toggle='tab' href='#pane1'>Abstract</a></li>");
@@ -2239,6 +2520,9 @@ var cellbrowser = function() {
         $(".ui-dialog-content").dialog("close"); // close the last dialog box
 
         showDialogBox(htmls, title, {width: winWidth, height:winHeight, buttons: buttons, noClose: noDatasetLoaded});
+        // the back button handler needs to know which collection the dialog shows
+        if (!onlyInfo)
+            $("#tpDialog").attr("data-coll", openDsInfo.name);
 
         // the dialog's padding and border come on top of the width, remove them so it fits the window
         var dlgWidthExtra = $("#tpDialog").closest(".ui-dialog").outerWidth() - winWidth;
@@ -2246,6 +2530,20 @@ var cellbrowser = function() {
             $("#tpDialog").dialog("option", "width", winWidth - dlgWidthExtra);
 
         $("#tpOpenDialogTabs").tabs();
+        $("#tpFavDsBtn").click(function(ev) {
+            ev.stopPropagation();
+            let name = this.getAttribute("data-name");
+            if (favDatasetToggle(name, this.getAttribute("data-label"))===null) {
+                alert("Could not save the favorite datasets: this web browser does not allow this page to store data.");
+                return;
+            }
+            favDatasetsRefreshUi();
+            // the star in the list
+            let item = $("#tpDatasetList .tpListItem").filter(function() { return this.getAttribute("data-name")===name; });
+            item.find(".tpFavStar").remove();
+            if (isFavDataset(name))
+                item.find(".tpDatasetLabel").before("<span class='tpFavStar' title='One of your favorite datasets' style='color:#e6a700'>&#9733; </span>");
+        });
 
         // little helper function
         function activateFilterCombo(valList, comboId) {
@@ -2274,12 +2572,10 @@ var cellbrowser = function() {
             var q = $(this).val().trim();
             clearTimeout(searchTimer);
             if (q === "") {
-                $(".tpSearchChild").remove();
-                $(".tpSearchHint").remove();
-                $(".tpDatasetLabel").each(function() {
-                    var orig = this.getAttribute("data-label");
-                    if (orig) this.innerHTML = orig;
-                });
+                clearSearchDom();
+                setListOrder(null);
+                facetLocks = {};
+                $("#tpSearchFacets").empty().hide();
                 filterDatasetsDom();
                 return;
             }
@@ -2389,6 +2685,7 @@ var cellbrowser = function() {
         bar.innerHTML =
             '<button title="Hide selected cells" id="tpHideSel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Hide selected</button>' +
             '<button title="Hide all unselected cells" id="tpOnlySel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Only show selected</button>' +
+            '<button title="Give the selected cells a name, saved as a custom annotation field (same as Edit &gt; Name selection)" id="tpAnnotSel" type="button" class="gradientBackground ui-button ui-widget ui-corner-all tpSelectButton" data-placement="bottom">Annotate selected</button>' +
             '<button title="Show all cells that were hidden before" id="tpShowAll" type="button" class="gradientBackground ui-button ui-widget ui-corner-all" data-placement="bottom">Show all</button>';
         document.body.appendChild(bar);
         // Position bar centered over the canvas, just below the toolbar
@@ -2400,6 +2697,7 @@ var cellbrowser = function() {
         bar.style.transform = 'translateX(-50%)';
         getById('tpHideSel').addEventListener('click', onHideSelClick);
         getById('tpOnlySel').addEventListener('click', onOnlySelClick);
+        getById('tpAnnotSel').addEventListener('click', onSelectNameClick);
         getById('tpShowAll').addEventListener('click', onShowAllClick);
     }
 
@@ -2842,73 +3140,138 @@ var cellbrowser = function() {
         }
     }
 
-    function addNewAnnotation(fieldLabel, newMetaValue, cellIds) {
-        var metaInfo = findCustomFieldByLabel(fieldLabel);
+    function addEmptyAnnotField(fieldLabel) {
+        /* create a custom annotation field where all cells are "No annotation", return its metaInfo */
         let cellCount = db.conf.sampleCount;
-        if (!metaInfo) {
-            var fieldName = generateCustomFieldName();
-            metaInfo = {
-                name: fieldName,
-                label: fieldLabel,
-                type: "enum",
-                arr : Array.from(new Uint8Array(cellCount)), // cannot JSON-serialize Typed Arrays
-                ui : {
-                    shortLabels : ["No annotation"]
-                },
-                valCounts : [ ["No annotation", cellCount]]
-            };
-            db.addCustomMetaField(metaInfo);
-            rebuildMetaPanel();
-            activateTab("meta");
-        }
+        var metaInfo = {
+            name: generateCustomFieldName(),
+            label: fieldLabel,
+            type: "enum",
+            arr : Array.from(new Uint8Array(cellCount)), // cannot JSON-serialize Typed Arrays
+            ui : {
+                shortLabels : ["No annotation"]
+            },
+            valCounts : [ ["No annotation", cellCount]]
+        };
+        db.addCustomMetaField(metaInfo);
+        rebuildMetaPanel();
+        activateTab("meta");
+        return metaInfo;
+    }
 
-        metaInfo.ui.shortLabels.push( newMetaValue );
-        let newValIdx = metaInfo.valCounts.length;
-        metaInfo.valCounts.push( [newMetaValue, cellIds.length]);
-        let noAnnotCount = metaInfo.valCounts[0][1];
-        metaInfo.valCounts[0][1] = noAnnotCount - cellIds.length;
+    function customFieldRecount(metaInfo) {
+        /* set the cell counts of a custom field from its values, and remove the values that no cell has
+         * any more, except "No annotation", which is always the first value */
+        let counts = metaInfo.valCounts.map(function() { return 0; });
+        let arr = metaInfo.arr;
+        for (let i=0; i<arr.length; i++)
+            counts[arr[i]]++;
+        let keep = counts.map(function(n, i) { return i===0 || n > 0; });
+        if (keep.indexOf(false)!==-1) {
+            let newIdx = [];
+            let k = 0;
+            for (let i=0; i<keep.length; i++)
+                newIdx.push(keep[i] ? k++ : -1);
+            for (let i=0; i<arr.length; i++)
+                arr[i] = newIdx[arr[i]];
+            let dropEmpty = function(list) { return list.filter(function(x, i) { return keep[i]; }); };
+            counts = dropEmpty(counts);
+            metaInfo.valCounts = dropEmpty(metaInfo.valCounts);
+            // the lists in .ui have one entry per value, too
+            for (let key of ["shortLabels", "longLabels", "colors"])
+                if (Array.isArray(metaInfo.ui[key]))
+                    metaInfo.ui[key] = dropEmpty(metaInfo.ui[key]);
+        }
+        for (let i=0; i<counts.length; i++)
+            metaInfo.valCounts[i][1] = counts[i];
+    }
+
+    function addNewAnnotation(fieldLabel, newMetaValue, cellIds) {
+        // typed by the user: shown as HTML in the legend and the annotation panel
+        fieldLabel = cleanCustomText(fieldLabel);
+        newMetaValue = cleanCustomText(newMetaValue);
+        var metaInfo = findCustomFieldByLabel(fieldLabel);
+        if (!metaInfo)
+            metaInfo = addEmptyAnnotField(fieldLabel);
+
+        // a value that the field already has gets the cells: it is not added a second time
+        let valIdx = metaInfo.valCounts.findIndex(function(vc) { return vc[0]===newMetaValue; });
+        if (valIdx===-1) {
+            valIdx = metaInfo.valCounts.length;
+            metaInfo.ui.shortLabels.push( newMetaValue );
+            metaInfo.valCounts.push( [newMetaValue, 0] );
+        }
 
         let arr = metaInfo.arr;
         for (let i=0; i<cellIds.length; i++)
-            arr[cellIds[i]] = newValIdx;
+            arr[cellIds[i]] = valIdx;
+        // the cells may have had another value before, so count all values again
+        customFieldRecount(metaInfo);
         db.metaHist[metaInfo.name] = makeFieldHistogram(metaInfo, cellIds, arr);
         updateMetaBarManyCells(cellIds);
         saveCustomFieldsToStorage();
         return metaInfo.name;
     }
 
-    function onSelectNameClick() {
-        /* Edit > Name selection */
+    function onSelectNameClick(preselectNew) {
+        /* Edit > Name selection. preselectNew===true: choose "New field..." in the field dropdown */
         if (renderer.getSelection().length === 0) {
             alert("No "+gSampleDesc+"s are selected. Please select "+gSampleDesc+"s before annotating.");
             return;
         }
         let title = "Annotate selected "+gSampleDesc+"s";
         let htmls = [];
-        htmls.push('<p>There are '+renderer.getSelection().length+' '+gSampleDesc+' in the current selection.</p>');
+        let selCount = renderer.getSelection().length;
+        htmls.push("<div class='tpAnnDlg'>");
+        htmls.push("<div class='tpAnnDlgCount'><b>"+selCount.toLocaleString("en-US")+"</b> "+gSampleDesc+
+            (selCount===1 ? "" : "s")+" selected</div>");
 
+        // the field: one of the existing custom fields, or a new one. Without any custom fields yet, a new one.
         var existingLabels = getCustomFields().map(function(f) { return f.label; });
-        var defaultLabel = existingLabels.length > 0 ? existingLabels[0] : "My custom annotations";
-        htmls.push('<p><b>Annotation field</b>:<br>');
-        htmls.push('<input class="tpDialogInput" id="tpFieldLabel" type="text" list="tpFieldLabelList" value="'+defaultLabel+'">');
-        htmls.push('<datalist id="tpFieldLabelList">');
-        existingLabels.forEach(function(lbl) { htmls.push('<option value="'+lbl+'">'); });
-        htmls.push('</datalist></p>');
-        htmls.push('<p><b>Annotate selected cells as:</b><br>');
-        htmls.push('<input class="tpDialogInput" id="tpMetaVal" type="text"></p>');
+        var isNew = (preselectNew===true || existingLabels.length===0);
+        htmls.push("<div class='tpAnnDlgSection'>");
+        htmls.push("<label class='tpAnnDlgHead' for='tpFieldSel'>Add to annotation</label>");
+        htmls.push("<div class='tpAnnDlgHelp'>An annotation groups cells, like <i>Cell Type</i> or <i>Cluster</i>. "+
+            "Add to an existing annotation you created, or make a new one.</div>");
+        htmls.push('<select class="tpAnnDlgInput" id="tpFieldSel">');
+        existingLabels.forEach(function(lbl, i) {
+            var selStr = (!isNew && i===0) ? " selected" : "";
+            htmls.push('<option value="'+htmlEscape(lbl)+'"'+selStr+'>'+htmlEscape(lbl)+'</option>');
+        });
+        htmls.push('<option value="" id="tpFieldSelNew"'+(isNew ? " selected" : "")+'>New annotation&hellip;</option>');
+        htmls.push('</select>');
+        htmls.push('<div id="tpFieldNewBox" class="tpAnnDlgSub"'+(isNew ? '' : ' style="display:none"')+'>');
+        htmls.push('<label class="tpAnnDlgSubLabel" for="tpFieldLabel">Name of the new annotation</label>');
+        htmls.push('<input class="tpAnnDlgInput" id="tpFieldLabel" type="text" placeholder="e.g. Tissue state">');
+        htmls.push('</div>');
+        htmls.push("</div>");
 
-        var dlgHeight = 400;
-        var dlgWidth = 800;
+        htmls.push("<div class='tpAnnDlgSection'>");
+        htmls.push("<label class='tpAnnDlgHead' for='tpMetaVal'>Label for the selected "+gSampleDesc+"s</label>");
+        htmls.push("<div class='tpAnnDlgHelp'>Type a label for the selected "+gSampleDesc+"s. Note: "+gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+
+            "s that already have a label in this custom annotation get the new one.</div>");
+        htmls.push('<input class="tpAnnDlgInput" id="tpMetaVal" type="text" placeholder="e.g. Tumor" list="tpMetaValList" autocomplete="off">');
+        htmls.push('<datalist id="tpMetaValList"></datalist>');
+        htmls.push("</div>");
+        htmls.push("</div>"); // tpAnnDlg
+
+        var dlgWidth = 520;
         var buttons = [
-        {text:"Manage Annotations...", click: function() {
+        {text:"Manage Custom Annotations...", click: function() {
                 $( this ).dialog( "close" );
                 onCustomAnnotationsManagerClick();
             }
         },
         {text:"OK", click: function() {
-                let fieldLabel = $('#tpFieldLabel').val();
-                if (fieldLabel==="")
-                    fieldLabel = "My custom annotations";
+                let fieldLabel = $('#tpFieldSel').val();
+                if (fieldLabel==="") { // "New field..."
+                    fieldLabel = $('#tpFieldLabel').val().trim();
+                    if (fieldLabel==="") {
+                        alert("Please enter a name for the new annotation.");
+                        $('#tpFieldLabel').focus();
+                        return;
+                    }
+                }
                 let newMetaValue = $("#tpMetaVal").val();
                 if (newMetaValue==="")
                     return;
@@ -2917,8 +3280,26 @@ var cellbrowser = function() {
                 colorByMetaField(fieldName);
             }
         }];
-        showDialogBox(htmls, title, {showClose:true, height:dlgHeight, width:dlgWidth, buttons:buttons});
-        $("#tpMetaVal").focus();
+        showDialogBox(htmls, title, {showClose:true, width:dlgWidth, buttons:buttons});
+        function fillValueList() {
+            /* the labels of the chosen annotation, suggested while typing */
+            var f = findCustomFieldByLabel($('#tpFieldSel').val());
+            var opts = (f ? f.valCounts.slice(1) : []).filter(function(vc) { return vc[1] > 0; }).map(function(vc) {
+                return '<option value="'+htmlEscape(vc[0])+'">'; });
+            $('#tpMetaValList').html(opts.join(""));
+        }
+        fillValueList();
+        $('#tpFieldSel').on("change", function() {
+            var isNewField = ($(this).val()==="");
+            $('#tpFieldNewBox').toggle(isNewField);
+            fillValueList();
+            if (isNewField)
+                $('#tpFieldLabel').focus().select();
+        });
+        if (isNew)
+            $("#tpFieldLabel").focus();
+        else
+            $("#tpMetaVal").focus();
         return true;
     }
 
@@ -3298,9 +3679,55 @@ var cellbrowser = function() {
         return obj;
     }
 
+    function cleanCustomText(s) {
+        /* A custom annotation label or value, made safe to show anywhere: the
+         * characters that could close an HTML tag or attribute become look-alikes,
+         * so "Matt's cells" still reads the same. */
+        return String(s==null ? "" : s).replace(/[<>"']/g, function(c) {
+            return {"<":"\u2039", ">":"\u203a", "\"":"\u201d", "'":"\u2019"}[c]; });
+    }
+
+    function cleanCustomField(f) {
+        /* Custom fields arrive from the annotation server, from someone else's
+         * share link, or from localStorage (which a share link fills), so rebuild
+         * each one from only the keys a custom field has, with checked types.
+         * Returns null for something that isn't a usable custom field. */
+        if (!f || typeof f !== "object" || !Array.isArray(f.arr) || !Array.isArray(f.valCounts))
+            return null;
+        var name = String(f.name || "").replace(/[^A-Za-z0-9_]/g, "");
+        if (!name) return null;
+        var valCounts = f.valCounts.map(function(vc) {
+            return [cleanCustomText(vc && vc[0]), Number(vc && vc[1]) || 0]; });
+        var nVals = valCounts.length;
+        var arr = f.arr.map(function(v) { v = v | 0; return (v >= 0 && v < nVals) ? v : 0; });
+        var ui = f.ui || {};
+        function labels(l) { return Array.isArray(l) ? l.map(cleanCustomText) : undefined; }
+        var colors = Array.isArray(ui.colors) ? ui.colors.map(function(c) {
+            return /^[0-9a-fA-F]{6}$/.test(c) ? c : null; }) : undefined;
+        var out = { name: name, label: cleanCustomText(f.label || name), type: "enum",
+                    arr: arr, valCounts: valCounts, isCustom: true,
+                    ui: { shortLabels: labels(ui.shortLabels) || valCounts.map(function(v) { return v[0]; }) } };
+        if (ui.longLabels) out.ui.longLabels = labels(ui.longLabels);
+        if (colors) out.ui.colors = colors;
+        if (typeof ui.palette === "string" && /^[A-Za-z0-9_-]+$/.test(ui.palette)) out.ui.palette = ui.palette;
+        return out;
+    }
+
+    function cleanCustomFieldsObj(obj) {
+        /* {name: field} with every field cleaned; bad entries dropped */
+        var out = {};
+        if (!obj || typeof obj !== "object") return out;
+        Object.keys(obj).forEach(function(k) {
+            var f = cleanCustomField(obj[k]);
+            if (f) out[f.name] = f;
+        });
+        return out;
+    }
+
     function applyCustomFieldsObj(obj) {
         /* replace the current custom fields with the ones in obj. Existing custom
          * fields are dropped first, so this is safe to call repeatedly. */
+        obj = cleanCustomFieldsObj(obj);
         db.conf.metaFields = db.getMetaFields().filter(function(f) { return !f.isCustom; });
         var names = Object.keys(obj).reverse();
         for (var i = 0; i < names.length; i++)
@@ -3325,7 +3752,7 @@ var cellbrowser = function() {
     function loadCustomFieldsFromStorage() {
         var data = localStorage.getItem(db.name + "|customFields");
         if (data) {
-            var fields = JSON.parse(LZString.decompress(data));
+            var fields = cleanCustomFieldsObj(JSON.parse(LZString.decompress(data)));
             var names = Object.keys(fields).reverse();
             for (var i = 0; i < names.length; i++)
                 db.conf.metaFields.unshift(fields[names[i]]);
@@ -3333,8 +3760,8 @@ var cellbrowser = function() {
         }
         var oldData = localStorage.getItem(db.name + "|custom");
         if (oldData) {
-            var metaInfo = JSON.parse(LZString.decompress(oldData));
-            db.conf.metaFields.unshift(metaInfo);
+            var metaInfo = cleanCustomField(JSON.parse(LZString.decompress(oldData)));
+            if (metaInfo) db.conf.metaFields.unshift(metaInfo);
             saveCustomFieldsToStorage();
             localStorage.removeItem(db.name + "|custom");
         }
@@ -3410,21 +3837,148 @@ var cellbrowser = function() {
         else { changeUrl({"meta": null}); colorByDefaultField(); }
     }
 
+    function renamedFieldFromArr(srcArr, newNames) {
+        /* srcArr: value index per cell, newNames: new name for each value index. Values with the
+         * same new name are merged. Return {arr, shortLabels, valCounts} in the custom field format,
+         * where value 0 is always "No annotation". */
+        var shortLabels = ["No annotation"];
+        var idxByName = {"No annotation": 0};
+        var newIdx = new Array(newNames.length);
+        for (var i = 0; i < newNames.length; i++) {
+            var name = newNames[i];
+            if (!(name in idxByName)) {
+                idxByName[name] = shortLabels.length;
+                shortLabels.push(name);
+            }
+            newIdx[i] = idxByName[name];
+        }
+        var arr = new Array(srcArr.length);
+        var counts = new Array(shortLabels.length).fill(0);
+        for (var c = 0; c < srcArr.length; c++) {
+            var v = newIdx[srcArr[c]];
+            arr[c] = v;
+            counts[v]++;
+        }
+        var valCounts = shortLabels.map(function(l, i) { return [l, counts[i]]; });
+        return {arr: arr, shortLabels: shortLabels, valCounts: valCounts};
+    }
+
+    function onLegendRenameClick() {
+        /* Legend > Rename: rename or merge the values of the current category field */
+        var metaInfo = gLegend.metaInfo;
+        if (!metaInfo || metaInfo.type!=="enum")
+            return;
+        var rows = gLegend.rows.filter(function(r) { return r.count > 0; });
+        showRenameDialog(metaInfo, rows, function(fieldName) {
+            activateTab("meta");
+            colorByMetaField(fieldName);
+        });
+    }
+
+    function showRenameDialog(metaInfo, rows, onRenamed) {
+        /* rename or merge the values of a category field. The result is a custom annotation field, a new
+         * one unless the field is already a custom one, or the user chooses the name of an existing custom
+         * field. rows: [{label, intKey, count}], the values to show. Calls onRenamed(fieldName, newNames),
+         * newNames is the new name of every value index of metaInfo. */
+        var isCustom = (metaInfo.isCustom===true);
+
+        var htmls = [];
+        if (isCustom)
+            htmls.push("<p>Rename the values of the custom annotation field <b>"+htmlEscape(metaInfo.label)+"</b>. ");
+        else
+            htmls.push("<p>The field <b>"+htmlEscape(metaInfo.label)+"</b> stays as it is: the new names are saved "+
+                "as a custom annotation field. ");
+        htmls.push("Leave a box empty to keep the name. Give several values the same name to merge them.<br>");
+        htmls.push("Go back to the UMAP view, select cells and click \"Annotate selected\" to split existing annotations.</p>");
+        if (!isCustom) {
+            htmls.push('<p><b>Name of the new field</b>: <input type="text" class="tpDialogInput" id="tpRenameField" style="width:300px"> ');
+            htmls.push('<span id="tpRenameFieldNote" style="color:#a60"></span></p>');
+        }
+        htmls.push('<div style="max-height:400px;overflow-y:auto"><table style="border-collapse:collapse">');
+        htmls.push('<tr><th style="text-align:left;padding:3px 8px">Value</th><th style="text-align:right;padding:3px 8px">'+
+            gSampleDesc+'s</th><th style="text-align:left;padding:3px 8px">New name</th></tr>');
+        for (var i = 0; i < rows.length; i++) {
+            htmls.push('<tr style="border-top:1px solid #eee"><td style="padding:3px 8px">'+htmlEscape(rows[i].label)+'</td>');
+            htmls.push('<td style="padding:3px 8px;text-align:right;color:#888">'+rows[i].count+'</td>');
+            htmls.push('<td style="padding:3px 8px"><input type="text" class="tpDialogInput tpRenameVal" data-int-key="'+
+                rows[i].intKey+'" style="width:220px"></td></tr>');
+        }
+        htmls.push('</table></div>');
+
+        var buttons = [
+            {text: "Cancel", click: function() { $(this).dialog("close"); }},
+            {text: "OK", click: function() {
+                var targetLabel = isCustom ? metaInfo.label : cleanCustomText($('#tpRenameField').val().trim());
+                if (targetLabel==="") {
+                    alert("Please enter a name for the new field.");
+                    return;
+                }
+                // new name for every value index of the field, the old name if the box is empty
+                var newNames = metaInfo.ui.shortLabels.slice();
+                var changed = false;
+                $('.tpRenameVal').each(function() {
+                    var val = cleanCustomText(this.value.trim());
+                    if (val!=="") {
+                        newNames[parseInt(this.getAttribute("data-int-key"))] = val;
+                        changed = true;
+                    }
+                });
+                if (!changed && isCustom) {
+                    $(this).dialog("close");
+                    return;
+                }
+                var dlg = this;
+                function gotArr(srcArr) {
+                    var res = renamedFieldFromArr(srcArr, newNames);
+                    var oldField = findCustomFieldByLabel(targetLabel);
+                    var fieldName = oldField ? oldField.name : generateCustomFieldName();
+                    if (oldField)
+                        db.conf.metaFields = db.getMetaFields().filter(function(f) {
+                            return !(f.isCustom && f.label === targetLabel); });
+                    db.addCustomMetaField({name: fieldName, label: targetLabel, type: "enum", arr: res.arr,
+                        ui: {shortLabels: res.shortLabels}, valCounts: res.valCounts});
+                    saveCustomFieldsToStorage();
+                    rebuildMetaPanel();
+                    $(dlg).dialog("close");
+                    onRenamed(fieldName, newNames);
+                }
+                if (metaInfo.arr)
+                    gotArr(metaInfo.arr);
+                else
+                    db.loadMetaVec(metaInfo, function(arr) { gotArr(arr); });
+            }}
+        ];
+        showDialogBox(htmls, "Rename values of "+metaInfo.label, {width: 650, buttons: buttons});
+
+        $('.tpRenameVal').each(function(i) { this.placeholder = rows[i].label; });
+        if (!isCustom) {
+            var defName = metaInfo.label + " renamed";
+            var n = 2;
+            while (findCustomFieldByLabel(defName))
+                defName = metaInfo.label + " renamed " + (n++);
+            $('#tpRenameField').val(defName).on("input", function() {
+                var exists = findCustomFieldByLabel(this.value.trim());
+                $('#tpRenameFieldNote').text(exists ? "A custom field with this name exists, it will be replaced." : "");
+            });
+        }
+        $('.tpRenameVal').first().focus();
+    }
+
     function onExportAnnotationsClick() {
         var fields = getCustomFields();
         if (fields.length === 0) {
-            alert("No custom annotations to export. Create some first using Edit > Name selection.");
+            alert("No custom annotations to export. Select cells and click Annotate selected to create some.");
             return;
         }
         var lines = [];
-        var headers = ["cell_index"].concat(fields.map(function(f) { return f.label; }));
+        var headers = ["cell_index"].concat(fields.map(function(f) { return sheetText(f.label); }));
         lines.push(headers.join("\t"));
         var cellCount = db.conf.sampleCount;
         for (var i = 0; i < cellCount; i++) {
             var row = [i];
             for (var j = 0; j < fields.length; j++) {
                 var intVal = fields[j].arr[i];
-                row.push(fields[j].ui.shortLabels[intVal]);
+                row.push(sheetText(fields[j].ui.shortLabels[intVal]));
             }
             lines.push(row.join("\t"));
         }
@@ -3435,9 +3989,12 @@ var cellbrowser = function() {
     function buildAnnotMgrTable() {
         var fields = getCustomFields();
         var container = $('#tpAnnotMgrTable');
+        // the table is rebuilt after every change: fields that were open stay open
+        var openFields = container.find('.tpAnnotToggle.tpAnnotOpen').map(function() {
+            return $(this).closest('tr').attr('data-field-name'); }).get();
         container.empty();
         if (fields.length === 0) {
-            container.html('<p style="color:#888;margin:8px 0">No custom annotation fields. Use <b>Edit &gt; Name selection</b> to create one.</p>');
+            container.html('<p style="color:#888;margin:8px 0">No custom annotation fields. Select cells and click <b>Annotate selected</b>, or use <b>Add annotation field</b> above.</p>');
             return;
         }
         var htmls = [];
@@ -3451,11 +4008,13 @@ var cellbrowser = function() {
             var activeVals = f.valCounts.filter(function(v) { return v[1] > 0 && v[0] !== "No annotation"; });
             var valCount = activeVals.length;
             // field header row
-            htmls.push('<tr class="tpAnnotFieldRow" data-field-name="'+f.name+'" style="border-top:1px solid #ddd">');
+            var isOpen = openFields.indexOf(f.name)!==-1;
+            htmls.push('<tr class="tpAnnotFieldRow" data-field-name="'+htmlEscape(f.name)+'" style="border-top:1px solid #ddd">');
             htmls.push('<td style="padding:6px 8px">');
-            htmls.push('<span class="tpAnnotToggle" style="cursor:pointer;margin-right:6px;display:inline-block;width:1em">&#9658;</span>');
-            htmls.push('<span class="tpAnnotFieldLabel">'+f.label+'</span>');
-            htmls.push('<input class="tpAnnotFieldInput tpDialogInput" style="display:none;width:160px" value="'+f.label+'">');
+            htmls.push('<span class="tpAnnotToggle'+(isOpen ? ' tpAnnotOpen' : '')+'" style="cursor:pointer;margin-right:6px;display:inline-block;width:1em">'+
+                (isOpen ? '&#9660;' : '&#9658;')+'</span>');
+            htmls.push('<span class="tpAnnotFieldLabel">'+htmlEscape(f.label)+'</span>');
+            htmls.push('<input class="tpAnnotFieldInput tpDialogInput" style="display:none;width:160px" value="'+htmlEscape(f.label)+'">');
             htmls.push('</td>');
             htmls.push('<td style="padding:6px 8px;color:#888;font-size:0.9em">'+valCount+' value'+(valCount===1?'':'s')+'</td>');
             htmls.push('<td style="padding:6px 8px;white-space:nowrap">');
@@ -3468,10 +4027,10 @@ var cellbrowser = function() {
             // value rows (hidden by default)
             f.valCounts.forEach(function(vc, intKey) {
                 if (intKey === 0 || vc[1] === 0) return; // skip "No annotation" and empty
-                htmls.push('<tr class="tpAnnotValRow" data-field-name="'+f.name+'" data-int-key="'+intKey+'" style="display:none;background:#f9f9f9">');
+                htmls.push('<tr class="tpAnnotValRow" data-field-name="'+htmlEscape(f.name)+'" data-int-key="'+intKey+'" style="'+(isOpen ? '' : 'display:none;')+'background:#f9f9f9">');
                 htmls.push('<td style="padding:4px 8px 4px 32px">');
-                htmls.push('<span class="tpAnnotValLabel">'+vc[0]+'</span>');
-                htmls.push('<input class="tpAnnotValInput tpDialogInput" style="display:none;width:150px" value="'+vc[0]+'">');
+                htmls.push('<span class="tpAnnotValLabel">'+htmlEscape(vc[0])+'</span>');
+                htmls.push('<input class="tpAnnotValInput tpDialogInput" style="display:none;width:150px" value="'+htmlEscape(vc[0])+'">');
                 htmls.push('</td>');
                 htmls.push('<td style="padding:4px 8px;color:#aaa;font-size:0.85em">'+vc[1]+' cell'+(vc[1]===1?'':'s')+'</td>');
                 htmls.push('<td style="padding:4px 8px;white-space:nowrap">');
@@ -3489,9 +4048,9 @@ var cellbrowser = function() {
         container.find('.tpAnnotToggle').click(function() {
             var fieldName = $(this).closest('tr').data('field-name');
             var valRows = container.find('.tpAnnotValRow[data-field-name="'+fieldName+'"]');
-            var isOpen = valRows.first().is(':visible');
+            var isOpen = $(this).hasClass('tpAnnotOpen');
             valRows.toggle(!isOpen);
-            $(this).html(isOpen ? '&#9658;' : '&#9660;');
+            $(this).toggleClass('tpAnnotOpen', !isOpen).html(isOpen ? '&#9658;' : '&#9660;');
         });
 
         container.find('.tpAnnotRenameBtn').click(function() {
@@ -3507,7 +4066,7 @@ var cellbrowser = function() {
         container.find('.tpAnnotSaveBtn').click(function() {
             var row = $(this).closest('tr');
             var fieldName = row.data('field-name');
-            var newLabel = row.find('.tpAnnotFieldInput').val().trim();
+            var newLabel = cleanCustomText(row.find('.tpAnnotFieldInput').val().trim());
             if (!newLabel) return;
             var metaInfo = db.getMetaFields().find(function(f) { return f.name === fieldName; });
             if (metaInfo) {
@@ -3550,7 +4109,7 @@ var cellbrowser = function() {
             var row = $(this).closest('tr');
             var fieldName = row.data('field-name');
             var intKey = parseInt(row.data('int-key'));
-            var newName = row.find('.tpAnnotValInput').val().trim();
+            var newName = cleanCustomText(row.find('.tpAnnotValInput').val().trim());
             if (!newName) return;
             var metaInfo = db.getMetaFields().find(function(f) { return f.name === fieldName; });
             if (metaInfo) {
@@ -3584,10 +4143,29 @@ var cellbrowser = function() {
 
     function onCustomAnnotationsManagerClick() {
         var htmls = [];
-        htmls.push('<div style="margin-bottom:12px">');
+        // the format that parseAnnotationFile() reads and onExportAnnotationsClick() writes.
+        // No apostrophes: the text goes into a single-quoted title attribute.
+        var importHelp = "<b>File format</b>: a tab-separated or comma-separated text file (.tsv, .csv or .txt). " +
+            "The first line is the header: the first column must be called <b>cell_index</b>, every further " +
+            "column is one annotation field, the header is the name of the field.<br>" +
+            "Every other line is one cell: cell_index is the position of the cell in this dataset, " +
+            "starting at 0, in the order of the cells in the dataset files, followed by the values of the " +
+            "fields for this cell. Cells that are not in the file, or with an empty value, get the " +
+            "value <i>No annotation</i>.<br>" +
+            "If a field has the same name as one of your custom annotation fields, you can choose to import it " +
+            "as a new field or to replace yours.<br>" +
+            "Example:<br><tt>cell_index&nbsp;&nbsp;myClusters<br>0&nbsp;&nbsp;T cells<br>1&nbsp;&nbsp;B cells</tt><br>" +
+            "<i>Export to file</i> writes this format, so an exported file can be imported again.";
+        htmls.push('<div style="margin-bottom:6px">');
         htmls.push('<button id="tpAnnotImportBtn">Import from file</button>');
+        htmlAddInfoIcon(htmls, importHelp, "bottom");
         htmls.push('<input type="file" id="tpAnnotImportFile" style="display:none" accept=".tsv,.txt,.csv">');
-        htmls.push(' &nbsp;<button id="tpAnnotExportBtn">Export to file</button>');
+        htmls.push('</div>');
+        htmls.push('<div style="margin-bottom:12px">');
+        htmls.push('<button id="tpAnnotExportBtn">Export to file</button>');
+        htmlAddInfoIcon(htmls, "Saves all custom annotation fields to a tab-separated file: one line per cell, " +
+            "the first column is cell_index, then one column per field. It can be imported again with " +
+            "<i>Import from file</i>, also into another web browser.", "bottom");
         htmls.push('</div>');
 
         // sharing via the account system — only when the login feature is on
@@ -3604,6 +4182,16 @@ var cellbrowser = function() {
             htmls.push('</div>');
         }
 
+        htmls.push('<div style="margin-bottom:12px">');
+        htmls.push('<button id="tpAnnotAddBtn">Add annotation field</button>');
+        htmlAddInfoIcon(htmls, "Creates a new field. If cells are selected, opens the dialog to annotate them in the " +
+            "new field. Otherwise all cells have the value <i>No annotation</i> in the new field, select cells and " +
+            "use <i>Annotate selected</i> to give them a value.", "bottom");
+        htmls.push('<span id="tpAnnotAddBox" style="display:none"> Name: ');
+        htmls.push('<input type="text" class="tpDialogInput" id="tpAnnotAddName" style="width:180px"> ');
+        htmls.push('<button id="tpAnnotAddOk">Add</button></span>');
+        htmls.push('</div>');
+
         htmls.push('<div id="tpAnnotMgrTable"></div>');
 
         var buttons = [
@@ -3617,6 +4205,34 @@ var cellbrowser = function() {
         ];
         showDialogBox(htmls, "Custom Annotations", {height: 420, width: 560, buttons: buttons});
         buildAnnotMgrTable();
+        activateTooltip("#tpDialog .hasTooltip");
+
+        $('#tpAnnotAddBtn').click(function() {
+            if (renderer.hasSelected()) {
+                // annotate the selected cells right away, in a new field
+                $("#tpDialog").dialog("close");
+                onSelectNameClick(true);
+                return;
+            }
+            $('#tpAnnotAddBox').show();
+            $('#tpAnnotAddName').focus();
+        });
+        function addFieldFromBox() {
+            var label = cleanCustomText($('#tpAnnotAddName').val().trim());
+            if (label==="")
+                return;
+            if (findCustomFieldByLabel(label)) {
+                alert("There is already a custom annotation field called '"+label+"'.");
+                return;
+            }
+            addEmptyAnnotField(label);
+            saveCustomFieldsToStorage();
+            $('#tpAnnotAddName').val("");
+            $('#tpAnnotAddBox').hide();
+            buildAnnotMgrTable();
+        }
+        $('#tpAnnotAddOk').click(addFieldFromBox);
+        $('#tpAnnotAddName').on("keydown", function(ev) { if (ev.key==="Enter") addFieldFromBox(); });
 
         // sharing controls exist only when the login feature is on (see the
         // matching cbLoginEnabled() guard where they are rendered above).
@@ -3626,7 +4242,9 @@ var cellbrowser = function() {
                 $('#tpAnnotShareBtn').click(onShareAnnotationsClick);
             } else {
                 $('#tpAnnotShareBtn').prop('disabled', true);
-                $('#tpAnnotShareHint').text("Sign in to create a shareable link.");
+                $('#tpAnnotShareHint').html('<a href="#" id="tpAnnotSignIn" style="color:#337ab7;text-decoration:underline">Sign in</a> to create a shareable link.');
+                // the account dialog replaces this one (both are #tpDialog)
+                $('#tpAnnotSignIn').click(function(ev) { ev.preventDefault(); showLoginDialog("signin"); });
             }
             $('#tpAnnotLoadBtn').click(function() {
                 var raw = $('#tpAnnotLoadToken').val().trim();
@@ -3650,13 +4268,14 @@ var cellbrowser = function() {
         $('#tpAnnotImportBtn').click(function() { $('#tpAnnotImportFile').click(); });
         $('#tpAnnotImportFile').change(function() {
             var file = this.files[0];
+            this.value = ""; // so that choosing the same file again triggers a change
             if (!file) return;
             Papa.parse(file, {
                 skipEmptyLines: true,
                 complete: function(results) {
-                    var err = importAnnotationsFromParsed(results.data);
-                    if (err) { alert(err); return; }
-                    buildAnnotMgrTable();
+                    var parsed = parseAnnotationFile(results.data);
+                    if (parsed.error) { alert(parsed.error); return; }
+                    showImportChoiceDialog(parsed.fields, file.name);
                 },
                 error: function(err) { alert("Could not parse file: " + err.message); }
             });
@@ -3773,6 +4392,28 @@ var cellbrowser = function() {
         return (v === "on" || v === "true" || v === "1" || v === "yes");
     }
 
+    function cbPropCmpEnabled() {
+        /* Are the Proportion plot and Compare datasets tools turned on for this
+         * site? Gated behind the "showPropCompare" flag in cb.conf, like
+         * showDiffExp above, and off by default so they stay hidden on installs
+         * like cells.ucsc.edu until they are released. Also off if cbStats.js or
+         * cbCompare.js were not loaded, e.g. an index.html written before they existed. */
+        if (gClientConf === null)
+            return false;
+        if (typeof cbStats === "undefined" || typeof cbCompare === "undefined")
+            return false;
+        var v = (gClientConf["showPropCompare"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
+    function deAvailable() {
+        /* DE is on for this site and the open dataset has a gene matrix. ATAC
+         * datasets index peaks, not genes, and the server refuses them. */
+        if (!cbDeEnabled())
+            return false;
+        return !(db && db.conf && db.isAtacMode());
+    }
+
     function cbApiUrl(path) {
         /* build a full URL to an auth/annotation API endpoint */
         var base = (window.cbAnnotApiBase || "");
@@ -3815,6 +4456,8 @@ var cellbrowser = function() {
         }).done(function(data) {
             gCbUser = (data && data.loggedIn) ? data : false;
             refreshAuthUi();
+            if (gCbUser)
+                onUserSignedIn();
             if (onDone) onDone(gCbUser);
         }).fail(function() {
             // No auth backend reachable (e.g. static-only deployment) — treat as logged out.
@@ -4193,6 +4836,7 @@ var cellbrowser = function() {
             function(resp) {
                 gCbUser = { loggedIn: true, email: resp.email, display_name: resp.display_name };
                 refreshAuthUi();
+                onUserSignedIn();
                 $("#tpDialog").dialog("close");
             },
             function(msg, status) {
@@ -4239,20 +4883,22 @@ var cellbrowser = function() {
         });
     }
 
-    function importAnnotationsFromParsed(rows) {
+    function parseAnnotationFile(rows) {
+        /* parse the rows of an annotation file (see onExportAnnotationsClick) into a list of fields
+         * {label, arr, valCounts}. Returns {error: message} or {fields: list} */
         if (rows.length < 2)
-            return "File has no data rows.";
+            return {error: "File has no data rows."};
         var header = rows[0];
         if (header[0] !== "cell_index")
-            return "First column must be 'cell_index'. Got: '" + header[0] + "'";
+            return {error: "First column must be 'cell_index'. Got: '" + header[0] + "'"};
         var fieldLabels = header.slice(1);
         if (fieldLabels.length === 0)
-            return "File must have at least one annotation column after 'cell_index'.";
+            return {error: "File must have at least one annotation column after 'cell_index'."};
 
         var cellCount = db.conf.sampleCount;
-
+        var fields = [];
         for (var col = 0; col < fieldLabels.length; col++) {
-            var label = fieldLabels[col];
+            var label = fieldLabels[col].trim() || ("Imported field " + (col+1));
             var arr = new Array(cellCount).fill(0);
             var valIndex = {"No annotation": 0};
             var valCounts = [["No annotation", 0]];
@@ -4273,30 +4919,126 @@ var cellbrowser = function() {
             // tally counts
             for (var i = 0; i < arr.length; i++)
                 valCounts[arr[i]][1]++;
+            fields.push({label: label, arr: arr, valCounts: valCounts});
+        }
+        return {fields: fields};
+    }
 
-            // remove existing field with same label (if any), then add new one
-            db.conf.metaFields = db.getMetaFields().filter(function(f) {
-                return !(f.isCustom && f.label === label);
-            });
+    function uniqueCustomFieldLabel(label, takenLabels) {
+        /* return label + " (imported)", or " (imported 2)" etc, a name that no custom field has yet */
+        var newLabel = label + " (imported)";
+        var n = 2;
+        while (findCustomFieldByLabel(newLabel) || takenLabels.indexOf(newLabel)!==-1)
+            newLabel = label + " (imported " + (n++) + ")";
+        return newLabel;
+    }
 
-            var fieldName = generateCustomFieldName();
+    function addImportedFields(fields) {
+        /* add parsed fields, each {label, arr, valCounts, replace}. replace=true: a custom field
+         * with the same label is removed first. Returns the name of the first new field. */
+        var firstName = null;
+        for (var k = 0; k < fields.length; k++) {
+            var f = fields[k];
+            if (f.replace) {
+                db.conf.metaFields = db.getMetaFields().filter(function(mf) {
+                    return !(mf.isCustom && mf.label === f.label);
+                });
+            }
             var metaInfo = {
-                name: fieldName,
-                label: label,
+                name: generateCustomFieldName(),
+                label: f.label,
                 type: "enum",
-                arr: arr,
-                ui: {shortLabels: valCounts.map(function(v) { return v[0]; })},
-                valCounts: valCounts
+                arr: f.arr,
+                ui: {shortLabels: f.valCounts.map(function(v) { return v[0]; })},
+                valCounts: f.valCounts
             };
             db.addCustomMetaField(metaInfo);
+            if (firstName===null)
+                firstName = metaInfo.name;
         }
-
         saveCustomFieldsToStorage();
         rebuildMetaPanel();
         activateTab("meta");
-        var firstField = getCustomFields()[0];
-        if (firstField) colorByMetaField(firstField.name);
-        return null;
+        if (firstName!==null)
+            colorByMetaField(firstName);
+        return firstName;
+    }
+
+    function showImportChoiceDialog(fields, fileName) {
+        /* let the user choose which fields of an annotation file to import. A field with the name
+         * of an existing custom field is imported as a new field by default, or replaces it
+         * only if the user chooses that. Without name clashes, everything is imported directly. */
+        var clashCount = 0;
+        for (var i = 0; i < fields.length; i++)
+            if (findCustomFieldByLabel(fields[i].label))
+                clashCount++;
+
+        if (clashCount===0) {
+            addImportedFields(fields);
+            buildAnnotMgrTable(); // the manager dialog is still open
+            return;
+        }
+
+        var htmls = [];
+        htmls.push("<p>The file <b>"+htmlEscape(fileName)+"</b> has "+fields.length+" annotation field"+
+            (fields.length===1 ? "" : "s")+". "+clashCount+" of them ha"+(clashCount===1 ? "s" : "ve")+
+            " the same name as one of your custom annotation fields. Choose which fields to import and what to do "+
+            "with the ones that you already have:</p>");
+        htmls.push('<table style="width:100%;border-collapse:collapse">');
+        htmls.push('<tr><th style="text-align:left;padding:4px">Import</th><th style="text-align:left;padding:4px">Field in the file</th>'+
+            '<th style="text-align:left;padding:4px">Values</th><th style="text-align:left;padding:4px">Action</th></tr>');
+        var taken = [];
+        for (var i = 0; i < fields.length; i++) {
+            var f = fields[i];
+            var valCount = f.valCounts.length - 1; // without "No annotation"
+            htmls.push('<tr style="border-top:1px solid #ddd">');
+            htmls.push('<td style="padding:4px"><input type="checkbox" class="tpImportCheck" data-idx="'+i+'" checked></td>');
+            htmls.push('<td style="padding:4px">'+htmlEscape(f.label)+'</td>');
+            htmls.push('<td style="padding:4px;color:#888">'+valCount+' value'+(valCount===1 ? '' : 's')+'</td>');
+            htmls.push('<td style="padding:4px">');
+            if (findCustomFieldByLabel(f.label)) {
+                var newLabel = uniqueCustomFieldLabel(f.label, taken);
+                taken.push(newLabel);
+                htmls.push('<select class="tpImportAction" data-idx="'+i+'" data-new-label="'+htmlEscape(newLabel)+'">');
+                htmls.push('<option value="new" selected>Import as new field: '+htmlEscape(newLabel)+'</option>');
+                htmls.push('<option value="replace">Replace my field '+htmlEscape(f.label)+'</option>');
+                htmls.push('</select>');
+            } else
+                htmls.push('New field');
+            htmls.push('</td></tr>');
+        }
+        htmls.push('</table>');
+
+        var buttons = [
+            {text: "Cancel", click: function() {
+                $(this).dialog("close");
+                onCustomAnnotationsManagerClick();
+            }},
+            {text: "Import", click: function() {
+                var toAdd = [];
+                $('.tpImportCheck').each(function() {
+                    if (!this.checked)
+                        return;
+                    var idx = parseInt(this.getAttribute("data-idx"));
+                    var f = fields[idx];
+                    var actEl = $('.tpImportAction[data-idx="'+idx+'"]');
+                    var label = f.label;
+                    var replace = false;
+                    if (actEl.length!==0) {
+                        if (actEl.val()==="replace")
+                            replace = true;
+                        else
+                            label = actEl.attr("data-new-label");
+                    }
+                    toAdd.push({label: label, arr: f.arr, valCounts: f.valCounts, replace: replace});
+                });
+                $(this).dialog("close");
+                if (toAdd.length!==0)
+                    addImportedFields(toAdd);
+                onCustomAnnotationsManagerClick();
+            }}
+        ];
+        showDialogBox(htmls, "Import custom annotations", {width: 700, height: 400, buttons: buttons});
     }
 
     function onRenameClustersClick() {
@@ -4601,6 +5343,8 @@ var cellbrowser = function() {
          htmls.push('<li><a id="tpSelectNone" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Select none</span><span class="dropmenu-item-content">s n</span></a></li>');
          htmls.push('<li><a id="tpSelectInvert" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Invert selection</span><span class="dropmenu-item-content">s i</span></a></li>');
          htmls.push('<li><a id="tpSelectName" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Name selection...</span><span class="dropmenu-item-content">s s</span></a></li>');
+         // removed 2026-12: the custom annotations dialog is under Tools only
+         //htmls.push('<li><a id="tpEditCustomAnnotsMgr" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Manage Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
          htmls.push('<li><a id="tpExportIds" href="#">Export selected...</a></li>');
          htmls.push('<li><a id="tpSelectComplex" href="#" class="dropmenu-item"><span class="dropmenu-item-label">Find cells...</span><span class="dropmenu-item-content">f c</span></a></li>');
          //htmls.push('<li><a id="tpMark" href="#"><span class="dropmenu-item-label">Mark selected</span><span class="dropmenu-item-content">h m</span></a></li>');
@@ -4634,7 +5378,11 @@ var cellbrowser = function() {
          htmls.push('<a href="#" class="dropdown-toggle" data-toggle="dropdown" data-submenu role="button" aria-haspopup="true" aria-expanded="false">Tools</a>');
          htmls.push('<ul class="dropdown-menu">');
          //htmls.push('<li><a href="#" id="tpRenameClusters">Rename clusters...<span class="dropmenu-item-content"></span></a></li>');
-         htmls.push('<li><a href="#" id="tpCustomAnnotsMgr" class="dropmenu-item"><span class="dropmenu-item-label">Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
+         htmls.push('<li><a href="#" id="tpCustomAnnotsMgr" class="dropmenu-item"><span class="dropmenu-item-label">Manage Custom Annotations...</span><span class="dropmenu-item-content">c a</span></a></li>');
+         if (cbPropCmpEnabled()) {
+             htmls.push('<li><a href="#" id="tpPropMenu" class="dropmenu-item"><span class="dropmenu-item-label">Proportion plot...</span><span class="dropmenu-item-content"></span></a></li>');
+             htmls.push('<li><a href="#" id="tpCmpMenu" class="dropmenu-item"><span class="dropmenu-item-label">Compare cell types with another dataset...</span><span class="dropmenu-item-content"></span></a></li>');
+         }
          if (cbDeEnabled())
              htmls.push('<li><a href="#" id="tpDeMenu" class="dropmenu-item"><span class="dropmenu-item-label" style="font-weight:600">Differential expression&hellip;</span><span class="dropmenu-item-content"><span style="font-size:9px;font-weight:600;letter-spacing:0.08em;color:#337ab7;border:1px solid #cfe0f0;border-radius:3px;padding:1px 4px">NEW</span></span></a></li>');
          //htmls.push('<li><a href="#" id="tpCluster">Run clustering...<span class="dropmenu-item-content"></span></a></li>');
@@ -4720,6 +5468,9 @@ var cellbrowser = function() {
 
        $('#tpRenameClusters').click( onRenameClustersClick );
        $('#tpCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
+       $('#tpPropMenu').click( function(ev) { ev.preventDefault(); openPropView(); } );
+       $('#tpCmpMenu').click( function(ev) { ev.preventDefault(); openComparePicker(); } );
+       //$('#tpEditCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
        $('#tpDeMenu').click( function(ev) { ev.preventDefault(); deOpen(); } );
        $('#tpSetBackground').click( onBackgroudSetClick );
        $('#tpResetBackground').click( onBackgroudResetClick );
@@ -4772,6 +5523,7 @@ var cellbrowser = function() {
        //}
 
        $("#tpToolBar").css("width", rendererWidth+"px");
+       fitToolBar();
 
        $("#tpToolBar").css("height", toolBarHeight+"px");
        $("#tpLeftSidebar").css("height", (window.innerHeight - menuBarHeight)+"px");
@@ -4801,8 +5553,12 @@ var cellbrowser = function() {
         /* update progress bars. The DOM elements of these were added in maxPlot (not optimal?)  */
         if(DEBUG) console.log(ev);
         if (ev.text!==undefined) {
-            // image loaders just show a little watermark
-            renderer.setWatermark(ev.text);
+            // image loaders just show a little watermark. When done (empty text), put back the
+            // split screen panel title that the loading message replaced, if there is one
+            if (ev.text==="" && renderer.isSplit() && gLegend && gLegend.type)
+                buildWatermark(renderer);
+            else
+                renderer.setWatermark(ev.text);
             return;
         }
 
@@ -4864,11 +5620,23 @@ var cellbrowser = function() {
         return fieldName;
     }
 
+    function layoutShowsLabels(coordIdx) {
+        /* a layout's own showLabels setting wins over the dataset-wide one. Labels are on if neither is set. */
+        var coordInfo = db.conf.coords[coordIdx];
+        if (coordInfo && coordInfo.showLabels!==undefined)
+            return coordInfo.showLabels;
+        return db.conf.showLabels!==false;
+    }
+
     function getActiveLabelField() {
         /* return default label field or from URL */
         let fieldName = getVar("label");
+        if (fieldName!==undefined && !db.findMetaInfo(fieldName))
+            fieldName = undefined; // a field that this dataset does not have: use the default
         //if (fieldName===undefined)
             //fieldName = renderer.getLabelField();
+        if (fieldName===undefined && !layoutShowsLabels(parseInt(getVar("layout", "0"))))
+            fieldName = null;
         if (fieldName===undefined)
             fieldName = db.conf.labelField;
         if (fieldName===undefined)
@@ -5168,7 +5936,7 @@ var cellbrowser = function() {
         if (gViolinWorker !== null) {
             postToWorker();
         } else {
-            fetch(getViolinWorkerUrl())
+            cbUtil.fetch(getViolinWorkerUrl())
                 .then(function(r) { return r.blob(); })
                 .then(function(blob) {
                     gViolinWorker = new Worker(URL.createObjectURL(blob));
@@ -5730,7 +6498,18 @@ var cellbrowser = function() {
 
        if (ignoreUrl!==true) {
            // allow to override coloring by URL args
-           if (getVar("gene")!==undefined) {
+           if (getVar("gene")!==undefined && db.isAtacMode()) {
+               // ATAC datasets have no values per gene, only per peak. Do what typing the gene into the
+               // search box does: list the peaks around the gene and keep the default coloring
+               if (!db.geneToTss)
+                   db.indexGenesAtac();
+               let geneId = db.mustFindOneGeneExact(getVar("gene"));
+               if (geneId!==null && geneId in db.geneToTss)
+                   updatePeakListWithGene(geneId);
+               changeUrl({"gene":null});
+               activateTab("gene");
+           }
+           else if (getVar("gene")!==undefined) {
                colorType = "gene";
                colorBy = getVar("gene");
                activateTab("gene");
@@ -5912,8 +6691,10 @@ var cellbrowser = function() {
            if (loadsDone===2) {
                buildLegendBar();
 
-               if (db.conf.labelField)
-                   setLabelField(getActiveLabelField());
+               // the label field comes from the URL (label=) or from the dataset's labelField
+               let startLabelField = getActiveLabelField();
+               if (startLabelField && db.findMetaInfo(startLabelField))
+                   setLabelField(startLabelField);
 
                if (forcePalName!==null) {
                    legendChangePaletteAndRebuild(forcePalName);
@@ -6020,11 +6801,16 @@ var cellbrowser = function() {
        renderer.initPlot(rendConf);
        renderer.clear(); // remove stale image from previous dataset while new one loads
 
-       if (db.conf.showLabels===false || db.conf.labelField===undefined || db.conf.labelField===null) {
+       renderer.labelsHiddenByLayout = !layoutShowsLabels(coordIdx);
+       // no labels unless the URL (label=) or the dataset's labelField sets a field, see getActiveLabelField()
+       let urlLabelField = getActiveLabelField();
+       if (urlLabelField===null || !db.findMetaInfo(urlLabelField)) {
            renderer.setLabelField(null);
         }
 
        buildLeftSidebar();
+       // the menu bar is built once per page; show its DE item per dataset
+       $('#tpDeMenu').parent().toggle(deAvailable());
        buildToolBar(db.conf.coords, db.conf, metaBarWidth+metaBarMargin, menuBarHeight);
        buildSelectActions();
 
@@ -6063,7 +6849,7 @@ var cellbrowser = function() {
        // pre-load the dataset description file, as the users will often go directly to the info dialog
        // and the following pre-loads risk blocking this load.
        var jsonUrl = cbUtil.dataUrl([db.conf.name, "desc.json"]) +"?"+db.conf.md5;
-       fetch(jsonUrl);
+       cbUtil.fetch(jsonUrl).catch(function() {}); // only a preload, a bad reply already shows its error
 
        if (db.conf.sampleCount < 50000) {
            if (db.conf.quickGenes && db.conf.display !== "heatmap")
@@ -6742,6 +7528,7 @@ var cellbrowser = function() {
         // XX TODO: How find all the elements with this ID?
         var saneId = onlyAlphaNum(locusId)
         $('#tpGeneBarCell_'+saneId).addClass("tpGeneBarCellSelected");
+        $(event.target).addClass("tpGeneBarCellSelected");
 
         if (db.heatmap)
             db.heatmap.highlightRow(locusLabel);
@@ -6795,8 +7582,13 @@ var cellbrowser = function() {
                     $("#tpDialog").dialog("close");
                 });
             $("#tpDialog").on("keydown", "input", function(e) {
-                if (e.which === 13)
+                if (e.which === 13) {
+                    // stop the key here: OK closes the dialog and the focus goes back to the button that
+                    // opened it (e.g. "Annotate selected"), so the same Enter would open the dialog again
+                    e.preventDefault();
+                    e.stopPropagation();
                     $("#tpDialog").closest(".ui-dialog").find(".ui-dialog-buttonpane button:contains('OK')").click();
+                }
             });
         };
         $( "#tpDialog" ).dialog(dialogOpts);
@@ -6968,11 +7760,15 @@ var cellbrowser = function() {
         return htmls;
     }
 
-    function buildGeneTable(htmls, divId, title, subtitle, geneInfos, noteStr, helpText) {
+    function buildGeneTable(htmls, divId, title, subtitle, geneInfos, noteStr, helpText, idPrefix) {
     /* create gene expression info table. if htmls is null, update DIV with divId in-place. 
      * geneInfos is array of [gene, mouseover]. gene can be geneId+"|"+symbol. 
+     * idPrefix is the prefix of the span ids, default tpGeneBarCell_. updateGeneTableColors() colors
+     * the spans with the default prefix by expression, so use another one for a table that keeps its colors.
      * You must run activateTooltip(".hasTooltip") after adding the htmls.
      * */
+        if (idPrefix===undefined)
+            idPrefix = "tpGeneBarCell_";
         var doUpdate = false;
         if (htmls===null) {
             htmls = [];
@@ -7044,7 +7840,7 @@ var cellbrowser = function() {
             var isHeatmap = db.conf.display === "heatmap";
             var titleAttr = isHeatmap ? "" : 'title="'+mouseOver+'"';
             var tooltipClass = isHeatmap ? "tpGeneBarCell" : "hasTooltip tpGeneBarCell";
-            htmls.push('<span '+titleAttr+' style="width: fit-content;" data-geneId="'+internalId+'" id="tpGeneBarCell_'+onlyAlphaNum(internalId)+'" class="'+tooltipClass+'">'+label+'</span>');
+            htmls.push('<span '+titleAttr+' style="width: fit-content;" data-geneId="'+internalId+'" id="'+idPrefix+onlyAlphaNum(internalId)+'" class="'+tooltipClass+'">'+label+'</span>');
             i++;
         }
         htmls.push("</div>"); // divId
@@ -7074,11 +7870,20 @@ var cellbrowser = function() {
     }
 
     function flattenMarkerData(rawData) {
-    /* Normalize a marker JSON file to [{cellType, tissue?, genes:[], geneMeta:{gene:{...}}}].
-     * Supports 2-level (cellType -> gene) and 3-level (tissue -> cellType -> gene) formats. */
+    /* Normalize a marker JSON file to [{cellType, tissue?, label?, synonyms?, genes:[], geneMeta:{gene:{...}}}].
+     * Supports 2-level (cellType -> gene) and 3-level (tissue -> cellType -> gene) formats.
+     * Top-level keys that start with _ are not species: the optional "_cellTypes" has
+     * {cellType: {label, synonyms}}, the long name of an abbreviated cell type and other names for it. */
         var result = [];
-        var speciesData = Object.values(rawData)[0];
+        var speciesData = null;
+        for (var key in rawData) {
+            if (key.charAt(0) !== "_") {
+                speciesData = rawData[key];
+                break;
+            }
+        }
         if (!speciesData) return result;
+        var ctInfos = rawData._cellTypes || {};
 
         // Detect depth: check if first value's first sub-value has a 'source' key (2-level)
         // or is itself a nested object (3-level: tissue -> cellType -> gene)
@@ -7101,7 +7906,39 @@ var cellbrowser = function() {
                 }
             }
         }
+        for (var item of result) {
+            var ctInfo = ctInfos[item.cellType];
+            if (ctInfo) {
+                item.label = ctInfo.label;
+                item.synonyms = ctInfo.synonyms;
+            }
+        }
         return result;
+    }
+
+    function markerCellTypeMatches(item, lq) {
+    /* true if the lowercase query lq is in the cell type name, its long label, a synonym or the tissue */
+        var names = [item.cellType, item.label, item.tissue].concat(item.synonyms || []);
+        for (var name of names)
+            if (name && name.toLowerCase().indexOf(lq) !== -1)
+                return true;
+        return false;
+    }
+
+    function markerCellTypeHtml(item) {
+    /* the cell type name for the marker lists, followed by its long label, if there is one */
+        var html = item.cellType;
+        if (item.label)
+            html += " <span class='tpMarkerCtLabel'>" + htmlEscape(item.label) + "</span>";
+        return html;
+    }
+
+    function markerCellTypeTitle(item) {
+    /* plain-text title of a cell type, for the heading above its genes */
+        var title = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        if (item.label)
+            title += " (" + item.label + ")";
+        return title;
     }
 
     function buildMarkerSection(htmls) {
@@ -7142,19 +7979,22 @@ var cellbrowser = function() {
 
     function loadMarkerIndex() {
     /* Load markers/index.json, filter by dataset species, and show the Browse button if available */
-        cbUtil.loadJson(cbUtil.dataUrl("downloads/markers/index.json"), function(indexData) {
+        // without an md5 (old index.html, or a dataRoot), use a random cache-buster
+        var buster = gMarkerMd5 || String(Date.now());
+        cbUtil.loadJson(cbUtil.dataUrl("downloads/markers/index.json")+"?"+buster, function(indexData) {
             if (!indexData) return;
 
             var dsSpecies = getDatasetSpecies();
             var hasOrganisms = db.conf.organisms && db.conf.organisms.length > 0;
 
             var filtered;
+            // species "any": a list with genes of several species, gene names are matched ignoring case
             if (dsSpecies) {
                 // Recognized species — show only matching databases
-                filtered = indexData.filter(function(d) { return d.species === dsSpecies; });
+                filtered = indexData.filter(function(d) { return d.species === dsSpecies || d.species === "any"; });
             } else if (hasOrganisms) {
-                // Organism is set but not recognized (e.g. zebrafish) — no databases available
-                filtered = [];
+                // Organism is set but not recognized (e.g. zebrafish) — only the lists for any species
+                filtered = indexData.filter(function(d) { return d.species === "any"; });
             } else {
                 // No organism info at all — show everything
                 filtered = indexData;
@@ -7171,6 +8011,16 @@ var cellbrowser = function() {
         }, true); // silent=true
     }
 
+    function markerDbFetchUrl(url) {
+    /* url is a dropdown value "downloads/markers/<file>". Return the URL to load it from, with
+     * dataRoot and the file's md5 from index.json as the cache-buster */
+        var fetchUrl = cbUtil.dataUrl(url);
+        for (var entry of gMarkerBrowseIndexData || [])
+            if ("downloads/markers/" + entry.name === url && entry.md5)
+                return fetchUrl + "?" + entry.md5;
+        return fetchUrl;
+    }
+
     function onMarkerDbChange() {
     /* Called when the user selects a marker database */
         var url = document.getElementById("tpMarkerDbSelect").value;
@@ -7184,7 +8034,7 @@ var cellbrowser = function() {
         // url is the dropdown's value, a plain "downloads/markers/<file>" key that
         // is also matched against the index in updateMarkerBrowseLinks(). Keep it
         // unprefixed and add dataRoot only here, at the fetch.
-        cbUtil.loadJson(cbUtil.dataUrl(url), function(rawData) {
+        cbUtil.loadJson(markerDbFetchUrl(url), function(rawData) {
             if (!rawData) return;
             gMarkerCellTypes = flattenMarkerData(rawData);
             addDatasetCounts(gMarkerCellTypes);
@@ -7201,8 +8051,7 @@ var cellbrowser = function() {
         }
         var lq = query.toLowerCase();
         var matches = gMarkerCellTypes.filter(function(item) {
-            return item.cellType.toLowerCase().indexOf(lq) !== -1 ||
-                (item.tissue && item.tissue.toLowerCase().indexOf(lq) !== -1);
+            return markerCellTypeMatches(item, lq);
         });
 
         var listDiv = $("#tpMarkerCellTypeList");
@@ -7214,7 +8063,7 @@ var cellbrowser = function() {
         var htmls = [];
         for (var i = 0; i < matches.length; i++) {
             var item = matches[i];
-            var label = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+            var label = (item.tissue ? item.tissue + " \u2192 " : "") + markerCellTypeHtml(item);
             var idx = gMarkerCellTypes.indexOf(item);
             var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
             htmls.push("<div class='tpMarkerCellTypeItem' data-idx='" + idx + "' " +
@@ -7232,7 +8081,7 @@ var cellbrowser = function() {
     function showMarkerGenesForCellType(item) {
     /* Show marker genes for the given cell type as clickable gene cells.
      * Filters to only genes present in the current dataset's expression matrix. */
-        var titleText = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        var titleText = markerCellTypeTitle(item);
 
         var htmls = [];
         var nTotal = 0;
@@ -7334,8 +8183,7 @@ var cellbrowser = function() {
 
         var lq = query ? query.toLowerCase() : "";
         var filtered = (lq.length >= 1) ? cellTypes.filter(function(item) {
-            return item.cellType.toLowerCase().indexOf(lq) !== -1 ||
-                   (item.tissue && item.tissue.toLowerCase().indexOf(lq) !== -1);
+            return markerCellTypeMatches(item, lq);
         }) : cellTypes;
 
         if (filtered.length === 0)
@@ -7368,7 +8216,7 @@ var cellbrowser = function() {
                     var idx = cellTypes.indexOf(item);
                     var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
                     htmls.push("<div class='tpMarkerBrowseCt' data-idx='" + idx + "'>" +
-                        item.cellType + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
+                        markerCellTypeHtml(item) + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
                 }
                 htmls.push("</details>");
             }
@@ -7378,7 +8226,7 @@ var cellbrowser = function() {
                 var idx = cellTypes.indexOf(item);
                 var dsCount = item._dsCount !== undefined ? item._dsCount : item.genes.length;
                 htmls.push("<div class='tpMarkerBrowseCt' data-idx='" + idx + "'>" +
-                    item.cellType + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
+                    markerCellTypeHtml(item) + " <span style='color:#999; font-size:10px'>(" + dsCount + ")</span></div>");
             }
         }
         return htmls.join("");
@@ -7410,9 +8258,15 @@ var cellbrowser = function() {
         showMarkerBrowseGenes(gMarkerBrowseCellTypes[gMarkerBrowseSelectedIdx]);
     }
 
+    function markerBrowseFavSrc(item) {
+        /* [database label, cell type] of a cell type in the marker browser, stored with favorite genes */
+        let dbLabel = $("#tpMarkerBrowseDbSelect option:selected").text() || "Marker gene database";
+        return [dbLabel, markerCellTypeTitle(item)];
+    }
+
     function showMarkerBrowseGenes(item) {
     /* Show marker genes for a cell type in the browse popup right panel */
-        var titleText = item.tissue ? item.tissue + " \u2192 " + item.cellType : item.cellType;
+        var titleText = markerCellTypeTitle(item);
         var htmls = [];
         var resolvedGenes = [];
         var nTotal = 0;
@@ -7451,8 +8305,32 @@ var cellbrowser = function() {
             colorAllBtn.show().off("click").on("click", (function(genes) {
                 return function() { colorByMultiGenes(genes, genes); };
             })(resolvedGenes.slice()));
+            $("#tpMarkerBrowseAddFav").text("Add to favorite genes").show().off("click").on("click", (function(genes) {
+                return function() {
+                    let added = favGenesAdd(genes, false, markerBrowseFavSrc(item));
+                    if (added===null)
+                        alert("Could not save the favorite genes: this web browser does not allow this page to store data.");
+                    else {
+                        $(this).text(added===0 ? "Already in favorites" : "Added "+added+" to favorites");
+                        $("#tpMarkerBrowseReplaceFav").text("Replace favorite genes with these");
+                    }
+                };
+            })(resolvedGenes.slice()));
+            $("#tpMarkerBrowseReplaceFav").text("Replace favorite genes with these").show().off("click").on("click", (function(genes) {
+                return function() {
+                    let count = favGenesAdd(genes, true, markerBrowseFavSrc(item));
+                    if (count===null)
+                        alert("Could not save the favorite genes: this web browser does not allow this page to store data.");
+                    else {
+                        $(this).text("Favorites replaced, "+count+" genes");
+                        $("#tpMarkerBrowseAddFav").text("Add to favorite genes");
+                    }
+                };
+            })(resolvedGenes.slice()));
         } else {
             colorAllBtn.hide();
+            $("#tpMarkerBrowseAddFav").hide();
+            $("#tpMarkerBrowseReplaceFav").hide();
         }
 
         if (htmls.length === 0) {
@@ -7500,19 +8378,30 @@ var cellbrowser = function() {
         }
         htmls.push("</select>");
         htmls.push("<div id='tpMarkerBrowseLinks' style='font-size:11px; color:#555; margin-bottom:5px; min-height:16px'></div>");
+        // the X button clears the filter, it is only shown when there is text
+        htmls.push("<div style='position:relative; margin-bottom:4px'>");
         htmls.push("<input type='text' id='tpMarkerBrowseSearch' class='form-control' " +
-            "style='font-size:12px; height:28px; margin-bottom:4px' placeholder='Filter cell types...'>");
+            "style='font-size:12px; height:28px; padding-right:26px' placeholder='Filter cell types...'>");
+        htmls.push("<button type='button' id='tpMarkerBrowseSearchClear' title='Clear the filter' aria-label='Clear the filter' " +
+            "style='display:none; position:absolute; right:3px; top:3px; width:22px; height:22px; padding:0; border:none; " +
+            "background:transparent; color:#777; font-size:18px; line-height:20px; cursor:pointer'>&times;</button>");
+        htmls.push("</div>");
         htmls.push("<div id='tpMarkerBrowseTree' style='flex:1; overflow-y:auto; border:1px solid #ddd; " +
             "border-radius:3px; padding:2px'></div>");
         htmls.push("</div>");
 
         // Right panel: gene title + color-all button + gene cells
         htmls.push("<div style='width:62%; display:flex; flex-direction:column; min-width:0'>");
-        htmls.push("<div style='display:flex; align-items:baseline; gap:8px; margin-bottom:4px'>");
+        // title on its own line, the buttons below it
+        htmls.push("<div style='display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; margin-bottom:6px'>");
         htmls.push("<div id='tpMarkerBrowseGeneTitle' style='font-size:11px; font-style:italic; color:#555; " +
-            "flex:1'>Select a cell type to view its marker genes.</div>");
+            "flex:1 1 100%'>Select a cell type to view its marker genes.</div>");
         htmls.push("<button id='tpMarkerBrowseColorAll' class='tpButton' " +
-            "style='font-size:11px; padding:1px 6px; white-space:nowrap; display:none'>Color by all</button>");
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Color by sum of all below</button>");
+        htmls.push("<button id='tpMarkerBrowseAddFav' class='tpButton' " +
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Add to favorite genes</button>");
+        htmls.push("<button id='tpMarkerBrowseReplaceFav' class='tpButton' " +
+            "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Replace favorite genes with these</button>");
         htmls.push("</div>");
         htmls.push("<div id='tpMarkerBrowseGenes'></div>");
         htmls.push("</div>");
@@ -7529,13 +8418,16 @@ var cellbrowser = function() {
             gMarkerBrowseSelectedUrl = url || null;
             gMarkerBrowseSelectedIdx = null;
             $("#tpMarkerBrowseSearch").val("");
+            $("#tpMarkerBrowseSearchClear").hide();
             $("#tpMarkerBrowseGeneTitle").text("Select a cell type to view its marker genes.");
             $("#tpMarkerBrowseGenes").empty();
             $("#tpMarkerBrowseColorAll").hide();
+            $("#tpMarkerBrowseAddFav").hide();
+            $("#tpMarkerBrowseReplaceFav").hide();
             updateMarkerBrowseLinks(url);
             if (!url) { $("#tpMarkerBrowseTree").empty(); return; }
             $("#tpMarkerBrowseTree").html("<div style='font-style:italic; font-size:11px; padding:4px'>Loading...</div>");
-            cbUtil.loadJson(cbUtil.dataUrl(url), function(rawData) {
+            cbUtil.loadJson(markerDbFetchUrl(url), function(rawData) {
                 if (!rawData) return;
                 gMarkerBrowseCellTypes = flattenMarkerData(rawData);
                 // Render immediately with fallback (total-gene) counts so the dialog is interactive.
@@ -7553,7 +8445,15 @@ var cellbrowser = function() {
         $("#tpMarkerBrowseSearch").on("input", function() {
             clearTimeout(browseSearchTimer);
             var q = $(this).val();
+            $("#tpMarkerBrowseSearchClear").toggle(q !== "");
             browseSearchTimer = setTimeout(function() { updateMarkerBrowseTree(q); }, 200);
+        });
+        $("#tpMarkerBrowseSearchClear").click(function() {
+            clearTimeout(browseSearchTimer);
+            $("#tpMarkerBrowseSearch").val("").focus();
+            $(this).hide();
+            updateMarkerBrowseTree("");
+            restoreMarkerBrowseSelection(); // keep the selected cell type highlighted and in view
         });
 
         // Restore previous browse state; fall back to mirroring the main panel on first open
@@ -7693,13 +8593,11 @@ var cellbrowser = function() {
             return null;
         }
 
-        var metaCounts = metaInfo.valCounts; // array of [count, value]
-
         // we are going to sort this list later, so we need to keep track of what the original
         // index in the list was, as every meta data value is stored by its index, not
-        // its label. Simply append the index as [2] of the metaCounts array.
-        for (var valIdx=0; valIdx < metaCounts.length; valIdx++)
-            metaCounts[valIdx].push(valIdx);
+        // its label: [2] is the original index. Sort a copy: metaInfo.valCounts must stay in
+        // the original order, as findMetaValIndex() and the Find cells dialog look values up by index
+        var metaCounts = metaInfo.valCounts.map(function(vc, valIdx) { return [vc[0], vc[1], valIdx]; });
 
         var oldSortBy = getFromUrl("SORT");
         // URL overrides default value
@@ -7996,6 +8894,18 @@ var cellbrowser = function() {
         var newRadius = db.conf.coords[coordIdx].radius;
         var colorOnMetaField = db.conf.coords[coordIdx].colorOnMeta;
         rend.background = null; // remove the background image
+        rend.shareBackground = false; // split screen: the other panel no longer shows our layout
+
+        // layouts can turn labels off, e.g. on a spatial slide where cluster labels pile up in the middle
+        var labelsWereHidden = (rend.labelsHiddenByLayout===true);
+        rend.labelsHiddenByLayout = !layoutShowsLabels(coordIdx);
+        if (rend.labelsHiddenByLayout) {
+            labelFieldName = null;
+            if (targetRenderer)
+                targetLabelField = null;
+        }
+        else if (labelsWereHidden && labelFieldName===null && !targetRenderer)
+            labelFieldName = db.conf.labelField || null; // coming back from a layout without labels
 
         db.loadCoords(coordIdx,
                 function(coords, info, clusterMids) {
@@ -8168,6 +9078,7 @@ var cellbrowser = function() {
                 showCollectionDialog(datasetName);
             return;
         }
+        recentDatasetsAdd(db.name, db.conf.shortLabel);
 
         // Create renderer on first dataset load now that sampleCount is known.
         // Done here (after the collection early-return) so we never create the renderer
@@ -8253,6 +9164,9 @@ var cellbrowser = function() {
             else
                 syncCustomFieldsFromServer();
         }
+        // a comparison that was still running when this page was last closed
+        if (cbDeEnabled() && !getVar("deShare"))
+            deResumePending();
 
         cartLoad(db);
         if (getVar("exprGene")) {
@@ -8272,12 +9186,12 @@ var cellbrowser = function() {
             }
             cartSave(db); // = set the current URL from local storage settings
 
-            // start the tutorial after a while
+            // start the tutorial after a while, unless the URL opens a dialog
             var introShownBefore = localStorage.getItem("introShown");
-            if (introShownBefore===undefined || introShownBefore===null)
+            if ((introShownBefore===undefined || introShownBefore===null) && !urlViewAnyInUrl())
                setTimeout(function(){ showIntro(true); }, 3000); // shown after 5 secs
         }
-
+        urlViewOpenFromUrl();
     }
 
     function loadDataset(datasetName, resetVars, md5) {
@@ -8401,7 +9315,13 @@ var cellbrowser = function() {
         if (doLabels)
             entries.push( ["tpMetaVal_none", "No label"] );
 
-        for (var i = 1; i < metaFieldInfo.length; i++) { // starts at 1, skip ID field
+        // skip the cell ID field. It is the first field, but custom annotation fields are added before it.
+        var idFieldIdx = 0;
+        while (idFieldIdx < metaFieldInfo.length-1 && metaFieldInfo[idFieldIdx].isCustom)
+            idFieldIdx++;
+        for (var i = 0; i < metaFieldInfo.length; i++) {
+            if (i===idFieldIdx)
+                continue;
             var field = metaFieldInfo[i];
             var fieldName = field.label;
             var isNumeric = (field.type==="int" || field.type==="float");
@@ -8939,9 +9859,12 @@ var cellbrowser = function() {
         return url;
     }
 
-    function makeHubUrl(geneSym) {
-        /* return URL of the hub.txt file, possibly jumping to a given gene  */
-            var hubUrl = db.conf.hubUrl;
+    function makeHubUrl(geneSym, hubConf) {
+        /* return URL of the hub.txt file, possibly jumping to a given gene. hubConf is an object with
+         * hubUrl, ucscDb and name (the dataset name), the default is the currently loaded dataset. */
+            if (!hubConf)
+                hubConf = loadedHubConf();
+            var hubUrl = hubConf.hubUrl;
 
             if (hubUrl===undefined)
                 return null;
@@ -8950,7 +9873,7 @@ var cellbrowser = function() {
             if (hubUrl && hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
                 return hubUrl;
 
-            var ucscDb = db.conf.ucscDb;
+            var ucscDb = hubConf.ucscDb;
             if (ucscDb===undefined) {
                 alert("Internal error: ucscDb is not defined in cellbrowser.conf. Example values: hg19, hg38, mm10, etc. You have to set this variable to make track hubs work.");
                 return "";
@@ -8969,14 +9892,26 @@ var cellbrowser = function() {
                     // qualified, and it has to point at the data tree (which
                     // cb.conf dataRoot may put on another host) rather than at
                     // whatever directory served this page.
-                    hubUrl = cbUtil.absDataUrl([db.name, hubUrl]);
+                    hubUrl = cbUtil.absDataUrl([hubConf.name, hubUrl]);
                 }
                 // URL is an absolute link to a hub.txt URL
                 fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?hubUrl="+hubUrl+"&genome="+ucscDb;
             }
 
-            if (geneSym && !geneSym.startsWith("atac-"))
-                fullUrl += "&position="+geneSym+"&singleSearch=knownCanonical";
+            if (geneSym && !geneSym.startsWith("atac-")) {
+                // ATAC peaks are "chr8|71497881|71498280", several joined with "+". The Genome Browser
+                // can't search for these, so show one range around all peaks on the first peak's chromosome.
+                var peaks = geneSym.split("+").map(function(p) { return p.split("|"); });
+                var isPeaks = peaks.every(function(p) { return p.length===3 && /^\d+$/.test(p[1]) && /^\d+$/.test(p[2]); });
+                if (isPeaks) {
+                    var chrom = peaks[0][0];
+                    var onChrom = peaks.filter(function(p) { return p[0]===chrom; });
+                    var start = Math.min.apply(null, onChrom.map(function(p) { return parseInt(p[1]); }));
+                    var end = Math.max.apply(null, onChrom.map(function(p) { return parseInt(p[2]); }));
+                    fullUrl += "&position="+chrom+":"+(start+1)+"-"+end; // peaks are 0-based, positions 1-based
+                } else
+                    fullUrl += "&position="+geneSym+"&singleSearch=knownCanonical";
+            }
 
             return fullUrl;
     }
@@ -8989,6 +9924,287 @@ var cellbrowser = function() {
 
         var fullUrl = makeHubUrl(actSym);
         db.gbWin = window.open(fullUrl, 'gbTab');
+        return false;
+    }
+
+    // ---- track hub links: UCSC Genome Browser and IGV Desktop ----
+
+    function loadedHubConf() {
+        /* return hubUrl, ucscDb and dataset name of the currently loaded dataset */
+        return {hubUrl:db.conf.hubUrl, ucscDb:db.conf.ucscDb, name:db.name};
+    }
+
+    function hubTxtUrl(hubConf) {
+        /* return the absolute URL of the hub.txt file, or null if hubUrl is not a hub.txt URL
+         * but a track name or a UCSC session link */
+        var hubUrl = hubConf.hubUrl;
+        if (!hubUrl || hubUrl.indexOf("/")===-1 || hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
+            return null;
+        if (hubUrl.startsWith("http"))
+            return hubUrl;
+        return cbUtil.absDataUrl([hubConf.name, hubUrl]);
+    }
+
+    function igvLinkAttrs(hubConf) {
+        /* return the data- attributes that the IGV click handler needs */
+        return "data-hub='"+encodeURIComponent(hubTxtUrl(hubConf))+"' data-db='"+encodeURIComponent(hubConf.ucscDb)+"'";
+    }
+
+    function htmlAddHubLinks(htmls, desc, dsName) {
+        /* add links to the dataset's track hub on the UCSC Genome Browser and IGV Desktop to the dataset
+         * info pane. hubUrl and ucscDb come from the dataset's desc.json, copied there by cbBuild from
+         * cellbrowser.conf */
+        var hubConf = {hubUrl:desc.hubUrl, ucscDb:desc.ucscDb, name:dsName};
+        if (!hubConf.hubUrl && db && db.name===dsName && db.conf.hubUrl) // desc.json from an older cbBuild
+            hubConf = loadedHubConf();
+        if (!hubConf.hubUrl || !hubConf.ucscDb)
+            return;
+
+        htmls.push("<b>Genome browser tracks: </b>");
+        htmls.push("<a target=_blank href='"+makeHubUrl(null, hubConf)+"'>Open on UCSC Genome Browser</a>");
+        if (hubTxtUrl(hubConf)!==null) {
+            htmls.push(" | <a href='#' class='tpIgvLink' "+igvLinkAttrs(hubConf)+
+                " title='Load the bigWig/bigBed files of this dataset into IGV Desktop on your computer'>Open in IGV</a>");
+            htmls.push(" <span class='tpIgvNote' style='color:#666'>(IGV Desktop must be running)</span>");
+        }
+        htmls.push("<br>");
+    }
+
+    // track types in a trackDb that IGV Desktop can load from a URL
+    var cIgvTypes = ["bigWig", "bigBed", "bigNarrowPeak", "bigGenePred", "bigPsl", "bigBarChart", "bigLolly",
+        "bam", "vcfTabix"];
+
+    function parseRaStanzas(text) {
+        /* parse a UCSC .ra file (hub.txt, genomes.txt, trackDb.txt) into a list of objects, one per stanza */
+        var stanzas = [];
+        var cur = null;
+        var lines = text.split(/\r?\n/);
+        for (var i=0; i<lines.length; i++) {
+            var line = lines[i].trim();
+            // a line can be continued with a backslash at the end
+            while (line.endsWith("\\") && i+1<lines.length) {
+                line = line.slice(0,-1) + " " + lines[++i].trim();
+            }
+            if (line==="") {
+                cur = null;
+                continue;
+            }
+            if (line.startsWith("#"))
+                continue;
+            var spcPos = line.search(/\s/);
+            var key = (spcPos===-1 ? line : line.slice(0, spcPos));
+            var val = (spcPos===-1 ? "" : line.slice(spcPos).trim());
+            if (cur===null) {
+                cur = {};
+                stanzas.push(cur);
+            }
+            cur[key] = val;
+        }
+        return stanzas;
+    }
+
+    async function fetchText(url) {
+        /* return the text of a URL, throw an Error on HTTP errors */
+        var resp = await cbUtil.fetch(url);
+        if (!resp.ok)
+            throw new Error("Could not load "+url+" (HTTP status "+resp.status+")");
+        return await resp.text();
+    }
+
+    async function trackDbIgvTracks(url, baseUrl, tracks, depth) {
+        /* parse a trackDb file, follow its 'include' lines, append the IGV-loadable tracks to tracks.
+         * The include lines are found in the raw text, they can be anywhere in the file. An include path is
+         * relative to the file with the include line, but like on the UCSC Genome Browser, a bigDataUrl is
+         * always relative to the top trackDb file (or hub.txt), baseUrl. */
+        if (depth > 5)
+            return;
+        var text = await fetchText(url);
+        var includes = text.match(/^\s*include\s+\S+/gm) || [];
+        addIgvTracks(parseRaStanzas(text), baseUrl, tracks);
+        for (var inc of includes)
+            await trackDbIgvTracks(new URL(inc.trim().split(/\s+/)[1], url).href, baseUrl, tracks, depth+1);
+    }
+
+    function addIgvTracks(stanzas, baseUrl, tracks) {
+        /* append {url, name} for all stanzas with a bigDataUrl of a type IGV can load to tracks.
+         * Subtracks that are off by default ('parent x off') are skipped, like on the UCSC Genome Browser */
+        for (var st of stanzas) {
+            if (!st.track || !st.bigDataUrl || !st.type)
+                continue;
+            var type = st.type.split(/\s+/)[0];
+            if (cIgvTypes.indexOf(type)===-1)
+                continue;
+            if (st.parent && st.parent.split(/\s+/)[1]==="off")
+                continue;
+            var name = (st.shortLabel || st.track).replace(/,/g, " ");
+            tracks.push({url:new URL(st.bigDataUrl, baseUrl).href, name:name});
+        }
+    }
+
+    async function hubIgvTracks(hubUrl, ucscDb) {
+        /* return a list of {url, name} of the files in a track hub that IGV can load, for the assembly ucscDb.
+         * Handles single-file hubs ('useOneFile on') and hubs with genomes.txt and trackDb files. */
+        var hubText = await fetchText(hubUrl);
+        var stanzas = parseRaStanzas(hubText);
+        var tracks = [];
+        var hubStanza = stanzas[0] || {};
+
+        if (hubStanza.useOneFile==="on") {
+            // after a 'genome' stanza, all tracks belong to that genome
+            var curGenome = null;
+            var genomeStanzas = [];
+            for (var st of stanzas.slice(1)) {
+                if (st.genome)
+                    curGenome = st.genome;
+                else if (curGenome===ucscDb)
+                    genomeStanzas.push(st);
+            }
+            addIgvTracks(genomeStanzas, hubUrl, tracks);
+            var includes = hubText.match(/^\s*include\s+\S+/gm) || [];
+            for (var inc of includes)
+                await trackDbIgvTracks(new URL(inc.trim().split(/\s+/)[1], hubUrl).href, hubUrl, tracks, 1);
+            return tracks;
+        }
+
+        if (!hubStanza.genomesFile)
+            throw new Error("The hub.txt file "+hubUrl+" has no genomesFile line and is not a useOneFile hub.");
+        var genomesUrl = new URL(hubStanza.genomesFile, hubUrl).href;
+        var genomes = parseRaStanzas(await fetchText(genomesUrl));
+        for (var gSt of genomes) {
+            if (gSt.genome===ucscDb && gSt.trackDb) {
+                var trackDbUrl = new URL(gSt.trackDb, genomesUrl).href;
+                await trackDbIgvTracks(trackDbUrl, trackDbUrl, tracks, 0);
+            }
+        }
+        return tracks;
+    }
+
+    var cIgvPort = "http://localhost:60151";
+
+    async function igvIsRunning() {
+        /* return true if IGV Desktop answers on its batch port. The response is opaque (no-cors), but the
+         * fetch only fails if nothing listens on the port, or if the browser blocks the request (Safari, or
+         * Chrome 142+ when the user denies 'local network access'). The timeout is long, as Chrome holds the
+         * request while its permission prompt is open. A port without a listener fails right away. */
+        var ctrl = new AbortController();
+        var timer = setTimeout(function() { ctrl.abort(); }, 30000);
+        try {
+            await fetch(cIgvPort+"/echo", {mode:"no-cors", signal:ctrl.signal});
+            return true;
+        } catch (e) {
+            return false;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function igvSendTracks(tracks, ucscDb) {
+        /* send track URLs to a running IGV Desktop with its batch port 'load' command, in chunks so the
+         * URL does not get too long. The genome is only sent with the first chunk, so IGV switches to it once. */
+        var chunkSize = 20;
+        for (var i=0; i<tracks.length; i+=chunkSize) {
+            var chunk = tracks.slice(i, i+chunkSize);
+            var url = cIgvPort+"/load?merge=true"+
+                "&file="+encodeURIComponent(chunk.map(function(t) {return t.url;}).join(","))+
+                "&name="+encodeURIComponent(chunk.map(function(t) {return t.name;}).join(","));
+            if (i===0)
+                url += "&genome="+encodeURIComponent(ucscDb);
+            await fetch(url, {mode:"no-cors"});
+        }
+    }
+
+    function igvEsc(s) {
+        /* escape a string for HTML */
+        return String(s).replace(/[&<>"']/g, function(c) {
+            return {"&":"&amp;", "<":"&lt;", ">":"&gt;", "\"":"&quot;", "'":"&#39;"}[c]; });
+    }
+
+    function igvShowHelpDialog(tracks, ucscDb, retryFunc, errMsg) {
+        /* explain how to start IGV Desktop, with the list of URLs for loading the files by hand. Uses its
+         * own dialog element: showDialogBox() would replace the dataset dialog that may be open below. */
+        $("#tpIgvDialog").remove();
+        var htmls = [];
+        htmls.push("<div id='tpIgvDialog' title='Open in IGV Desktop'>");
+        if (errMsg) {
+            htmls.push("<p><b>Error:</b> "+igvEsc(errMsg)+"</p>");
+        } else {
+            htmls.push("<p>IGV Desktop is not running on this computer, or this web browser cannot connect to it.</p>");
+            htmls.push("<ol>");
+            htmls.push("<li>Start IGV Desktop. If you do not have it yet, download it from ");
+            htmls.push("<a target=_blank href='https://igv.org/download/'>igv.org/download</a>.</li>");
+            htmls.push("<li>In IGV, check that <i>View &gt; Preferences &gt; Advanced &gt; Enable port</i> is on, with port 60151 (this is the default).</li>");
+            htmls.push("<li>Click <i>Try again</i> below. If your web browser asks whether this page may access other apps and devices on your computer or local network, allow it.</li>");
+            htmls.push("</ol>");
+            htmls.push("<p>If you blocked this before: click the icon left of the address bar, open the site settings and allow <i>Local network access</i>, then reload the page.</p>");
+            htmls.push("<p>Safari does not allow web pages to connect to IGV. Use Chrome, Edge or Firefox, or load the files by hand.</p>");
+        }
+        if (tracks && tracks.length!==0) {
+            htmls.push("<p>To load the files by hand: in IGV, select the genome <b>"+igvEsc(ucscDb)+"</b>, then ");
+            htmls.push("<i>File &gt; Load from URL</i> and paste one of these URLs (you can also paste several, separated by commas):</p>");
+            var urls = tracks.map(function(t) {return t.url;}).join("\n");
+            htmls.push("<textarea readonly style='width:100%; height:150px; font-size:11px; white-space:pre'>"+
+                igvEsc(urls)+"</textarea>");
+        }
+        htmls.push("</div>");
+        $(document.body).append(htmls.join(""));
+
+        var buttons = [];
+        if (retryFunc)
+            buttons.push({text:"Try again", click:function() { $(this).dialog("close"); retryFunc(); }});
+        buttons.push({text:"Close", click:function() { $(this).dialog("close"); }});
+        $("#tpIgvDialog").dialog({modal:true, width:Math.min(700, $(window).width()-40), buttons:buttons});
+    }
+
+    async function onIgvLinkClick(ev) {
+        /* user clicked an 'Open in IGV' link or button: load the hub, send its files to IGV Desktop */
+        ev.preventDefault();
+        var el = $(ev.currentTarget);
+        var hubUrl = decodeURIComponent(el.attr("data-hub"));
+        var ucscDb = decodeURIComponent(el.attr("data-db"));
+        // the status goes into the note next to the link, if there is one, or into a dialog
+        var noteEl = el.nextAll(".tpIgvNote").first();
+        function setStatus(msg) {
+            if (noteEl.length!==0)
+                noteEl.text(msg);
+        }
+
+        var tracks = null;
+        setStatus("(loading track list...)");
+        try {
+            tracks = await hubIgvTracks(hubUrl, ucscDb);
+        } catch (e) {
+            setStatus("(IGV Desktop must be running)");
+            igvShowHelpDialog(null, ucscDb, null, "Could not read the track hub: "+e.message);
+            return false;
+        }
+        if (tracks.length===0) {
+            setStatus("(IGV Desktop must be running)");
+            igvShowHelpDialog(null, ucscDb, null, "The track hub has no files for "+ucscDb+" that IGV can load.");
+            return false;
+        }
+
+        async function sendToIgv() {
+            setStatus("(connecting to IGV...)");
+            if (!(await igvIsRunning())) {
+                setStatus("(IGV Desktop must be running)");
+                igvShowHelpDialog(tracks, ucscDb, sendToIgv);
+                return;
+            }
+            setStatus("(sending "+tracks.length+" files to IGV...)");
+            try {
+                await igvSendTracks(tracks, ucscDb);
+            } catch (e) {
+                setStatus("(IGV Desktop must be running)");
+                igvShowHelpDialog(tracks, ucscDb, sendToIgv);
+                return;
+            }
+            var doneMsg = tracks.length+" files sent to IGV, switch to the IGV window to see them.";
+            if (noteEl.length!==0)
+                setStatus("- "+doneMsg);
+            else
+                alert(doneMsg);
+        }
+        await sendToIgv();
         return false;
     }
 
@@ -9263,7 +10479,7 @@ var cellbrowser = function() {
             function gotGeneData(exprArr, decArr, locusStr, geneDesc, binInfo) {
                 /* called when the expression vector has been loaded and binning is done */
                 debug("Promise - Received expression vector, for "+locusStr+", desc: "+geneDesc);
-                exprStatusThen("progressBarExpr", "Calculating averages for "+locusStr+"...", function() {
+                exprStatusThen("gene", function() {
                     resolve(buildDotGeneData(exprArr, locusStr, geneDesc, metaArr, metaCount, cellMask));
                 }, reject);
             }
@@ -9369,7 +10585,7 @@ var cellbrowser = function() {
             let url = cbUtil.joinPaths([db.url, "exprMatrix.plot.bin"]);
 
             function onDone(comprData) {
-                exprStatusThen("progressBarExpr", "Calculating averages for "+locusStr+"...", function() {
+                exprStatusThen("gene", function() {
                     let decoded = gunzipAndConvertQuantized(comprData, metaArr.length);
                     let exprArr = decoded[0];
                     let geneDesc = decoded[1];
@@ -9619,12 +10835,24 @@ var cellbrowser = function() {
         return maxWidth;
     }
 
-    function plotDotRowLabels(htmls, minX, minY, rowDist, labels, fill, fontSize) {
-        /* plot the names of the meta values downwards on the left. The hover box is in buildExprDotplot. */
-        let x = minX;
+    var cRowHideWidth = 18; // the x in front of the row labels in the dot plot
+    var cRowGripWidth = 16; // the up-down drag arrow after the row labels, at the left edge of the plot
+
+    function plotDotRowLabels(htmls, minX, minY, rowDist, labels, fill, fontSize, plotX) {
+        /* plot the names of the meta values downwards on the left, each with an x to hide the row
+         * and an up-down arrow to drag it. plotX: left edge of the plot, the arrows end there.
+         * The hover box is in buildExprDotplot. */
+        let x = minX+cRowHideWidth;
         for (let i=0; i < labels.length; i++) {
             let label = stringEmptyLabel(labels[i]);
             let y = minY+(i*rowDist)+fontSize;
+            htmls.push("<text class='tpExprRowHide tpExprUiOnly' data-row='"+i+"' font-family='sans-serif' font-size='"+fontSize+"' fill='"+fill+"' "+
+                "alignment-baseline='bottom' text-anchor='start' x='"+minX+"' y='"+y+"' style='cursor:pointer'>ⓧ</text>");
+            // up-down arrow, flush with the left edge of the plot: the row can be dragged
+            let gx = plotX-cRowGripWidth/2, gy = y-5;
+            htmls.push("<g class='tpExprRowGrip tpExprUiOnly' data-row='"+i+"'><rect x='"+(gx-5)+"' y='"+(gy-8)+"' width='10' height='16' fill='transparent'/>"+
+                "<path d='M"+gx+","+(gy-7)+" L"+gx+","+(gy+7)+" M"+(gx-3)+","+(gy-4)+" L"+gx+","+(gy-7)+" L"+(gx+3)+","+(gy-4)+
+                " M"+(gx-3)+","+(gy+4)+" L"+gx+","+(gy+7)+" L"+(gx+3)+","+(gy+4)+"' stroke='"+fill+"' stroke-width='1.3' fill='none'/></g>");
             htmls.push("<text class='tpExprRowLabel' data-row='"+i+"' font-family='sans-serif' font-size='"+fontSize+"' fill='"+fill+"' "+
                 "alignment-baseline='bottom' text-anchor='start' x='"+x+"' y='"+y+"'>"+label+"</text>");
         }
@@ -9640,7 +10868,7 @@ var cellbrowser = function() {
             let x = minX+(i*xDist)+(fontSize);
             htmls.push("<text class='tpExprColLabel' data-gene='"+label+"' data-col='"+i+"' font-family='sans-serif' font-weight='bold' font-size='"+
                     fontSize+"' fill='"+fill+"' transform='translate("+x+", "+y+
-                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'>ⓧ&nbsp;"+label+"</text>");
+                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'><tspan class='tpExprUiOnly'>ⓧ&nbsp;</tspan>"+label+"</text>");
         }
     }
 
@@ -9718,56 +10946,235 @@ var cellbrowser = function() {
         }
     }
 
+    function geneScaleBins(dotRows, colCount, binCount) {
+        /* for every row and gene, the color bin of the average, scaled per gene from its lowest to its
+         * highest row */
+        let bins = dotRows.map(function() { return []; });
+        for (let colI=0; colI < colCount; colI++) {
+            let min = Infinity, max = -Infinity;
+            for (let row of dotRows) {
+                min = Math.min(min, row[colI][1]);
+                max = Math.max(max, row[colI][1]);
+            }
+            for (let rowI=0; rowI < dotRows.length; rowI++) {
+                let t = (max > min) ? (dotRows[rowI][colI][1]-min)/(max-min) : 0;
+                bins[rowI][colI] = Math.min(binCount-1, Math.round(t*(binCount-1)));
+            }
+        }
+        return bins;
+    }
+
+    function plotHeatCells(htmls, dotRows, leftPad, topPad, colDist, rowDist, colors) {
+        /* the cells of the heatmap: one rectangle per row and gene, colored by the scaled average.
+         * They have the class of the dots, so they get the same hover box. */
+        if (dotRows.length===0)
+            return;
+        let colCount = dotRows[0].length;
+        let bins = geneScaleBins(dotRows, colCount, colors.length);
+        for (let rowI=0; rowI < dotRows.length; rowI++) {
+            for (let colI=0; colI < colCount; colI++) {
+                let x = leftPad+colI*colDist;
+                let y = topPad+rowI*rowDist-rowDist/2;
+                htmls.push("<rect class='tpDotCircle' data-row='"+rowI+"' data-col='"+colI+"' cx='"+(x+colDist/2)+"' cy='"+(y+rowDist/2)+
+                    "' x='"+x+"' y='"+y+"' width='"+colDist+"' height='"+rowDist+"' fill='#"+colors[bins[rowI][colI]]+"' stroke='white' stroke-width='0.5'/>");
+            }
+        }
+    }
+
+    function smoothDensity(dY) {
+        /* count data has only a few distinct values, e.g. log2(1), log2(2), ..., so the density of the
+         * worker has spikes. Smooth it more for the small violins (box filter, three times). */
+        let cur = Float32Array.from(dY);
+        let r = Math.max(1, Math.round(dY.length/16));
+        for (let pass=0; pass < 3; pass++) {
+            let out = new Float32Array(cur.length);
+            let sum = 0;
+            for (let i=0; i < Math.min(r, cur.length); i++)
+                sum += cur[i];
+            for (let i=0; i < cur.length; i++) {
+                if (i+r < cur.length) sum += cur[i+r];
+                if (i-r-1 >= 0) sum -= cur[i-r-1];
+                let n = Math.min(cur.length-1, i+r)-Math.max(0, i-r)+1;
+                out[i] = sum/n;
+            }
+            cur = out;
+        }
+        let max = 0;
+        for (let v of cur) max = Math.max(max, v);
+        if (max > 0)
+            for (let i=0; i < cur.length; i++) cur[i] /= max;
+        return cur;
+    }
+
+    function plotViolinCells(htmls, violinRows, dotRows, leftPad, topPad, colDist, rowDist, colors, textColor) {
+        /* one vertical violin per row and gene. The y axis is the same for all rows of a gene. */
+        if (violinRows.length===0)
+            return;
+        let colCount = violinRows[0].length;
+        let bins = geneScaleBins(dotRows, colCount, colors.length);
+        let halfW = colDist*0.45;
+        let h = rowDist-6;
+        for (let colI=0; colI < colCount; colI++) {
+            let min = Infinity, max = -Infinity;
+            for (let row of violinRows) {
+                let v = row[colI];
+                if (v && v.n > 0) {
+                    min = Math.min(min, v.minVal);
+                    max = Math.max(max, v.maxVal);
+                }
+            }
+            if (!(max > min))
+                max = min+1;
+            for (let rowI=0; rowI < violinRows.length; rowI++) {
+                let v = violinRows[rowI][colI];
+                let cx = leftPad+colI*colDist+colDist/2;
+                let bottom = topPad+rowI*rowDist+h/2;
+                let yPx = function(val) { return bottom-(val-min)/(max-min)*h; };
+                // a transparent box for the hover box, also for rows without cells
+                htmls.push("<rect class='tpDotCircle' data-row='"+rowI+"' data-col='"+colI+"' cx='"+cx+"' cy='"+(bottom-h/2)+
+                    "' x='"+(cx-colDist/2)+"' y='"+(bottom-h)+"' width='"+colDist+"' height='"+h+"' fill='transparent'/>");
+                if (!v || v.n===0)
+                    continue;
+                let color = "#"+colors[bins[rowI][colI]];
+                if (v.maxVal<=v.minVal) { // all values the same, e.g. all zero: a flat line
+                    htmls.push("<line pointer-events='none' x1='"+(cx-halfW)+"' x2='"+(cx+halfW)+"' y1='"+yPx(v.minVal)+"' y2='"+yPx(v.minVal)+
+                        "' stroke='"+color+"' stroke-width='2'/>");
+                    continue;
+                }
+                let dX = v.densityX, dY = smoothDensity(v.densityY);
+                let step = Math.max(1, Math.floor(dX.length/64));
+                let right = [], left = [];
+                for (let i=0; i < dX.length; i+=step) {
+                    let y = yPx(dX[i]).toFixed(1);
+                    right.push((cx+dY[i]*halfW).toFixed(1)+","+y);
+                    left.push((cx-dY[i]*halfW).toFixed(1)+","+y);
+                }
+                let last = dX.length-1;
+                right.push((cx+dY[last]*halfW).toFixed(1)+","+yPx(dX[last]).toFixed(1));
+                left.push((cx-dY[last]*halfW).toFixed(1)+","+yPx(dX[last]).toFixed(1));
+                htmls.push("<polygon pointer-events='none' points='"+right.concat(left.reverse()).join(" ")+"' fill='"+color+
+                    "' fill-opacity='0.85' stroke='"+textColor+"' stroke-width='0.3'/>");
+                let my = yPx(v.median).toFixed(1);
+                htmls.push("<line pointer-events='none' x1='"+(cx-4)+"' x2='"+(cx+4)+"' y1='"+my+"' y2='"+my+"' stroke='"+textColor+"' stroke-width='1'/>");
+            }
+        }
+    }
+
+    // layout of the legend box next to the dot plot, heatmap and violin plot
+    var cLegPad = 12;        // inner margin of the legend box
+    var cLegHeadSize = 14;   // section headings, bold
+    var cLegTextSize = 12;   // subtitles, notes and the footer, grey
+
+    function legendColors(textColor) {
+        /* the grey for secondary text and the color of the divider lines, for light and dark mode */
+        let isLight = (textColor === "black");
+        return {muted: isLight ? "#666" : "#bbb", rule: isLight ? "#ddd" : "#555"};
+    }
+
+    function legendText(htmls, x, y, text, size, fill, opts) {
+        /* one line of legend text. opts: bold, italic, anchor ("start" or "end") */
+        opts = opts || {};
+        htmls.push("<text font-family='sans-serif' font-size='"+size+"' fill='"+fill+"'"+
+            (opts.bold ? " font-weight='bold'" : "")+(opts.italic ? " font-style='italic'" : "")+
+            " text-anchor='"+(opts.anchor || "start")+"' x='"+x+"' y='"+y+"'>"+text+"</text>");
+    }
+
+    function legendSection(htmls, legendX, y, legendWidth, textColor, heading, subLines) {
+        /* a bold heading with grey lines under it, at y = top of the section. Returns the y below it. */
+        let c = legendColors(textColor);
+        let x = legendX+cLegPad;
+        y += cLegHeadSize;
+        legendText(htmls, x, y, heading, cLegHeadSize, textColor, {bold: true});
+        for (let line of (subLines || [])) {
+            y += cLegTextSize+4;
+            legendText(htmls, x, y, line, cLegTextSize, c.muted);
+        }
+        return y+10;
+    }
+
+    function legendRule(htmls, legendX, y, legendWidth, textColor) {
+        /* a thin line across the legend box between two sections. Returns the y below it. */
+        y += 4;
+        htmls.push("<line x1='"+(legendX+cLegPad)+"' x2='"+(legendX+legendWidth-cLegPad)+"' y1='"+y+"' y2='"+y+
+            "' stroke='"+legendColors(textColor).rule+"' stroke-width='1'/>");
+        return y+14;
+    }
+
+    function legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, lowLabel, highLabel) {
+        /* the color scale across the full width of the box, with labels under both ends. Returns the y below it. */
+        let x = legendX+cLegPad;
+        let w = (legendWidth-2*cLegPad)/colorPal.length;
+        for (let col of colorPal) {
+            htmls.push('<rect style="fill:#'+col+'" x="'+x+'" y="'+y+'" width="'+(w+0.5)+'" height="20"/>');
+            x += w;
+        }
+        y += 20+16;
+        legendText(htmls, legendX+cLegPad, y, lowLabel, 13, textColor);
+        legendText(htmls, legendX+legendWidth-cLegPad, y, highLabel, 13, textColor, {anchor: "end"});
+        return y+6;
+    }
+
+    function legendFooter(htmls, legendX, y, textColor) {
+        /* the last line of the box. Returns the y of the bottom of the box. */
+        y += cLegTextSize;
+        legendText(htmls, legendX+cLegPad, y, "Exact values on mouse-over", cLegTextSize, legendColors(textColor).muted, {italic: true});
+        return y+cLegPad;
+    }
+
+    function legendBox(htmls, boxIdx, legendX, legendY, legendWidth, bottomY, textColor) {
+        /* the frame around the legend, inserted before its contents so it is under them */
+        htmls.splice(boxIdx, 0, '<rect style="fill:transparent;stroke-width:0.5;stroke:'+textColor+'" rx="3" x="'+legendX+'" y="'+legendY+
+            '" width="'+legendWidth+'" height="'+(bottomY-legendY)+'"/>');
+    }
+
+    function plotScaleLegend(htmls, legendX, legendY, colorPal, legendWidth, textColor, title, subLines, notesTitle, notes) {
+        /* the legend of the heatmap and the violin plot: the colors from low to high, and an optional section
+         * with notes. Returns the height of the box. */
+        let boxIdx = htmls.length;
+        let y = legendSection(htmls, legendX, legendY+cLegPad, legendWidth, textColor, title, subLines);
+        y = legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, "low", "high");
+        if (notes && notes.length) {
+            y = legendRule(htmls, legendX, y, legendWidth, textColor);
+            y = legendSection(htmls, legendX, y, legendWidth, textColor, notesTitle, notes);
+        }
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendFooter(htmls, legendX, y, textColor);
+        legendBox(htmls, boxIdx, legendX, legendY, legendWidth, y, textColor);
+        return y-legendY;
+    }
+
     function plotLegend(htmls, avgMin, avgMax, legendX, legendY, colorPal, legendWidth, legendHeight, maxDotSize, textColor) {
-        /* plot the legend at x, y*/
+        /* the legend of the dot plot: the color is the average expression, the size the percent of cells
+         * that express the gene. Returns the height of the box. */
         if (!textColor) textColor = "black";
-        htmls.push('<rect style="fill:transparent;stroke-width:0.3;stroke:'+textColor+'" x="'+legendX+'" y="'+legendY+'" width="'+(legendWidth)+'" height="'+legendHeight+'"/>');
+        let boxIdx = htmls.length;
 
-        let titleX = legendX + 5;
-        let titleY = legendY + 20;
-        htmls.push("<text font-family='sans-serif' font-size='16' fill='"+textColor+"' text-anchor='start' x='"+titleX+"' y='"+titleY+"'>Average Expression (sum/cell#)</text>");
+        let y = legendSection(htmls, legendX, legendY+cLegPad, legendWidth, textColor,
+            "Average expression", ["Mean of all cells in the group"]);
+        y = legendGradient(htmls, legendX, y, legendWidth, textColor, colorPal, avgMin.toFixed(2), avgMax.toFixed(2));
 
-        titleY += 100;
-        htmls.push("<text font-family='sans-serif' font-size='16' fill='"+textColor+"' text-anchor='start' x='"+titleX+"' y='"+titleY+"'>Expressed in Cells (non-zeroes)</text>");
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendSection(htmls, legendX, y, legendWidth, textColor,
+            "Expressed in cells", ["Share of cells with a value above 0"]);
 
-        titleY += 85;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+(titleX)+"' y='"+titleY+"'>Exact values on mouse-over</text>");
-
-        // draw five circles and 0% and 100% percent values underneath
-        let circlesY = legendY+150;
-        let lastCircleX = 0;
+        // five circles from 0% to 100%, spread over the width of the box, the labels under the first and last
+        let maxR = Math.round(maxDotSize*0.5*0.8);
+        let firstX = legendX+cLegPad+maxR, lastX = legendX+legendWidth-cLegPad-maxR;
+        let circlesY = y+maxR;
         for (let i=0; i < 5; i++) {
-            let x = legendX+20+(i*30);
+            let x = firstX+i*(lastX-firstX)/4;
             let radius = Math.round(Math.max(1, (maxDotSize*0.5)*(i*0.2)));
             htmls.push("<circle fill-opacity='0.8' cx='"+x+"' cy='"+circlesY+"' r='"+radius+"' fill='"+textColor+"' />");
-            lastCircleX = x;
         }
+        y = circlesY+maxR+16;
+        legendText(htmls, legendX+cLegPad, y, "0%", 13, textColor);
+        legendText(htmls, legendX+legendWidth-cLegPad, y, "100%", 13, textColor, {anchor: "end"});
+        y += 6;
 
-        let zeroX = legendX+10;
-        let circleLabelY = legendY+150+30;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+zeroX+"' y='"+circleLabelY+"'>0%</text>");
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+(lastCircleX-15)+"' y='"+circleLabelY+"'>100%</text>");
-
-        let rectY = legendY+25;
-        let rectX = legendX+10;
-        let colCount = colorPal.length;
-        let rectIncX = (legendWidth-20)/colCount;
-        let lastRectX = 0;
-        for (let i=0; i < colorPal.length; i++) {
-            let colHex = colorPal[i];
-            htmls.push('<rect style="fill:#'+colHex+';stroke-width:0;stroke:transparent" x="'+rectX+'" y="'+rectY+'" width="'+rectIncX+'" height="'+30+'"/>');
-            rectX += rectIncX;
-            lastRectX = rectX;
-        }
-
-        let minLabel = avgMin.toFixed(2);
-        let maxLabel = avgMax.toFixed(2);
-
-        let exprMinX = legendX+10;
-        let avgLabelY = rectY+50;
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='start' x='"+exprMinX+"' y='"+avgLabelY+"'>"+minLabel+"</text>");
-        htmls.push("<text font-family='sans-serif' font-size='14' fill='"+textColor+"' text-anchor='end' x='"+(lastRectX)+"' y='"+avgLabelY+"'>"+maxLabel+"</text>");
-
+        y = legendRule(htmls, legendX, y, legendWidth, textColor);
+        y = legendFooter(htmls, legendX, y, textColor);
+        legendBox(htmls, boxIdx, legendX, legendY, legendWidth, y, textColor);
+        return y-legendY;
     }
 
     function exprDataRemoveGene(sym) {
@@ -9790,6 +11197,38 @@ var cellbrowser = function() {
         }
         
         exprDataUpdateMinMax(exprData);
+    }
+
+    function exprGeneDescLines(geneId, sym) {
+        /* lines that describe a gene in the dot plot hover boxes: its description in the quick genes of
+         * the dataset, the note and the marker database cell types from the user's favorite genes */
+        let lines = [];
+        let names = [String(geneId).toLowerCase(), String(sym).toLowerCase()];
+        let matches = function(name) { return names.indexOf(String(name).toLowerCase())!==-1; };
+        if (db.conf.quickGenes)
+            for (let qg of db.conf.quickGenes) {
+                let parts = String(qg[0]).split("|");
+                if (qg[1] && parts.some(matches)) {
+                    lines.push(qg[1]);
+                    break;
+                }
+            }
+        let notes = favGenesNoteLoad();
+        let srcs = favGenesSrcLoad();
+        for (let name of names) {
+            if (Object.prototype.hasOwnProperty.call(notes, name) && notes[name]) {
+                lines.push("Your note: "+notes[name]);
+                break;
+            }
+        }
+        for (let name of names) {
+            if (Object.prototype.hasOwnProperty.call(srcs, name) && Array.isArray(srcs[name])) {
+                for (let src of srcs[name])
+                    lines.push(src[0]+": "+src[1]);
+                break;
+            }
+        }
+        return lines;
     }
 
     function exprTipShow(lines, anchorEl) {
@@ -9907,16 +11346,23 @@ var cellbrowser = function() {
         let topPad = 6;
         let leftPad = 6;
 
+        let plotType = gExprPlotType;
         let maxDotSize = 30;
         let rowHeight = maxDotSize+4;
         let colWidth = maxDotSize+4;
+        if (plotType==="heat")
+            rowHeight = 24;
+        else if (plotType==="violin") {
+            rowHeight = 50;
+            colWidth = 44;
+        }
         let legendWidth = 240;
         let legendHeight = 220;
 
         let cellCountColWidth = 50;
 
         let fontSize = 14;
-        let rowLabelWidth = 10+svgMaxTextLength(parentEl, fontSize, rowLabels);
+        let rowLabelWidth = 4+cRowHideWidth+svgMaxTextLength(parentEl, fontSize, rowLabels)+cRowGripWidth;
         // the bold header over the row labels must fit too, or it runs under the slanted gene names
         let headerLabel = exprData.metaFieldLabel ? exprData.metaFieldLabel.replace(/_/g, " ") : null;
         if (headerLabel)
@@ -9925,7 +11371,26 @@ var cellbrowser = function() {
         rowLabelWidth = Math.max(50, rowLabelWidth); // need some minimum width since the column labels are slanted to the left
 
         let colLabelSize = plotDotColumnLabelsAutoSize(parentEl, htmls, leftPad+rowLabelWidth, topPad, colWidth, syms);
-        let colLabelHeight = colLabelSize[0]+10;
+        let colLabelHeight = colLabelSize[0]+10+14; // +14: room for the left-right arrows under the gene names
+        let colGripY = topPad+colLabelSize[0]-10+8;
+        if (plotType==="violin") {
+            // the first row of violins is taller than the dots: move it below the gene names. The gene
+            // names are drawn already, so move them down with it.
+            let extra = rowHeight/2-17;
+            colLabelHeight += extra;
+            for (let i=0; i < htmls.length; i++)
+                htmls[i] = htmls[i].replace(/translate\(([-0-9.]+), ([-0-9.]+)\)/, function(m, x, y) {
+                    return "translate("+x+", "+(parseFloat(y)+extra)+")"; });
+            colGripY += extra;
+        }
+        // left-right arrows under the gene names: the genes can be dragged
+        let gripColor = (lightMode === 1) ? "black" : "white";
+        for (let i=0; i < colCount; i++) {
+            let gx = leftPad+rowLabelWidth+colLabelSize[1]+i*colWidth+colWidth/2, gy = colGripY;
+            htmls.push("<g class='tpExprColGrip tpExprUiOnly' data-col='"+i+"'><rect x='"+(gx-9)+"' y='"+(gy-6)+"' width='18' height='12' fill='transparent'/>"+
+                "<path d='M"+(gx-7)+","+gy+" L"+(gx+7)+","+gy+" M"+(gx-4)+","+(gy-3)+" L"+(gx-7)+","+gy+" L"+(gx-4)+","+(gy+3)+
+                " M"+(gx+4)+","+(gy-3)+" L"+(gx+7)+","+gy+" L"+(gx+4)+","+(gy+3)+"' stroke='"+gripColor+"' stroke-width='1.3' fill='none'/></g>");
+        }
         rowLabelWidth += colLabelSize[1];
         let textColor = (lightMode === 1) ? "black" : "white";
         if (headerLabel)
@@ -9936,14 +11401,31 @@ var cellbrowser = function() {
             htmls.push("<text font-family='sans-serif' font-weight='bold' font-size='"+fontSize+"' fill='"+textColor+
                 "' alignment-baseline='bottom' text-anchor='start' x='"+leftPad+"' y='"+(topPad+colLabelHeight-20)+
                 "'>"+headerLabel+"</text>");
-        plotDotRowLabels(htmls, leftPad, colLabelHeight, rowHeight, rowLabels, textColor, fontSize);
+        plotDotRowLabels(htmls, leftPad, colLabelHeight, rowHeight, rowLabels, textColor, fontSize, leftPad+rowLabelWidth);
 
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
-        plotDotCircles(htmls, syms, rowLabels, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, maxDotSize, colorPal, cellCounts, avgMin, avgMax);
-
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
-        plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor)
+        if (plotType==="heat") {
+            plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
+            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+                "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
+        } else if (plotType==="violin") {
+            let violinRows = exprData._origRowIdx.map(function(origIdx) {
+                return exprData.geneIds.map(function(g) {
+                    let v = (exprData._master || exprData)._violins[g];
+                    return v ? v[origIdx] : null;
+                });
+            });
+            plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
+            let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
+            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+                "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
+                "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
+        } else {
+            plotDotCircles(htmls, syms, rowLabels, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, maxDotSize, colorPal, cellCounts, avgMin, avgMax);
+            legendHeight = plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
+        }
 
         let chartWidth = leftPad+rowLabelWidth+(colWidth*colCount)+legendWidth+cellCountColWidth+1; // +1 because the legend box can be 2 pixels wide
         let chartHeight = topPad+colLabelHeight+Math.max(legendHeight, rowCount*rowHeight);
@@ -9954,6 +11436,7 @@ var cellbrowser = function() {
         // or the dot gets a mouseout, the lines go away, it gets a mouseover again: flicker
         htmls.push('<line id="tpExprDotPlotXLine" pointer-events="none" x1="0" y1="0" x2="0" y2="0" stroke="transparent" stroke-width="1"/>');
         htmls.push('<line id="tpExprDotPlotYLine" pointer-events="none" x1="0" y1="0" x2="0" y2="0" stroke="transparent" stroke-width="1"/>');
+        htmls.push('<line id="tpExprDragLine" pointer-events="none" x1="0" y1="0" x2="0" y2="0" stroke="transparent" stroke-width="2"/>');
         htmls.push("</svg>");
 
         parentEl.innerHTML = htmls.join("");
@@ -9969,9 +11452,10 @@ var cellbrowser = function() {
                     let cellCount = cellCounts[rowI];
                     let nonZeroCount = dotRows[rowI][colI][0];
                     let pct = (cellCount===0) ? 0 : Math.round(100*nonZeroCount/cellCount);
-                    let lines = [syms[colI], stringEmptyLabel(rowLabels[rowI]),
+                    let lines = [syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                        [stringEmptyLabel(rowLabels[rowI]),
                         "Expressed in "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
-                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
+                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)]);
                     if (exprData.perturbLabel)
                         lines.push("Perturbation: "+exprData.perturbLabel);
                     exprTipShow(lines, this);
@@ -9988,24 +11472,126 @@ var cellbrowser = function() {
                     let rowI = parseInt(this.getAttribute("data-row"));
                     let pct = (totalCells===0) ? 0 : 100*cellCounts[rowI]/totalCells;
                     let ofWhat = exprData.perturbLabel ? "the "+exprData.perturbLabel+" cells" : "all cells";
+                    if (dragState) return;
                     exprTipShow([stringEmptyLabel(rowLabels[rowI]),
-                        fmt(cellCounts[rowI])+" cells ("+pct.toFixed(1)+"% of "+ofWhat+")"], this);
+                        fmt(cellCounts[rowI])+" cells ("+pct.toFixed(1)+"% of "+ofWhat+")",
+                        "Drag up or down to move this row"], this);
                 } );
         $(".tpExprColLabel").on("mouseover", function(ev) {
-                    exprTipShow([this.getAttribute("data-gene"), "Click to remove this gene from the plot"], this);
+                    if (dragState) return;
+                    let colI = parseInt(this.getAttribute("data-col"));
+                    exprTipShow([syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                        ["Click to remove this gene from the plot", "Drag left or right to move it"]), this);
                 } );
-        $(".tpExprRowLabel, .tpExprColLabel").on("mouseout", exprTipHide);
+        $(".tpExprRowLabel, .tpExprColLabel, .tpExprRowHide, .tpExprColGrip, .tpExprRowGrip").on("mouseout", exprTipHide);
+        $(".tpExprColGrip").on("mouseover", function() {
+                    if (!dragState) exprTipShow([syms[parseInt(this.getAttribute("data-col"))], "Drag left or right to move this gene"], this); });
+        $(".tpExprRowGrip").on("mouseover", function() {
+                    if (!dragState) exprTipShow([stringEmptyLabel(rowLabels[parseInt(this.getAttribute("data-row"))]), "Drag up or down to move this row"], this); });
+        $(".tpExprRowHide").on("mouseover", function(ev) {
+                    if (dragState) return;
+                    let rowI = parseInt(this.getAttribute("data-row"));
+                    exprTipShow([stringEmptyLabel(rowLabels[rowI]), "Click to hide this row",
+                        "'Show all' at the top shows it again"], this);
+                } );
+        $(".tpExprRowHide").on("click", function(ev) {
+                    exprTipHide(); // the plot is redrawn, so it never gets its mouseout
+                    let rowI = parseInt(this.getAttribute("data-row"));
+                    let origIdx = exprData._origRowIdx ? exprData._origRowIdx[rowI] : rowI;
+                    exprHideRow(exprData._master || exprData, origIdx);
+                } );
 
-        function onExprColLabelClick(ev) {
+        let master = exprData._master || exprData;
+
+        function onExprColLabelClick(el) {
             exprTipHide(); // the label is redrawn, so it never gets its mouseout
-            var geneSym = ev.target.getAttribute("data-gene");
+            var geneSym = el.getAttribute("data-gene");
             exprDataRemoveGene(geneSym);
-            buildExprDotplot("tpExprViewPlot", exprData); 
+            buildExprDotplotFiltered("tpExprViewPlot", master);
             //selectizeSetValue("tpGeneExprGeneCombo", geneSym); // clear the dropdown box
             selectizeClear("tpGeneExprGeneCombo"); // clear the dropdown box
         }
 
-        $(".tpExprColLabel").on("click", onExprColLabelClick);
+        // drag the gene names left/right and the row labels up/down. A gene name that is
+        // clicked without moving the mouse is removed.
+        let colsLeft = leftPad+rowLabelWidth;
+        let rowsTop = topPad+colLabelHeight-0.5*rowHeight; // the circles are centered on the row lines
+        let plotRight = colsLeft+colCount*colWidth;
+        let plotBottom = rowsTop+rowCount*rowHeight;
+        let dragState = null;
+
+        function dragInsertIdx(ev, isCol) {
+            /* the gap that the mouse is closest to: 0 is before the first gene or row */
+            let rect = getById("tpExprDotPlot").getBoundingClientRect();
+            if (isCol)
+                return Math.max(0, Math.min(colCount, Math.round((ev.clientX-rect.left-colsLeft)/colWidth)));
+            return Math.max(0, Math.min(rowCount, Math.round((ev.clientY-rect.top-rowsTop)/rowHeight)));
+        }
+
+        function onDragMove(ev) {
+            if (!dragState.moved) {
+                if (Math.abs(ev.clientX-dragState.x0)+Math.abs(ev.clientY-dragState.y0) < 5)
+                    return;
+                dragState.moved = true;
+                exprTipHide();
+                document.body.style.cursor = "grabbing";
+                dragState.el.classList.add("tpExprHi");
+            }
+            let k = dragInsertIdx(ev, dragState.isCol);
+            let line = getById("tpExprDragLine");
+            if (dragState.isCol) {
+                let x = colsLeft+k*colWidth;
+                line.setAttribute("x1", x); line.setAttribute("x2", x);
+                line.setAttribute("y1", rowsTop-colLabelHeight+topPad); line.setAttribute("y2", plotBottom);
+            } else {
+                let y = rowsTop+k*rowHeight;
+                line.setAttribute("x1", leftPad); line.setAttribute("x2", plotRight);
+                line.setAttribute("y1", y); line.setAttribute("y2", y);
+            }
+            line.setAttribute("stroke", textColor);
+            ev.preventDefault();
+        }
+
+        function onDragEnd(ev) {
+            document.removeEventListener("pointermove", onDragMove);
+            document.removeEventListener("pointerup", onDragEnd);
+            document.removeEventListener("pointercancel", onDragEnd);
+            document.body.style.cursor = "";
+            let state = dragState;
+            dragState = null;
+            if (ev.type==="pointercancel")
+                return buildExprDotplotFiltered("tpExprViewPlot", master);
+            if (!state.moved) {
+                if (state.removeOnClick)
+                    onExprColLabelClick(state.el);
+                return;
+            }
+            let toIdx = dragInsertIdx(ev, state.isCol);
+            if (toIdx > state.idx)
+                toIdx--; // the gap index counts the dragged one itself
+            if (toIdx!==state.idx) {
+                if (state.isCol)
+                    exprMoveGene(master, state.idx, toIdx);
+                else
+                    exprMoveRow(master, rowLabels, state.idx, toIdx);
+            }
+            buildExprDotplotFiltered("tpExprViewPlot", master);
+        }
+
+        $(".tpExprColLabel, .tpExprRowLabel, .tpExprColGrip, .tpExprRowGrip").css({"cursor":"grab", "user-select":"none"}).on("pointerdown", function(ev) {
+            if (ev.button!==0 || gExprLoading)
+                return;
+            let isCol = this.classList.contains("tpExprColLabel") || this.classList.contains("tpExprColGrip");
+            let idx = parseInt(this.getAttribute(isCol ? "data-col" : "data-row"));
+            // highlight the label, also when the arrow is dragged
+            let labelEl = document.querySelector("#tpExprDotPlot "+(isCol ? ".tpExprColLabel[data-col='" : ".tpExprRowLabel[data-row='")+idx+"']") || this;
+            dragState = {"el":labelEl, "isCol":isCol, "x0":ev.clientX, "y0":ev.clientY, "moved":false, "idx": idx,
+                "removeOnClick": this.classList.contains("tpExprColLabel")};
+            document.addEventListener("pointermove", onDragMove);
+            document.addEventListener("pointerup", onDragEnd);
+            document.addEventListener("pointercancel", onDragEnd);
+            ev.preventDefault(); // no text selection
+        });
     }
 
     //function summarizeGeneExpr(metaToExpr, doLog) {
@@ -10072,29 +11658,108 @@ var cellbrowser = function() {
         return {"avgMax":avgMax, "avgMin":avgMin, "rows" : rows};
     }
 
-    function geneExprOnProgress(ev) {
-        if(DEBUG) console.log("expression"+ev);
-        let domId = null;
-        let prefix = "";
-        if (ev.target && ev.target._url) {
-            let url = ev.target._url;
-            if (url.search("/metaFields/")!=-1) {
-                prefix = "Annotation data: ";
-                domId = "#progressBarMeta";
-            }
-            else {
-                prefix = "Expression data: ";
-                domId = "#progressBarExpr";
-            }
-        }
+    // ---- loading status of the gene expression plots: one line of text and one bar above the plot.
+    // The bar only moves forward: annotations 0-15%, genes 15-95% (each gene: download 80%, averages 20%),
+    // drawing the rest. Many genes download at the same time, so their progress is added up. ----
+    var gExprStatus = null; // {fill, genesTotal, cachedDone, calcDone, xhrs: Map(xhr -> fraction), meta: Map}
+    var cExprStatusMetaEnd = 0.15;
+    var cExprStatusGenesEnd = 0.95;
 
-        var progressDiv = $( domId );
-        let perc = Math.round(100*ev.loaded/ev.total);
-        let sizeInMb = (ev.total/1000000).toFixed(2);
-        let label = prefix+perc+" % (of "+sizeInMb+" MB)";
-        progressDiv.progressbar( "value", perc);
-        var progressLabel = progressDiv.children().first();
-        progressLabel.text( label );
+    function exprStatusStart() {
+        /* a load starts: keep the current plot, faded, and show the status line above it */
+        gExprStatus = {fill: 0, genesTotal: 0, cachedDone: 0, calcDone: 0, xhrs: new Map(), meta: new Map()};
+        let plotEl = getById("tpExprViewPlot");
+        if (!plotEl)
+            return;
+        let old = getById("tpExprStatus");
+        if (old)
+            old.remove();
+        let hasPlot = !!getById("tpExprDotPlot");
+        if (hasPlot)
+            plotEl.classList.add("tpExprStale");
+        else
+            plotEl.innerHTML = ""; // first load or an error message: nothing worth keeping
+        let div = document.createElement("div");
+        div.id = "tpExprStatus";
+        div.className = "tpExprStatus tpExprStatusIndet" + (hasPlot ? " tpExprStatusOver" : "");
+        div.innerHTML = "<div class='tpExprStatusText'><span id='tpExprStatusMain'>Loading cell annotations</span>"+
+            "<span id='tpExprStatusDetail'></span></div>"+
+            "<div class='tpExprStatusTrack'><div id='tpExprStatusFill' class='tpExprStatusFill'></div></div>";
+        plotEl.prepend(div);
+    }
+
+    function exprStatusEnd() {
+        /* the plot is drawn or the load failed: remove the status line and the fading */
+        gExprStatus = null;
+        let el = getById("tpExprStatus");
+        if (el)
+            el.remove();
+        let plotEl = getById("tpExprViewPlot");
+        if (plotEl)
+            plotEl.classList.remove("tpExprStale");
+    }
+
+    function exprStatusSet(main, detail, frac) {
+        /* update the status line. null leaves a part as it is. frac: 0-1, the bar never goes back */
+        if (!gExprStatus)
+            return;
+        if (frac!==null && frac!==undefined && !isNaN(frac)) {
+            gExprStatus.fill = Math.max(gExprStatus.fill, Math.min(1, frac));
+            let fillEl = getById("tpExprStatusFill");
+            if (fillEl)
+                fillEl.style.width = (100*gExprStatus.fill).toFixed(1)+"%";
+            let div = getById("tpExprStatus");
+            if (div && gExprStatus.fill > 0)
+                div.classList.remove("tpExprStatusIndet");
+        }
+        if (main!==null) {
+            let el = getById("tpExprStatusMain");
+            if (el) el.textContent = main;
+        }
+        if (detail!==null) {
+            let el = getById("tpExprStatusDetail");
+            if (el) el.textContent = detail ? " · "+detail : "";
+        }
+    }
+
+    function exprStatusGenes() {
+        /* recompute the status line from the downloads and the finished genes */
+        let st = gExprStatus;
+        if (!st || st.genesTotal===0)
+            return;
+        let dl = 0, running = false;
+        st.xhrs.forEach(function(f) { dl += f; if (f < 1) running = true; });
+        let done = st.cachedDone + st.calcDone;
+        let units = st.cachedDone + 0.8*Math.min(dl, st.genesTotal-st.cachedDone) + 0.2*st.calcDone;
+        let frac = cExprStatusMetaEnd + (cExprStatusGenesEnd-cExprStatusMetaEnd)*units/st.genesTotal;
+        let main = (running || done===0) ? "Loading expression data" : "Calculating averages";
+        let noun = (st.genesTotal===1) ? " gene" : " genes";
+        exprStatusSet(main, done+" of "+st.genesTotal+noun, frac);
+    }
+
+    function exprStatusGeneCached() {
+        /* a gene came from the dot plot cache, nothing to download */
+        if (!gExprStatus) return;
+        gExprStatus.cachedDone++;
+        exprStatusGenes();
+    }
+
+    function geneExprOnProgress(ev) {
+        /* progress of one download of the gene expression plots: annotations or a gene */
+        if (!gExprStatus || !ev.target || !ev.lengthComputable || !ev.total)
+            return;
+        let frac = Math.min(1, ev.loaded/ev.total);
+        let url = ev.target._url || "";
+        if (url.search("/metaFields/")!==-1) {
+            gExprStatus.meta.set(ev.target, [ev.loaded, ev.total]);
+            let loaded = 0, total = 0;
+            gExprStatus.meta.forEach(function(lt) { loaded += lt[0]; total += lt[1]; });
+            exprStatusSet("Loading cell annotations", (loaded/1e6).toFixed(1)+" of "+(total/1e6).toFixed(1)+" MB",
+                cExprStatusMetaEnd*loaded/total);
+        } else {
+            gExprStatus.xhrs.set(ev.target, frac);
+            exprStatusGenes();
+        }
     }
 
     function exprDataUpdateMinMax(exprData) {
@@ -10237,8 +11902,10 @@ var cellbrowser = function() {
          * (any gene, but only on datasets big enough that cbBuild wrote one, and only once its index
          * has loaded), falling back to the live full-precision computation otherwise. */
         let cached = tryGeneDataFromCache(geneId, exprData, cellMask);
-        if (cached)
+        if (cached) {
+            exprStatusGeneCached();
             return Promise.resolve(cached);
+        }
 
         if (!db.conf.hasPlotMatrix)
             return promiseGeneSplitByMeta(geneId, geneExprOnProgress, metaArr, metaCount, cellMask);
@@ -10268,6 +11935,8 @@ var cellbrowser = function() {
         let metaArr = exprData.metaData.arr;
         let metaCount = exprData.metaData.valCounts.length;
 
+        if (gExprStatus)
+            gExprStatus.genesTotal = geneIds.filter(function(g) { return exprData.geneIds.indexOf(g.split("|")[0])===-1; }).length;
         for (let geneId of geneIds) {
             geneId = geneId.split("|")[0]; // internal genes sometimes can be in format ENSG-ID|geneSymbol
             if (exprData.geneIds.indexOf(geneId)===-1) {
@@ -10445,7 +12114,7 @@ var cellbrowser = function() {
         }
 
         Promise.all(metaPromises).then( function (resArr) {
-            exprStatusThen("progressBarMeta", "Summarizing annotations...", function() { onMetaLoaded(resArr); },
+            exprStatusThen("meta", function() { onMetaLoaded(resArr); },
                 function(err) { exprLoadFailed(onError, err); });
         }).catch( function(err) { exprLoadFailed(onError, err); });
 
@@ -10537,7 +12206,7 @@ var cellbrowser = function() {
             // for the hover box, so it says which cells the numbers are about
             exprData.perturbLabel = (cellMask===null) ? null : perturbMetaInfo.valCounts[perturbFilter.valueIdx][0];
 
-            $("#progressBarMeta").children().first().text("Annotations summarized");
+            exprData._cellMask = cellMask; // for the violin plots
             exprDataLoadGenes(geneIds, exprData, onGenesDone, cellMask, onError);
         }
     }
@@ -10569,18 +12238,23 @@ var cellbrowser = function() {
         header.classList.toggle("tpExprBusy", isBusy);
     }
 
-    function exprStatusThen(barId, text, func, onError) {
-        /* show text on a dot plot progress bar, then run func. The calculations are synchronous and
-         * block the page, so give the browser one frame to draw the text before starting them.
+    function exprStatusThen(step, func, onError) {
+        /* update the status line for step ("meta", "gene" or "draw"), then run func. The calculations are
+         * synchronous and block the page, so give the browser one frame to draw the status first.
          * func runs outside of any promise chain, so its exceptions go to onError, if given. */
-        let barEl = $("#"+barId);
-        if (barEl.length!==0) {
-            barEl.progressbar("value", 100);
-            barEl.children().first().text(text);
-        }
+        if (step==="meta")
+            exprStatusSet("Preparing cell annotations", "", cExprStatusMetaEnd);
+        else if (step==="gene")
+            exprStatusGenes();
+        else if (step==="draw")
+            exprStatusSet("Drawing the plot", "", 0.97);
         requestAnimationFrame(function() { setTimeout(function() {
             try {
                 func();
+                if (step==="gene" && gExprStatus) {
+                    gExprStatus.calcDone++;
+                    exprStatusGenes();
+                }
             } catch (err) {
                 if (!onError)
                     throw err;
@@ -10593,6 +12267,7 @@ var cellbrowser = function() {
         /* a dot plot load failed: say why, unlock the controls and offer to try again */
         console.error("dot plot load failed:", err);
         let msg = (err && err.message) ? err.message : String(err);
+        exprStatusEnd();
         let plotEl = getById("tpExprViewPlot");
         if (plotEl) {
             let htmls = [];
@@ -10685,30 +12360,13 @@ var cellbrowser = function() {
             }
         }
 
-        function buildProgressBar(domId) {
-            var progressDiv = $( "#"+domId );
-            var progressLabel = progressDiv.children().first();
-            progressDiv.progressbar({
-              value: false,
-              complete: function() {
-                progressLabel.text( "Creating plot..." );
-              }
-            });
-        }
-
-        let exprContent = getById("tpExprViewPlot");
-        exprContent.innerHTML =
-            '<div id="progressBarExpr" style="width:500px"><div class="progress-label">Loading expression values...</div></div><br>'+
-            '<div id="progressBarMeta" style="width:500px"><div class="progress-label">Loading annotation labels...</div></div>';
-
-        buildProgressBar('progressBarExpr');
-        buildProgressBar('progressBarMeta');
+        exprStatusStart();
 
         function onExprDataDone (exprData) {
             /* done loading expression data, now do the plotting */
             if (loadId!==gExprLoadId) // the user changed something meanwhile, a newer load is running
                 return;
-            exprStatusThen("progressBarExpr", "Drawing the plot...", function() { drawExprData(exprData); },
+            exprStatusThen("draw", function() { drawExprData(exprData); },
                 onExprLoadError);
         }
 
@@ -10732,7 +12390,8 @@ var cellbrowser = function() {
             var splitLabel = getById("tpExprSplitFilterLabel");
             if (splitBtn && splitPanel) {
                 splitPanel.style.display = 'none'; // ensure closed before populating
-                populateExprFilterPanel("tpExprSplitFilterPanel", "tpExprSplitFilterBtn", exprData._primaryLabels || exprData.metaLabels);
+                populateExprFilterPanel("tpExprSplitFilterPanel", "tpExprSplitFilterBtn", exprData._primaryLabels || exprData.metaLabels,
+                    exprData.metaFieldName, gExprPendingFilters ? gExprPendingFilters.split : null);
                 splitBtn.style.display = '';
                 if (splitLabel)
                     splitLabel.style.display = '';
@@ -10744,7 +12403,8 @@ var cellbrowser = function() {
             if (ssBtn && ssPanel) {
                 if (exprData._subsplitLabels) {
                     ssPanel.style.display = 'none';
-                    populateExprFilterPanel("tpExprSubsplitFilterPanel", "tpExprSubsplitFilterBtn", exprData._subsplitLabels);
+                    populateExprFilterPanel("tpExprSubsplitFilterPanel", "tpExprSubsplitFilterBtn", exprData._subsplitLabels,
+                        exprSubsplitName(), gExprPendingFilters ? gExprPendingFilters.subsplit : null);
                     ssBtn.style.display = '';
                     if (ssLabel)
                         ssLabel.style.display = '';
@@ -10755,6 +12415,8 @@ var cellbrowser = function() {
                         ssLabel.style.display = 'none';
                 }
             }
+            gExprPendingFilters = null; // the saved filters are applied only once, when the view opens
+            exprUpdateAddOrder(exprData.geneIds);
             buildExprDotplotFiltered("tpExprViewPlot", exprData);
             db.exprData = exprData;
             // save into URL
@@ -10813,6 +12475,7 @@ var cellbrowser = function() {
         db.exprData = null;
         exprLoadCancel(); // a load still running must not draw into the removed window
         gExprGeneIds = [];
+        gExprGeneAddOrder = [];
     }
 
     function onEscapeCloseExprView(e) {
@@ -10841,14 +12504,35 @@ var cellbrowser = function() {
         htmls.push('</div>');
     }
 
-    function populateExprFilterPanel(panelId, btnId, labels) {
-        /* fill a filter dropdown panel with checkboxes for each label */
+    function exprFilterOffLabels(panelId) {
+        /* the labels that are unchecked in a filter panel */
+        let panel = getById(panelId);
+        if (!panel || !panel._labels)
+            return [];
+        let off = [];
+        panel.querySelectorAll(".tpExprFilterCheck").forEach(function(box) {
+            if (!box.checked)
+                off.push(panel._labels[parseInt(box.getAttribute("data-idx"))]);
+        });
+        return off;
+    }
+
+    function populateExprFilterPanel(panelId, btnId, labels, key, offLabels) {
+        /* fill a filter dropdown panel with checkboxes for each label. key: the field(s) the labels
+         * come from. If it is the same as last time, the unchecked labels stay unchecked.
+         * offLabels: optional, the labels to uncheck */
         var panel = getById(panelId);
         if (!panel) return;
+        if (offLabels===undefined || offLabels===null)
+            offLabels = (key!==undefined && panel._key===key) ? exprFilterOffLabels(panelId) : [];
+        panel._labels = labels.slice();
+        panel._key = key;
         var htmls = [];
-        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll" checked> Select all</label></div>');
+        var allOn = labels.every(function(l) { return offLabels.indexOf(l)===-1; });
+        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll"'+(allOn ? ' checked' : '')+'> Select all</label></div>');
         for (var i = 0; i < labels.length; i++) {
-            htmls.push('<div class="tpExprFilterItem"><label><input type="checkbox" class="tpExprFilterCheck" data-panel="'+panelId+'" data-idx="'+i+'" checked> '+labels[i]+'</label></div>');
+            var isOn = offLabels.indexOf(labels[i])===-1;
+            htmls.push('<div class="tpExprFilterItem"><label><input type="checkbox" class="tpExprFilterCheck" data-panel="'+panelId+'" data-idx="'+i+'"'+(isOn ? ' checked' : '')+'> '+labels[i]+'</label></div>');
         }
         panel.innerHTML = htmls.join("");
         updateExprFilterBtnText(panelId, btnId, labels.length);
@@ -10898,21 +12582,618 @@ var cellbrowser = function() {
         buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
     }
 
-    function buildExprDotplotFiltered(parentDomId, exprData) {
-        /* render the dot plot applying the current split/subsplit filter selections */
-        var splitFilter = getExprFilterIndices("tpExprSplitFilterPanel");
-        var subsplitFilter = getExprFilterIndices("tpExprSubsplitFilterPanel");
-        if (splitFilter === null && subsplitFilter === null) {
-            buildExprDotplot(parentDomId, exprData);
+    // the row order the user made by dragging row labels in the dot plot: the labels in their new order,
+    // for one split (and subsplit) field. Rows not in the list keep their order and come after them.
+    var gExprRowOrder = null; // {key: "split|subsplit", labels: [...]}
+
+    // ---- the state of the gene expression view, kept per dataset in localStorage and, when the user is
+    // signed in, on the server, so the view looks the same when the user comes back to it ----
+
+    var gExprPendingFilters = null; // {split: [labels], subsplit: [labels]}: unchecked filters to restore
+
+    function exprViewKey() {
+        return db.name+"|exprView";
+    }
+
+    function exprViewServerName(dsName) {
+        /* the user settings are kept with the custom annotations on the server, under a name that is not
+         * a dataset name. Dataset names never start with "_". */
+        return "_cbSettings/exprView/"+dsName;
+    }
+
+    function exprViewSave(exprData) {
+        /* store how the gene expression view looks now */
+        if (!db || !db.name || !exprData || !exprData.geneIds)
+            return;
+        let key = exprRowOrderKey(exprData);
+        let state = {
+            "genes": exprData.geneIds.slice(),
+            "meta": exprData.metaFieldName,
+            "subsplit": exprSubsplitName(),
+            "splitOff": exprFilterOffLabels("tpExprSplitFilterPanel"),
+            "subsplitOff": exprFilterOffLabels("tpExprSubsplitFilterPanel"),
+            "rowOrder": (gExprRowOrder && gExprRowOrder.key===key) ? gExprRowOrder.labels : null,
+            "hidden": (gExprHiddenRows && gExprHiddenRows.key===key) ? Array.from(gExprHiddenRows.labels) : null,
+            "plotType": gExprPlotType
+        };
+        let json = JSON.stringify(state);
+        let oldState = userSettingLocalLoad(exprViewKey());
+        if (oldState) {
+            delete oldState.dirty;
+            if (JSON.stringify(oldState)===json)
+                return; // nothing changed, e.g. only hovered
+        }
+        userSettingSave(exprViewKey(), exprViewServerName(db.name), state);
+    }
+
+    function exprViewLoadSaved(onDone) {
+        /* get the saved state of the gene expression view and call onDone(state or null). Signed in:
+         * the server copy, unless this browser has changes that were made while signed out. */
+        let local = userSettingLocalLoad(exprViewKey());
+        if (local && local.dirty) {
+            userSettingPushDirty(exprViewKey(), exprViewServerName(db.name));
+            onDone(local);
             return;
         }
+        checkLoginState(function(user) {
+            if (!user || !user.loggedIn) {
+                onDone(local);
+                return;
+            }
+            userSettingServerLoad(exprViewServerName(db.name), function(data) {
+                if (data) {
+                    userSettingLocalSave(exprViewKey(), data);
+                    onDone(data);
+                } else
+                    onDone(local);
+            });
+        });
+    }
+
+    function exprViewApplySaved(saved, metaName) {
+        /* set the subsplit combo, row order, hidden rows and filters from the saved state.
+         * Returns the saved gene IDs that are in this dataset. */
+        gExprRowOrder = null;
+        gExprHiddenRows = null;
+        gExprPendingFilters = null;
+        gExprPlotType = "dot";
+        if (saved && ["dot", "violin", "heat"].indexOf(saved.plotType)!==-1)
+            gExprPlotType = saved.plotType;
+        chosenSetValue("tpExprPlotType", gExprPlotType);
+        if (!saved)
+            return [];
+        if (saved.meta!==metaName) // e.g. exprMeta in the URL: the rest was for another split
+            return exprViewSavedGenes(saved);
+        let subsplit = "";
+        if (saved.subsplit) {
+            let info = db.findMetaInfo(saved.subsplit);
+            let opt = info ? $("#tpGeneExprSubsplitCombo option[value='tpMetaVal_"+info.index+"']") : [];
+            if (opt.length!==0 && saved.subsplit!==metaName) {
+                chosenSetValue("tpGeneExprSubsplitCombo", "tpMetaVal_"+info.index);
+                subsplit = saved.subsplit;
+            }
+        }
+        let key = metaName+"|"+subsplit;
+        if (Array.isArray(saved.rowOrder))
+            gExprRowOrder = {"key": key, "labels": saved.rowOrder};
+        if (Array.isArray(saved.hidden) && saved.hidden.length > 0)
+            gExprHiddenRows = {"key": key, "labels": new Set(saved.hidden)};
+        gExprPendingFilters = {
+            "split": Array.isArray(saved.splitOff) ? saved.splitOff : [],
+            "subsplit": (subsplit!=="" && Array.isArray(saved.subsplitOff)) ? saved.subsplitOff : []
+        };
+        return exprViewSavedGenes(saved);
+    }
+
+    function exprViewSavedGenes(saved) {
+        /* the saved gene IDs that are in this dataset */
+        if (!Array.isArray(saved.genes))
+            return [];
+        return saved.genes.filter(function(g) {
+            return typeof g==="string" && db.findGenesExact(g.split("|")[0]).length!==0;
+        });
+    }
+
+    // ---- small settings store: localStorage, mirrored to the server when signed in. A setting saved while
+    // signed out is marked "dirty" and sent to the server at the next sign-in. ----
+
+    var gUserSettingTimers = {};
+
+    function userSettingLocalLoad(key) {
+        try {
+            let val = JSON.parse(localStorage.getItem(key));
+            return (val && typeof val==="object") ? val : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function userSettingLocalSave(key, val) {
+        try {
+            localStorage.setItem(key, JSON.stringify(val));
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function userSettingSave(key, serverName, val) {
+        /* save a setting locally and, when signed in, on the server a second later */
+        if (!isLoggedIn()) {
+            val = Object.assign({}, val, {"dirty": true});
+            userSettingLocalSave(key, val);
+            return;
+        }
+        userSettingLocalSave(key, val);
+        clearTimeout(gUserSettingTimers[serverName]);
+        gUserSettingTimers[serverName] = setTimeout(function() {
+            userSettingServerSave(serverName, val);
+        }, 1000);
+    }
+
+    function userSettingServerSave(serverName, val, onOk) {
+        let data = Object.assign({}, val);
+        delete data.dirty;
+        cbApiPost("/api/annotations/"+cbDatasetPath(serverName), {"data": data},
+            function() { if (onOk) onOk(); },
+            function(msg) { if (window.console) console.log("could not save "+serverName+" to the server: "+msg); });
+    }
+
+    function userSettingServerLoad(serverName, onDone) {
+        /* onDone(data or null) */
+        $.ajax({
+            url: cbApiUrl("/api/annotations/"+cbDatasetPath(serverName)),
+            dataType: "json",
+            xhrFields: { withCredentials: true }
+        }).done(function(resp) {
+            onDone((resp && resp.data) ? resp.data : null);
+        }).fail(function() {
+            onDone(null);
+        });
+    }
+
+    function userSettingPushDirty(key, serverName) {
+        /* send a setting that was changed while signed out to the server, if signed in now */
+        if (!isLoggedIn())
+            return;
+        let val = userSettingLocalLoad(key);
+        if (!val || !val.dirty)
+            return;
+        userSettingServerSave(serverName, val, function() {
+            let cur = userSettingLocalLoad(key);
+            if (cur && cur.dirty) {
+                delete cur.dirty;
+                userSettingLocalSave(key, cur);
+            }
+        });
+    }
+
+    function onUserSignedIn() {
+        /* the user just signed in, or opened the page signed in: send what was saved in this browser while
+         * signed out to the server and get the favorite genes from there */
+        try {
+            for (let i=0; i < localStorage.length; i++) {
+                let key = localStorage.key(i);
+                if (key && key.endsWith("|exprView"))
+                    userSettingPushDirty(key, exprViewServerName(key.slice(0, -"|exprView".length)));
+            }
+        } catch (e) {
+            // localStorage blocked
+        }
+        for (let kind in gFavKinds)
+            favSyncServer(kind);
+    }
+
+    function exprSubsplitName() {
+        /* the name of the subsplit field of the dot plot, or "" */
+        let val = $("#tpGeneExprSubsplitCombo").val();
+        if (!val || val==="tpMetaVal_none")
+            return "";
+        let field = db.conf.metaFields[parseInt(val.split("_")[1])];
+        return field ? field.name : "";
+    }
+
+    function exprRowOrderKey(exprData) {
+        /* the split and subsplit field of the dot plot, the row order is only kept for these */
+        return (exprData.metaFieldName || "")+"|"+exprSubsplitName();
+    }
+
+    function exprRowDisplayOrder(exprData) {
+        /* return the row indexes of exprData in the order in which they are drawn */
+        let rowCount = exprData.metaLabels.length;
+        let order = [];
+        let used = new Array(rowCount).fill(false);
+        if (gExprRowOrder && gExprRowOrder.key===exprRowOrderKey(exprData)) {
+            let labelToIdx = new Map();
+            for (let i=0; i < rowCount; i++)
+                if (!labelToIdx.has(exprData.metaLabels[i]))
+                    labelToIdx.set(exprData.metaLabels[i], i);
+            for (let label of gExprRowOrder.labels) {
+                let i = labelToIdx.get(label);
+                if (i!==undefined && !used[i]) {
+                    order.push(i);
+                    used[i] = true;
+                }
+            }
+        }
+        for (let i=0; i < rowCount; i++)
+            if (!used[i])
+                order.push(i);
+        return order;
+    }
+
+    function exprMoveRow(exprData, shownLabels, fromIdx, toIdx) {
+        /* the user dragged the row label at position fromIdx of the drawn rows to position toIdx */
+        let labels = shownLabels.slice();
+        let moved = labels.splice(fromIdx, 1)[0];
+        labels.splice(toIdx, 0, moved);
+        // keep the rows that are hidden by a filter in their place, after the shown ones
+        let allLabels = exprRowDisplayOrder(exprData).map(function(i) { return exprData.metaLabels[i]; });
+        for (let label of allLabels)
+            if (labels.indexOf(label)===-1)
+                labels.push(label);
+        gExprRowOrder = {"key": exprRowOrderKey(exprData), "labels": labels};
+    }
+
+    // which plot the gene expression view shows: "dot", "violin" or "heat"
+    var gExprPlotType = "dot";
+    var gExprViolinWorker = null;
+    var gExprViolinReq = 0;
+    var cViolinMaxCells = 20000; // per row and gene, more cells are subsampled: the shape stays the same
+
+    function exprViolinWorker(onReady, onError) {
+        /* the web worker that computes the violin shapes. Loaded via a blob, see buildViolinFromValues. */
+        if (gExprViolinWorker) {
+            onReady(gExprViolinWorker);
+            return;
+        }
+        cbUtil.fetch(getViolinWorkerUrl())
+            .then(function(r) { return r.blob(); })
+            .then(function(blob) {
+                gExprViolinWorker = new Worker(URL.createObjectURL(blob));
+                onReady(gExprViolinWorker);
+            })
+            .catch(onError);
+    }
+
+    function exprViolinCompute(exprData, geneIds, onDone) {
+        /* load the expression vectors of geneIds, split them by the rows of the plot and compute the
+         * violin shapes in the web worker. Stores them in exprData._violins[geneId], an array with one
+         * entry per row of exprData. */
+        let reqId = ++gExprViolinReq;
+        let plotEl = getById("tpExprViewPlot");
+        let showStatus = function(text) {
+            /* an error: replaces the plot */
+            exprStatusEnd();
+            if (plotEl)
+                plotEl.innerHTML = "<div style='padding:10px; color:#666'>"+text+"</div>";
+        };
+        let metaArr = exprData.metaData.arr;
+        let rowCount = exprData.metaData.valCounts.length;
+        let mask = exprData._cellMask || null;
+        let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
+
+        let doGene = function(i) {
+            if (reqId!==gExprViolinReq)
+                return; // replaced by a newer request
+            if (i>=geneIds.length) {
+                onDone();
+                return;
+            }
+            let geneId = geneIds[i];
+            if (!gExprStatus)
+                exprStatusStart();
+            exprStatusSet("Computing violin plots", i+" of "+geneIds.length+(geneIds.length===1 ? " gene" : " genes"), i/geneIds.length);
+            db.loadExprAndDiscretize(geneId, function(exprArr) {
+                if (reqId!==gExprViolinReq)
+                    return;
+                // cells per row, then the values, every n-th cell for big rows
+                let counts = new Uint32Array(rowCount);
+                for (let c=0; c < metaArr.length; c++)
+                    if (metaArr[c]>=0 && (!mask || mask[c]))
+                        counts[metaArr[c]]++;
+                let steps = Array.from(counts, function(n) { return Math.max(1, Math.ceil(n/cViolinMaxCells)); });
+                let arrays = Array.from(counts, function(n, r) { return new Float32Array(Math.ceil(n/steps[r])); });
+                let seen = new Uint32Array(rowCount);
+                let fill = new Uint32Array(rowCount);
+                for (let c=0; c < metaArr.length; c++) {
+                    let r = metaArr[c];
+                    if (r<0 || (mask && !mask[c]))
+                        continue;
+                    if (seen[r]++ % steps[r]===0 && fill[r] < arrays[r].length)
+                        arrays[r][fill[r]++] = exprArr[c];
+                }
+                exprViolinWorker(function(worker) {
+                    worker.onmessage = function(e) {
+                        if (reqId!==gExprViolinReq)
+                            return;
+                        exprData._violins[geneId] = e.data.results;
+                        doGene(i+1);
+                    };
+                    worker.postMessage({arrays: arrays, labels: [], doLog2: doLog2, reqId: reqId},
+                        arrays.map(function(a) { return a.buffer; }));
+                }, function(err) {
+                    showStatus("Violin plots could not be computed: "+htmlEscape(String(err)));
+                });
+            }, null, "none", function(msg) {
+                showStatus("Violin plots: "+htmlEscape(geneId)+" could not be loaded: "+htmlEscape(msg));
+            });
+        };
+        doGene(0);
+    }
+
+    // ---- "Order by similarity": average-linkage hierarchical clustering, then the optimal leaf ordering of
+    // Bar-Joseph, Gifford and Jaakkola (Bioinformatics 2001): of the 2^(n-1) orders that the tree allows,
+    // the one with the smallest sum of distances between neighbors. Same as scipy's optimal_leaf_ordering. ----
+
+    function euclidDistMatrix(vecs) {
+        let n = vecs.length;
+        let d = [];
+        for (let i=0; i < n; i++) {
+            d.push(new Float64Array(n));
+            for (let j=0; j < i; j++) {
+                let sum = 0;
+                for (let k=0; k < vecs[i].length; k++) {
+                    let diff = vecs[i][k]-vecs[j][k];
+                    sum += diff*diff;
+                }
+                d[i][j] = d[j][i] = Math.sqrt(sum);
+            }
+        }
+        return d;
+    }
+
+    function averageLinkageTree(dist) {
+        /* hierarchical clustering. Returns the root node: {leaves: [...], left, right}, leaves are indexes */
+        let n = dist.length;
+        let nodes = [];
+        for (let i=0; i < n; i++)
+            nodes.push({"leaves": [i], "left": null, "right": null});
+        let d = dist.map(function(row) { return Array.from(row); }); // between the clusters in nodes
+        let alive = nodes.map(function() { return true; });
+        for (let step=0; step < n-1; step++) {
+            let best = Infinity, bi = -1, bj = -1;
+            for (let i=0; i < nodes.length; i++) {
+                if (!alive[i]) continue;
+                for (let j=0; j < i; j++) {
+                    if (alive[j] && d[i][j] < best) {
+                        best = d[i][j]; bi = i; bj = j;
+                    }
+                }
+            }
+            let a = nodes[bi], b = nodes[bj];
+            let node = {"leaves": a.leaves.concat(b.leaves), "left": a, "right": b};
+            let newRow = [];
+            for (let k=0; k < nodes.length; k++) {
+                let v = (a.leaves.length*d[bi][k] + b.leaves.length*d[bj][k]) / node.leaves.length;
+                newRow.push(v);
+                d[k].push(v);
+            }
+            newRow.push(0);
+            d.push(newRow);
+            nodes.push(node);
+            alive.push(true);
+            alive[bi] = alive[bj] = false;
+        }
+        return nodes[nodes.length-1];
+    }
+
+    function optimalLeafOrder(dist) {
+        /* return the indexes 0..n-1 in the optimal leaf order of an average linkage tree of dist */
+        let n = dist.length;
+        if (n < 3)
+            return Array.from({length: n}, function(x, i) { return i; });
+        let root = averageLinkageTree(dist);
+        // M[i][j]: the length of the best order of the subtree where leaves i and j part (their lowest
+        // common ancestor) that starts with i and ends with j. K/Mm: where that order crosses from the
+        // child of i to the child of j: ... k | m ...
+        let M = [], K = [], Mm = [];
+        for (let i=0; i < n; i++) {
+            M.push(new Float64Array(n).fill(Infinity));
+            K.push(new Int32Array(n).fill(-1));
+            Mm.push(new Int32Array(n).fill(-1));
+            M[i][i] = 0;
+        }
+        let otherEnds = function(node, i) {
+            /* the leaves that an order of node can end with if it starts with i */
+            if (!node.left)
+                return [i];
+            return (node.left.leaves.indexOf(i)!==-1) ? node.right.leaves : node.left.leaves;
+        };
+        let solve = function(node) {
+            if (!node.left)
+                return;
+            solve(node.left);
+            solve(node.right);
+            let pairs = [[node.left, node.right], [node.right, node.left]];
+            for (let pair of pairs) {
+                let a = pair[0], b = pair[1];
+                for (let i of a.leaves) {
+                    // T[m]: best order of a starting at i, then the step to leaf m of b
+                    let kEnds = otherEnds(a, i);
+                    let T = new Map(), Tk = new Map();
+                    for (let m of b.leaves) {
+                        let best = Infinity, bestK = -1;
+                        for (let k of kEnds) {
+                            let v = M[i][k]+dist[k][m];
+                            if (v < best) { best = v; bestK = k; }
+                        }
+                        T.set(m, best);
+                        Tk.set(m, bestK);
+                    }
+                    for (let j of b.leaves) {
+                        let best = Infinity, bestM = -1;
+                        for (let m of otherEnds(b, j)) {
+                            let v = T.get(m)+M[m][j];
+                            if (v < best) { best = v; bestM = m; }
+                        }
+                        M[i][j] = best;
+                        K[i][j] = Tk.get(bestM);
+                        Mm[i][j] = bestM;
+                    }
+                }
+            }
+        };
+        solve(root);
+        let best = Infinity, bi = -1, bj = -1;
+        for (let i of root.left.leaves)
+            for (let j of root.right.leaves)
+                if (M[i][j] < best) { best = M[i][j]; bi = i; bj = j; }
+        let order = [];
+        let walk = function(i, j) {
+            if (i===j) {
+                order.push(i);
+                return;
+            }
+            walk(i, K[i][j]);
+            walk(Mm[i][j], j);
+        };
+        walk(bi, bj);
+        return order;
+    }
+
+    // the genes in the order in which they were added, for "Reset order". Moving genes does not change it.
+    var gExprGeneAddOrder = [];
+
+    function exprUpdateAddOrder(geneIds) {
+        /* append new genes, forget removed ones */
+        gExprGeneAddOrder = gExprGeneAddOrder.filter(function(g) { return geneIds.indexOf(g)!==-1; });
+        for (let g of geneIds)
+            if (gExprGeneAddOrder.indexOf(g)===-1)
+                gExprGeneAddOrder.push(g);
+    }
+
+    function onExprOrderResetClick() {
+        /* 'Reset order': rows in the order of the field values, genes in the order they were added */
+        let master = db.exprData;
+        if (!master || gExprLoading)
+            return;
+        exprUpdateAddOrder(master.geneIds);
+        let order = gExprGeneAddOrder.map(function(g) { return master.geneIds.indexOf(g); });
+        let perm = function(arr) { return order.map(function(i) { return arr[i]; }); };
+        master.syms = perm(master.syms);
+        master.geneIds = perm(master.geneIds);
+        for (let r=0; r < master.rows.length; r++)
+            master.rows[r] = perm(master.rows[r]);
+        if (master._rawAnnots && master._rawAnnots.length===order.length) {
+            master._rawAnnots = perm(master._rawAnnots);
+            master.geneAnnotMatrix = buildGeneAnnotMatrix(master._rawAnnots);
+        }
+        gExprGeneIds = master.geneIds.slice();
+        changeUrl({"exprGene": master.geneIds.join(" ")});
+        gExprRowOrder = null;
+        buildExprDotplotFiltered("tpExprViewPlot", master);
+    }
+
+    function onExprOrderSimClick() {
+        /* 'Order by similarity': sort the shown rows and the genes. Each gene is scaled to 0-1 over the
+         * shown rows first, like the colors, so that highly expressed genes do not dominate. */
+        let master = db.exprData;
+        if (!master || gExprLoading)
+            return;
+        // the rows as they are drawn now: filters, hidden rows and order applied
+        let shown = [];
+        let hiddenLabels = (gExprHiddenRows && gExprHiddenRows.key===exprRowOrderKey(master)) ? gExprHiddenRows.labels : null;
+        let splitFilter = getExprFilterIndices("tpExprSplitFilterPanel");
+        let subsplitFilter = getExprFilterIndices("tpExprSubsplitFilterPanel");
+        for (let r of exprRowDisplayOrder(master)) {
+            if (hiddenLabels && hiddenLabels.has(master.metaLabels[r])) continue;
+            if (master._rowPrimaryIdx) {
+                if (splitFilter!==null && splitFilter.indexOf(master._rowPrimaryIdx[r])===-1) continue;
+                if (subsplitFilter!==null && subsplitFilter.indexOf(master._rowSubsplitIdx[r])===-1) continue;
+            } else if (splitFilter!==null && splitFilter.indexOf(r)===-1)
+                continue;
+            shown.push(r);
+        }
+        let geneCount = master.geneIds.length;
+        if (shown.length > 2000) {
+            alert("There are too many rows to sort them by similarity. Please hide some rows first.");
+            return;
+        }
+        // scaled[row][gene]
+        let scaled = shown.map(function() { return new Float64Array(geneCount); });
+        for (let g=0; g < geneCount; g++) {
+            let min = Infinity, max = -Infinity;
+            for (let r of shown) {
+                min = Math.min(min, master.rows[r][g][1]);
+                max = Math.max(max, master.rows[r][g][1]);
+            }
+            for (let i=0; i < shown.length; i++)
+                scaled[i][g] = (max > min) ? (master.rows[shown[i]][g][1]-min)/(max-min) : 0;
+        }
+        let rowOrder = optimalLeafOrder(euclidDistMatrix(scaled));
+        let geneVecs = [];
+        for (let g=0; g < geneCount; g++)
+            geneVecs.push(scaled.map(function(row) { return row[g]; }));
+        let geneOrder = optimalLeafOrder(euclidDistMatrix(geneVecs));
+
+        // genes: reorder the data
+        let perm = function(arr) { return geneOrder.map(function(i) { return arr[i]; }); };
+        master.syms = perm(master.syms);
+        master.geneIds = perm(master.geneIds);
+        for (let r=0; r < master.rows.length; r++)
+            master.rows[r] = perm(master.rows[r]);
+        if (master._rawAnnots && master._rawAnnots.length===geneCount) {
+            master._rawAnnots = perm(master._rawAnnots);
+            master.geneAnnotMatrix = buildGeneAnnotMatrix(master._rawAnnots);
+        }
+        gExprGeneIds = master.geneIds.slice();
+        changeUrl({"exprGene": master.geneIds.join(" ")});
+        // rows: the new order of the shown rows, the others after them
+        let labels = rowOrder.map(function(i) { return master.metaLabels[shown[i]]; });
+        for (let r of exprRowDisplayOrder(master))
+            if (labels.indexOf(master.metaLabels[r])===-1)
+                labels.push(master.metaLabels[r]);
+        gExprRowOrder = {"key": exprRowOrderKey(master), "labels": labels};
+        buildExprDotplotFiltered("tpExprViewPlot", master);
+    }
+
+    function exprMoveGene(exprData, fromIdx, toIdx) {
+        /* the user dragged the gene at column fromIdx to column toIdx: change the gene order of exprData */
+        let move = function(arr) { arr.splice(toIdx, 0, arr.splice(fromIdx, 1)[0]); };
+        move(exprData.syms);
+        move(exprData.geneIds);
+        if (exprData._rawAnnots && exprData._rawAnnots.length===exprData.geneIds.length) {
+            move(exprData._rawAnnots);
+            exprData.geneAnnotMatrix = buildGeneAnnotMatrix(exprData._rawAnnots);
+        }
+        for (let row of exprData.rows)
+            move(row);
+        gExprGeneIds = exprData.geneIds.slice();
+        changeUrl({"exprGene": exprData.geneIds.join(" ")});
+    }
+
+    function buildExprDotplotFiltered(parentDomId, exprData) {
+        /* render the dot plot applying the current split/subsplit filter selections and the row order
+         * of the user. Violin plots need the distribution of the values: get them first. */
+        if (gExprPlotType==="violin") {
+            if (!exprData._violins)
+                exprData._violins = {};
+            let missing = exprData.geneIds.filter(function(g) { return !exprData._violins[g]; });
+            if (missing.length > 0) {
+                exprViolinCompute(exprData, missing, function() {
+                    if (getById(parentDomId) && gExprPlotType==="violin" && !gExprLoading &&
+                            (db.exprData===exprData || db.exprData===null))
+                        buildExprDotplotFiltered(parentDomId, exprData);
+                });
+                return;
+            }
+        }
+        exprStatusEnd();
+        var splitFilter = getExprFilterIndices("tpExprSplitFilterPanel");
+        var subsplitFilter = getExprFilterIndices("tpExprSubsplitFilterPanel");
         var filteredData = {};
         Object.assign(filteredData, exprData);
+        filteredData._master = exprData; // for moving genes and rows
         filteredData.metaLabels = [];
         filteredData.rows = [];
         filteredData.cellCounts = [];
         filteredData.cellTotal = exprData.cellCounts.reduce(function(a, b) { return a+b; }, 0);
-        for (var rowIdx = 0; rowIdx < exprData.metaLabels.length; rowIdx++) {
+        filteredData._origRowIdx = []; // index in exprData of every drawn row
+        var splitInfo = db.findMetaInfo(exprData.metaFieldName);
+        var splitIsCustom = !!(splitInfo && splitInfo.isCustom);
+        var hiddenLabels = (gExprHiddenRows && gExprHiddenRows.key===exprRowOrderKey(exprData)) ? gExprHiddenRows.labels : null;
+        for (var rowIdx of exprRowDisplayOrder(exprData)) {
             var include = true;
             if (exprData._rowPrimaryIdx) {
                 // subsplit: only the combinations that have cells are rows, so look up which they are
@@ -10923,13 +13204,127 @@ var cellbrowser = function() {
             } else {
                 if (splitFilter !== null && splitFilter.indexOf(rowIdx) === -1) include = false;
             }
+            if (include && hiddenLabels && hiddenLabels.has(exprData.metaLabels[rowIdx]))
+                include = false;
+            // custom fields have a "No annotation" value, leave it out when no cell has it
+            if (include && exprData.cellCounts[rowIdx]===0 && splitIsCustom && !exprData._rowPrimaryIdx && rowIdx===0)
+                include = false;
             if (include) {
                 filteredData.metaLabels.push(exprData.metaLabels[rowIdx]);
                 filteredData.rows.push(exprData.rows[rowIdx]);
                 filteredData.cellCounts.push(exprData.cellCounts[rowIdx]);
+                filteredData._origRowIdx.push(rowIdx);
             }
         }
+        $("#tpExprShowAllRows").toggle(filteredData.metaLabels.length < exprData.metaLabels.length);
         buildExprDotplot(parentDomId, filteredData);
+        exprViewSave(exprData);
+    }
+
+    // rows hidden with the x next to their label when there is a subsplit: the filter panels can only
+    // hide whole split or subsplit values, not one combination of them
+    var gExprHiddenRows = null; // {key: "split|subsplit", labels: Set}
+
+    function exprHideRow(exprData, origRowIdx) {
+        /* the user clicked the x next to a row label of the dot plot: hide this row */
+        if (!exprData._rowPrimaryIdx) {
+            // no subsplit: uncheck it in the 'Filter by' panel, which can show it again
+            let panelId = "tpExprSplitFilterPanel";
+            let panel = getById(panelId);
+            let box = panel ? panel.querySelector(".tpExprFilterCheck[data-idx='"+origRowIdx+"']") : null;
+            if (box) {
+                box.checked = false;
+                getById(panelId+"SelectAll").checked = false;
+                updateExprFilterBtnText(panelId, "tpExprSplitFilterBtn", panel.querySelectorAll(".tpExprFilterCheck").length);
+                buildExprDotplotFiltered("tpExprViewPlot", exprData);
+                return;
+            }
+        }
+        let key = exprRowOrderKey(exprData);
+        if (!gExprHiddenRows || gExprHiddenRows.key!==key)
+            gExprHiddenRows = {"key": key, "labels": new Set()};
+        gExprHiddenRows.labels.add(exprData.metaLabels[origRowIdx]);
+        buildExprDotplotFiltered("tpExprViewPlot", exprData);
+    }
+
+    function onExprRenameClick() {
+        /* 'Rename' next to the split field of the gene expression view: rename its values, then show the
+         * view again, split by the new custom field, with the same genes, row order and hidden rows */
+        let exprData = db.exprData;
+        if (!exprData || gExprLoading)
+            return;
+        let metaInfo = db.findMetaInfo(exprData.metaFieldName);
+        if (!metaInfo || metaInfo.type!=="enum" || !metaInfo.arr)
+            return;
+        let counts = new Array(metaInfo.ui.shortLabels.length).fill(0);
+        for (let i=0; i < metaInfo.arr.length; i++)
+            counts[metaInfo.arr[i]]++;
+        let rows = [];
+        for (let i=0; i < counts.length; i++)
+            if (counts[i] > 0)
+                rows.push({"label": metaInfo.ui.shortLabels[i], "intKey": i, "count": counts[i]});
+        let oldLabels = metaInfo.ui.shortLabels.slice();
+
+        showRenameDialog(metaInfo, rows, function(fieldName, newNames) {
+            exprViewSave(exprData);
+            let state = userSettingLocalLoad(exprViewKey()) || {};
+            let rename = function(label) {
+                let i = oldLabels.indexOf(label);
+                return (i===-1) ? label : newNames[i];
+            };
+            let renameList = function(labels) {
+                if (!Array.isArray(labels))
+                    return labels;
+                let out = [];
+                for (let l of labels.map(rename))
+                    if (out.indexOf(l)===-1)
+                        out.push(l);
+                return out;
+            };
+            let renameOffList = function(labels) {
+                /* a merged value stays hidden only if all values merged into it were hidden */
+                if (!Array.isArray(labels))
+                    return labels;
+                return renameList(labels).filter(function(newLabel) {
+                    return rows.every(function(r) {
+                        return newNames[r.intKey]!==newLabel || labels.indexOf(r.label)!==-1;
+                    });
+                });
+            };
+            state.meta = fieldName;
+            if (!state.subsplit) { // with a subsplit, the rows are combinations of two values
+                state.rowOrder = renameList(state.rowOrder);
+                state.hidden = renameOffList(state.hidden);
+            } else {
+                state.rowOrder = null;
+                state.hidden = null;
+            }
+            state.splitOff = renameOffList(state.splitOff);
+            if (state.hidden && state.hidden.length===0)
+                state.hidden = null;
+            // the combo boxes list the fields by index and the new field is added first, so build it again
+            closeExprView();
+            buildExprViewWindowWith(state);
+        });
+    }
+
+    function onExprShowAllRowsClick() {
+        /* 'Show all' next to the filters: show all rows again */
+        gExprHiddenRows = null;
+        for (let panelId of ["tpExprSplitFilterPanel", "tpExprSubsplitFilterPanel"]) {
+            let panel = getById(panelId);
+            if (!panel)
+                continue;
+            let boxes = panel.querySelectorAll(".tpExprFilterCheck");
+            boxes.forEach(function(b) { b.checked = true; });
+            let allBox = getById(panelId+"SelectAll");
+            if (allBox)
+                allBox.checked = true;
+            let btnId = (panelId==="tpExprSplitFilterPanel") ? "tpExprSplitFilterBtn" : "tpExprSubsplitFilterBtn";
+            updateExprFilterBtnText(panelId, btnId, boxes.length);
+        }
+        if (db.exprData)
+            buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
     }
 
     function onExprExportSvgClick() {
@@ -10939,7 +13334,11 @@ var cellbrowser = function() {
             alert("No dot plot to export yet.");
             return;
         }
-        let svgText = new XMLSerializer().serializeToString(svgEl);
+        // the x icons to remove genes and hide rows are only for the screen
+        let svgCopy = svgEl.cloneNode(true);
+        for (let el of svgCopy.querySelectorAll(".tpExprUiOnly"))
+            el.remove();
+        let svgText = new XMLSerializer().serializeToString(svgCopy);
         if (svgText.indexOf("xmlns=")===-1)
             svgText = svgText.replace("<svg", "<svg xmlns='http://www.w3.org/2000/svg'");
         let blob = new Blob([svgText], {type: "image/svg+xml"});
@@ -10956,8 +13355,8 @@ var cellbrowser = function() {
             return;
         }
         let rowLabel = (exprData.metaFieldLabel || "Cluster").replace(/_/g, " ");
-        let lines = [[rowLabel, "Cell count", "Gene", "Percent expressed", "Avg expression"].join("\t")];
-        for (let rowIdx=0; rowIdx < exprData.rows.length; rowIdx++) {
+        let lines = [[sheetText(rowLabel), "Cell count", "Gene", "Percent expressed", "Avg expression"].join("\t")];
+        for (let rowIdx of exprRowDisplayOrder(exprData)) {
             let label = exprData.metaLabels[rowIdx];
             let cellCount = exprData.cellCounts[rowIdx];
             let row = exprData.rows[rowIdx];
@@ -10966,7 +13365,7 @@ var cellbrowser = function() {
                 let nonZeroCount = row[colIdx][0];
                 let avg = row[colIdx][1];
                 let pct = (cellCount!==0) ? (100*nonZeroCount/cellCount) : 0;
-                lines.push([label, cellCount, sym, pct.toFixed(2), avg.toFixed(4)].join("\t"));
+                lines.push([sheetText(label), cellCount, sheetText(sym), pct.toFixed(2), avg.toFixed(4)].join("\t"));
             }
         }
         let blob = new Blob([lines.join("\n")], {type: "text/tab-separated-values"});
@@ -10974,13 +13373,2356 @@ var cellbrowser = function() {
         window.saveAs(blob, "dotplot_"+dsName+".tsv");
     }
 
+    // ---- Proportion plot: compare the composition of one categorical field (e.g. cell type) between the
+    // values of another one (e.g. sex). Statistics as in propeller (Phipson et al. 2022), see cbStats.js.
+    // Everything runs in the browser and only uses the cell annotations, never the expression matrix. ----
+
+    var gProp = null; // {groupField, compareField, sampleField, transform, orient, onlySel, guessed, res}
+    // field name patterns, the most likely first: a donor field is better than a sample (library) field
+    var cPropSampleRes = [/donor/i, /patient/i, /individual/i, /subject/i, /^(animal|mouse|source)([-_. ]?id)?$/i, /sample/i, /orig\.?ident/i, /replicate/i];
+    var cPropCompareRes = [/diagnosis|disease|condition|status/i, /treatment|genotype/i, /^sex$|gender/i, /age|stage/i,
+        /group/i, /tissue|region/i];
+
+    function propFirstMatch(fields, regexes) {
+        /* the first field whose name or label matches the first regex that matches anything */
+        for (let re of regexes)
+            for (let f of fields)
+                if (re.test(f.name) || re.test(f.label || ""))
+                    return f.name;
+        return null;
+    }
+
+    function propEnumFields(minVals, maxVals) {
+        /* the categorical fields with minVals to maxVals values */
+        return db.getMetaFields().filter(function(f) {
+            if (f.type!=="enum" || !f.valCounts)
+                return false;
+            let n = f.valCounts.length;
+            return n>=minVals && n<=maxVals;
+        });
+    }
+
+    function propGuessSampleField() {
+        /* a field that looks like the donor / sample field, or null */
+        return propFirstMatch(propEnumFields(2, 500), cPropSampleRes);
+    }
+
+    // ---- URL views: a dialog whose settings are in one URL argument (a JSURL object) while it is open, so
+    // a copied URL opens it again with the same settings. The settings are also kept per dataset in
+    // localStorage, the defaults for the next time the dialog opens. To use it for a dialog:
+    //   urlViewRegister("myArg", openFunc)   openFunc(fromUrl) opens the dialog, called at page load when
+    //                                        the URL has myArg=
+    //   urlViewLoad("myArg", fromUrl)        the settings object from the URL or localStorage, or null
+    //   urlViewSave("myArg", obj, urlOnly)   after every change; keys in urlOnly (e.g. things that depend
+    //                                        on the selection) go into the URL but not into localStorage
+    //   urlViewClose("myArg")                when the dialog is closed, removes the URL argument
+    // Validate what urlViewLoad returns: it comes from a URL and may be for another dataset. ----
+
+    var gUrlViews = {}; // URL argument name -> function(fromUrl) that opens the view
+
+    function urlViewRegister(urlVar, openFunc) {
+        gUrlViews[urlVar] = openFunc;
+    }
+
+    function urlViewAnyInUrl() {
+        /* true if the URL opens a registered view */
+        return Object.keys(gUrlViews).some(function(v) { return getVar(v)!==undefined; });
+    }
+
+    function urlViewOpenFromUrl() {
+        /* at page load: open every registered view that has its argument in the URL */
+        for (let v of Object.keys(gUrlViews))
+            if (getVar(v)!==undefined)
+                gUrlViews[v](true);
+    }
+
+    function urlViewStoreKey(urlVar) {
+        return db.name+"|urlView|"+urlVar;
+    }
+
+    function urlViewLoad(urlVar, fromUrl) {
+        /* the settings object from the URL (fromUrl) or from localStorage, or null if none or not valid */
+        try {
+            let st = fromUrl ? JSURL.parse(getVar(urlVar)) : JSON.parse(localStorage.getItem(urlViewStoreKey(urlVar)));
+            return (st && typeof st==="object" && !Array.isArray(st)) ? st : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function urlViewSave(urlVar, settings, urlOnly) {
+        /* write the settings to the URL and, without the keys in the array urlOnly, to localStorage.
+         * Opening the view adds a history entry, a change while it is open only replaces it. */
+        let oldReplace = gHistoryReplace;
+        gHistoryReplace = oldReplace || getVar(urlVar)!==undefined;
+        let o = {};
+        o[urlVar] = JSURL.stringify(settings);
+        try {
+            changeUrl(o);
+        } finally {
+            gHistoryReplace = oldReplace;
+        }
+        let local = Object.assign({}, settings);
+        for (let k of (urlOnly || []))
+            delete local[k];
+        try {
+            localStorage.setItem(urlViewStoreKey(urlVar), JSON.stringify(local));
+        } catch (e) {
+            // localStorage blocked or full: the settings are only in the URL
+        }
+    }
+
+    function urlViewClose(urlVar) {
+        /* the view was closed: remove its URL argument. localStorage keeps the settings. */
+        let o = {};
+        o[urlVar] = null;
+        changeUrl(o);
+    }
+
+    // The proportion plot settings in the URL argument prop=: g=group field, c=compare field,
+    // s=sample field ("" = none), t=transform, o=orientation, sel=1 only the selected cells (URL only).
+    urlViewRegister("prop", openPropView);
+
+    function propSaveSettings() {
+        let st = {"g": gProp.groupField, "c": gProp.compareField || "", "s": gProp.sampleField || "",
+            "t": gProp.transform, "o": gProp.orient};
+        if (gProp.onlySel)
+            st.sel = 1;
+        let urlOnly = ["sel", "gadd"];
+        if (gProp.gAdd && gProp.gAdd.length) st.gadd = gProp.gAdd;
+        if (gProp.res && gProp.res.many && gProp.res.compInfo.name===gProp.compareField) {
+            // the value lists are only for this compared field, so keep them in the URL only
+            st.ref = gProp.res.refIdx.map(function(c) { return gProp.res.names[c]; });
+            st.ign = gProp.res.ignIdx.map(function(c) { return gProp.res.names[c]; });
+            st.min = gProp.minCells;
+            if (gProp.picks && gProp.picksUser) st.pick = gProp.picks;
+            if (gProp.volcano) st.v = 1;
+            urlOnly = urlOnly.concat(["ref", "ign", "pick"]);
+        }
+        urlViewSave("prop", st, urlOnly);
+    }
+    function propApplySettings(st) {
+        /* set gProp from a settings object. Fields that are not in this dataset or not allowed are ignored. */
+        if (!st)
+            return;
+        function isIn(fields, name) {
+            return fields.some(function(f) { return f.name===name; });
+        }
+        if (typeof st.g==="string" && isIn(propEnumFields(2, 100000), st.g))
+            gProp.groupField = st.g;
+        let compFields = propEnumFields(2, cPropMaxCompare).filter(function(f) { return f.name!==gProp.groupField; });
+        if (typeof st.c==="string" && isIn(compFields, st.c) && st.c!==gProp.compareField) {
+            gProp.compareField = st.c;
+            propResetValues();
+        }
+        else if (gProp.compareField===gProp.groupField)
+            gProp.compareField = compFields.length ? compFields[0].name : null;
+        if (st.s==="") {
+            gProp.sampleField = null;
+            gProp.guessed = false;
+        } else if (typeof st.s==="string" && st.s!==gProp.groupField && st.s!==gProp.compareField &&
+                isIn(propEnumFields(2, 5000), st.s)) {
+            gProp.sampleField = st.s;
+            gProp.guessed = false;
+        }
+        if (gProp.sampleField===gProp.groupField || gProp.sampleField===gProp.compareField)
+            gProp.sampleField = null;
+        if (st.t==="logit" || st.t==="asin")
+            gProp.transform = st.t;
+        if (st.o==="group" || st.o==="level")
+            gProp.orient = st.o;
+        if ("sel" in st)
+            gProp.onlySel = (st.sel===1 || st.sel==="1");
+        // many-values mode: value names, unknown names are ignored when they are used
+        let strList = function(x) {
+            if (x==="") return []; // JSURL writes an empty array as an empty string
+            return Array.isArray(x) ? x.filter(function(v) { return typeof v==="string" || typeof v==="number"; }).map(String) : null;
+        };
+        if (strList(st.gadd)) gProp.gAdd = strList(st.gadd);
+        if (strList(st.ref)) gProp.ref = strList(st.ref);
+        if (strList(st.ign)) gProp.ign = strList(st.ign);
+        if (strList(st.pick)) { gProp.picks = strList(st.pick).slice(0, cPropMaxPicks); gProp.picksUser = true; }
+        if ("v" in st) gProp.volcano = (st.v===1 || st.v==="1");
+        let minCells = parseInt(st.min);
+        if (minCells >= 1) gProp.minCells = minCells;
+    }
+
+    function propResetValues() {
+        /* the compared field changed: the value lists were for the old one */
+        gProp.ref = null; gProp.ign = null; gProp.picks = null; gProp.picksUser = false; gProp.cur = null; gProp.search = ""; gProp.page = 0;
+    }
+
+    function openPropView(fromUrl) {
+        /* Tools > Proportion plot: open the dialog. fromUrl: take the settings from the prop= URL argument */
+        if (!cbPropCmpEnabled())
+            return;
+        if (!db || !db.conf || !db.conf.metaFields) {
+            alert("Please open a dataset first.");
+            return;
+        }
+        let groupCands = propEnumFields(2, 100000);
+        if (groupCands.length < 2) {
+            alert("The proportion plot needs two categorical cell annotations, e.g. cell type and sex. This dataset does not have them.");
+            return;
+        }
+        if (!gProp || gProp.dataset!==db.name) {
+            let groupField = db.conf.clusterField || db.getDefaultColorField();
+            if (!db.findMetaInfo(groupField) || db.findMetaInfo(groupField).type!=="enum")
+                groupField = groupCands[0].name;
+            let sampleField = null, guessed = false;
+            if (db.conf.sampleField && db.findMetaInfo(db.conf.sampleField))
+                sampleField = db.conf.sampleField;
+            else {
+                sampleField = propGuessSampleField();
+                guessed = (sampleField!==null);
+            }
+            let compCands = propEnumFields(2, 20).filter(function(f) { return f.name!==groupField && f.name!==sampleField; });
+            let compareField = propFirstMatch(compCands, cPropCompareRes) || (compCands.length ? compCands[0].name : null);
+            // a perturbation dataset: compare each perturbation with the controls
+            let pertInfo = db.conf.perturbationField ? db.findMetaInfo(db.conf.perturbationField) : null;
+            if (pertInfo && pertInfo.type==="enum" && pertInfo.name!==groupField && pertInfo.name!==sampleField &&
+                    pertInfo.valCounts && pertInfo.valCounts.length >= 2 && pertInfo.valCounts.length <= cPropMaxCompare)
+                compareField = pertInfo.name;
+            gProp = {"dataset": db.name, "groupField": groupField, "compareField": compareField, "sampleField": sampleField,
+                "guessed": guessed, "transform": "logit", "orient": "group", "onlySel": false,
+                "ref": null, "ign": null, "minCells": 100, "picks": null, "cur": null, "search": ""};
+            propApplySettings(urlViewLoad("prop", false));
+        }
+        if (fromUrl)
+            propApplySettings(urlViewLoad("prop", true));
+        propBuildDialog();
+        propRun();
+    }
+
+    function propFieldOptions(fields, selName, withNone) {
+        let htmls = [];
+        if (withNone)
+            htmls.push("<option value=''"+(selName ? "" : " selected")+">None</option>");
+        for (let f of fields)
+            htmls.push("<option value='"+htmlEscape(f.name)+"'"+(f.name===selName ? " selected" : "")+">"+
+                htmlEscape(f.label || f.name)+" ("+f.valCounts.length+")</option>");
+        return htmls.join("");
+    }
+
+    function propBuildDialog() {
+        /* the dialog is its own element, not #tpDialog, so other dialogs do not replace it */
+        $("#tpPropDialog").remove();
+        let groupFields = propEnumFields(2, 100000);
+        let compFields = propEnumFields(2, cPropMaxCompare).filter(function(f) { return f.name!==gProp.groupField; });
+        let many = propIsMany();
+        let sampleFields = propEnumFields(2, 5000).filter(function(f) {
+            return f.name!==gProp.groupField && f.name!==gProp.compareField; });
+        let selCount = renderer.getSelection().length;
+        let h = [];
+        h.push("<div id='tpPropDialog' title='Proportion plot: compare cell type composition'>");
+        h.push("<div class='tpPropControls' style='display:flex; flex-wrap:wrap; gap:6px 18px; align-items:center'>");
+        h.push("<label>Group cells by <select id='tpPropGroup' class='tpPropSel'>"+propFieldOptions(groupFields, gProp.groupField)+"</select></label>");
+        h.push("<label>Compare <select id='tpPropCompare' class='tpPropSel'>"+
+            (compFields.length ? propFieldOptions(compFields, gProp.compareField) : "<option value=''>No other categorical field</option>")+"</select></label>");
+        h.push("<label>Biological replicate (sample) <select id='tpPropSample' class='tpPropSel'"+(sampleFields.length ? "" : " disabled")+">"+
+            propFieldOptions(sampleFields, gProp.sampleField, true)+"</select></label>");
+        h.push("<span id='tpPropGuessNote' style='color:#a60'></span>");
+        let groupInfo = db.findMetaInfo(gProp.groupField);
+        if (groupInfo && groupInfo.valCounts.length > 60 && !many)
+            h.push("<span style='color:#a60'>"+groupInfo.valCounts.length+" groups make the bars hard to read. "+
+                "<a href='#' id='tpPropSwap' style='color:#1a5fb4; text-decoration:underline'>Compare each value of "+
+                htmlEscape(groupInfo.label || groupInfo.name)+" with a reference instead</a></span>");
+        h.push("</div>");
+        h.push("<div style='margin-top:6px; display:flex; flex-wrap:wrap; gap:6px 18px; align-items:center'>");
+        if (many) {
+            h.push("<label style='display:flex; align-items:center; gap:4px'>Reference <select id='tpPropRef' multiple style='width:260px'></select></label>");
+            h.push("<label style='display:flex; align-items:center; gap:4px'>Ignore <select id='tpPropIgn' multiple style='width:260px'></select></label>");
+            h.push("<label>Test values with at least <input id='tpPropMin' type='number' min='1' step='10' value='"+gProp.minCells+
+                "' style='width:70px'> cells</label>");
+        } else {
+            h.push("<label><input type='radio' name='tpPropOrient' value='group'"+(gProp.orient==="group" ? " checked" : "")+"> One bar per group</label>");
+            h.push("<label><input type='radio' name='tpPropOrient' value='level'"+(gProp.orient==="level" ? " checked" : "")+"> Composition of each compared value</label>");
+        }
+        if (selCount > 0)
+            h.push("<label><input type='checkbox' id='tpPropOnlySel'"+(gProp.onlySel ? " checked" : "")+"> Only the "+selCount+" selected cells</label>");
+        h.push("<button id='tpPropAdvButton'>Advanced...</button>");
+        h.push("<button id='tpPropDlCounts'>Download counts (TSV)</button>");
+        h.push("<button id='tpPropDlResults'>Download table (TSV)</button>");
+        h.push("<a href='#' id='tpPropHelp' style='color:#1a5fb4; text-decoration:underline'>Help on statistics</a>");
+        h.push("</div>");
+        h.push("<div id='tpPropHeader' style='margin:8px 0; padding:6px; background:#f4f4f4; border-radius:3px'></div>");
+        if (many) {
+            h.push("<div style='display:flex; align-items:center; gap:8px; margin-bottom:4px'><span id='tpPropTopText'></span>"+
+                "<button id='tpPropVolcBtn'>"+(gProp.volcano ? "Bar chart" : "Volcano plot")+"</button></div>");
+            h.push("<div style='margin-bottom:8px; display:flex; align-items:center; gap:8px'>Values shown "+
+                "<select id='tpPropPicks' multiple style='flex:1'></select></div>");
+            h.push("<div id='tpPropVolcRow' style='display:"+(gProp.volcano ? "flex" : "none")+"; gap:20px; align-items:flex-start; margin-bottom:10px'>");
+            h.push("<div style='flex:3; min-width:0'><div style='font-size:12px; color:#666'>One dot per value and group, colored by group if "+
+                "significant. Hover for details, click to show the value below.</div>"+
+                "<div id='tpPropVolcWrap' style='position:relative; height:400px'><canvas id='tpPropVolcano'></canvas></div></div>");
+            h.push("<div style='flex:2; min-width:0'><div style='display:flex; gap:8px; align-items:center; font-size:12px'>"+
+                "<input id='tpPropSearch' type='search' placeholder='Search values...' style='width:160px; padding:2px 6px' value='"+
+                htmlEscape(gProp.search || "")+"'><span id='tpPropPager'></span></div>"+
+                "<div id='tpPropTable' style='height:376px; overflow:auto; margin-top:4px'></div></div>");
+            h.push("</div>");
+            h.push("<div id='tpPropTip' style='display:none; position:fixed; z-index:20000; background:#fff; border:1px solid #aaa; "+
+                "padding:4px 6px; font-size:12px; pointer-events:none; max-width:360px'></div>");
+        }
+        if (!many)
+            h.push("<div id='tpPropTopNote' style='margin-bottom:6px'></div>");
+        h.push("<div style='display:flex; gap:20px; align-items:flex-start'>");
+        h.push("<div style='flex:3; min-width:0'><div id='tpPropCaption' style='font-size:12px; color:#666'></div>"+
+            "<div style='position:relative; height:380px'><canvas id='tpPropBars'></canvas></div></div>");
+        h.push("<div style='flex:2; min-width:0'><div id='tpPropStripTitle' style='font-size:12px; color:#666'>Click a bar or a table row to see the values of each sample.</div>"+
+            "<div style='position:relative; height:380px'><canvas id='tpPropStrip'></canvas></div></div>");
+        h.push("</div>");
+        if (!many)
+            h.push("<div id='tpPropTable' style='margin-top:10px'></div>");
+        else
+            h.push("<div id='tpPropPickTable' style='margin-top:10px"+(gProp.volcano ? "; display:none" : "")+"'></div>");
+        h.push("</div>");
+        $(document.body).append(h.join(""));
+        $("#tpPropDialog").dialog({
+            modal: true,
+            width: Math.min(1400, $(window).width()-40),
+            height: $(window).height()-40,
+            close: function() { $(this).dialog("destroy").remove(); urlViewClose("prop"); }
+        });
+
+        $("#tpPropGroup").change(function() { gProp.groupField = this.value; gProp.gAdd = null; propBuildDialog(); propRun(); });
+        $("#tpPropCompare").change(function() { gProp.compareField = this.value; propResetValues(); propBuildDialog(); propRun(); });
+        $("#tpPropSwap").click(function(ev) {
+            ev.preventDefault();
+            let old = gProp.groupField;
+            let cands = propEnumFields(2, 100).filter(function(f) { return f.name!==old && f.name!==gProp.sampleField; });
+            let clu = db.conf.clusterField && cands.some(function(f) { return f.name===db.conf.clusterField; }) ? db.conf.clusterField : null;
+            gProp.groupField = clu || (cands.length ? cands.sort(function(a, b) { return b.valCounts.length - a.valCounts.length; })[0].name : old);
+            gProp.compareField = old;
+            gProp.gAdd = null;
+            propResetValues();
+            propBuildDialog();
+            propRun();
+        });
+        $("#tpPropVolcBtn").click(function() {
+            gProp.volcano = !gProp.volcano;
+            $(this).text(gProp.volcano ? "Bar chart" : "Volcano plot");
+            $("#tpPropVolcRow").css("display", gProp.volcano ? "flex" : "none");
+            $("#tpPropPickTable").toggle(!gProp.volcano);
+            propSaveSettings();
+            if (gProp.res && gProp.res.many) { propDrawVolcano(); propDrawManyTable(); }
+        });
+        $("#tpPropMin").change(function() {
+            gProp.minCells = Math.max(1, parseInt(this.value) || 100);
+            this.value = gProp.minCells;
+            propRun();
+        });
+        $("#tpPropSearch").on("input", function() {
+            gProp.search = this.value;
+            gProp.page = 0;
+            clearTimeout(gProp.searchTimer);
+            gProp.searchTimer = setTimeout(function() {
+                if (gProp.res && gProp.res.many) { propDrawManyTable(); propDrawVolcano(); }
+            }, 200);
+        });
+        $("#tpPropSample").change(function() { gProp.sampleField = this.value || null; gProp.guessed = false; propRun(); });
+        $("input[name='tpPropOrient']").change(function() { gProp.orient = this.value; propSaveSettings(); propDraw(); });
+        $("#tpPropOnlySel").change(function() { gProp.onlySel = this.checked; propRun(); });
+        $("#tpPropAdvButton").click(propShowAdvanced);
+        $("#tpPropDlCounts").click(propDownloadCounts);
+        $("#tpPropDlResults").click(propDownloadResults);
+        $("#tpPropHelp").click(function(ev) { ev.preventDefault(); propShowHelp(); });
+    }
+
+    function propShowHelp() {
+        let h = ["<div>",
+            "<p>The proportion plot asks whether the share of each group (e.g. a cell type) differs between the values of another field ",
+            "(e.g. sex or disease).</p>",
+            "<p><b>With a biological replicate field</b> (donor, patient, animal), and when every donor has only one value of the compared field, ",
+            "the test uses the propeller method (Phipson et al., Bioinformatics 2022). For each donor and group, it computes the proportion of the ",
+            "donor's cells in that group and transforms it (logit by default, see Advanced...). Then a moderated t-test (two values) or F-test ",
+            "(more than two) compares the donors. The p-values are adjusted for the number of groups with Benjamini-Hochberg. ",
+            "The unit is the donor, not the cell: 10 donors with 5,000 cells each are 10 data points.</p>",
+            "<p><b>Without a replicate field</b>, or when the compared field changes within a donor (e.g. cell cycle phase), there are no p-values. ",
+            "The table then shows the pooled proportions and the observed/expected ratio. A test on the cell counts would treat every cell as ",
+            "independent, but cells of one donor are not, and the p-values would be far too small.</p>",
+            "<p><b>Fields with more than "+cPropFewValues+" values</b>, e.g. the targets of a CRISPR screen: every value is compared with a ",
+            "reference, the control values (guessed from names like Non_target or Safe_target) or all other cells. ",
+            "If the values change within each sample (cells with different targets in the same animal), the test is paired: in every sample ",
+            "with at least "+cPropMinPairCells+" cells on both sides, it takes the proportion of each group among the value's cells minus ",
+            "its proportion among the sample's reference cells. The samples are combined with a random-effects meta-analysis ",
+            "(DerSimonian-Laird): every sample is weighted by its binomial sampling variance, so a sample with 5 cells counts less than ",
+            "one with 50, and the variation between samples is added. A plain t-test over the samples would fail here: a value often has ",
+            "20 cells in a sample, so in a rare group its proportion is 0 in almost every sample, and the t-test then sees almost no ",
+            "variance and gives far too small p-values. Raw proportions are used because a transform (logit, arcsin) is biased when ",
+            "one side has 20 cells and the other thousands. If every sample has ",
+            "one value, propeller compares the samples with the value against the reference samples. ",
+            "The FDR is computed over all values and groups together. Values with fewer cells than the minimum are listed in the table, ",
+            "but not tested.</p>",
+            "<p>Things to check before trusting a result:</p>",
+            "<ul><li>The plot uses only the cell annotations, not the expression matrix.</li>",
+            "<li>The proportions mean something only if the cells were not subsampled per cluster, sorted or enriched for some populations, ",
+            "or merged into metacells.</li>",
+            "<li>A different clustering resolution gives different results.</li>",
+            "<li>If the compared field goes together with a batch (all patients in one run, all controls in another), the two effects cannot be told apart.</li>",
+            "<li>There is no correction for covariates such as age.</li></ul></div>"];
+        $("#tpPropHelpDialog").remove();
+        $(document.body).append("<div id='tpPropHelpDialog' title='Proportion plot: statistics'>"+h.join("")+"</div>");
+        $("#tpPropHelpDialog").dialog({width: 700, modal: true, close: function() { $(this).dialog("destroy").remove(); }});
+    }
+
+    function propShowAdvanced() {
+        /* dialog with the transform choice and when to use which */
+        let radio = function(val, label) {
+            return "<label style='display:block; margin-top:8px'><input type='radio' name='tpPropTransform' value='"+val+"'"+
+                (gProp.transform===val ? " checked" : "")+"> <b>"+label+"</b></label>";
+        };
+        let h = ["<div>",
+            "<p>Before the test, the proportion of every sample is transformed. Proportions close to 0 or 1 vary less than proportions ",
+            "close to 0.5, and the t-test expects the same spread everywhere. The transform corrects for this.</p>",
+            radio("logit", "logit (default)"),
+            "<div style='margin-left:22px'>log(p / (1-p)), with 0.5 cells added to every count so that zero counts work. ",
+            "It stretches small proportions, so it finds changes in rare cell types well. ",
+            "This is the propeller default, use it unless you have a reason not to.</div>",
+            radio("asin", "arcsin square root"),
+            "<div style='margin-left:22px'>asin(sqrt(p)). It does not need the added 0.5 cells. Try it when many samples have zero or very few ",
+            "cells in a group, for example small samples or very rare cell types. With logit, the added 0.5 cells then decide a large part of the ",
+            "result. It is less sensitive for rare cell types.</div>",
+            "<p style='margin-top:12px'>The transform only changes the moderated t or F and the p-values in the table. The bars and the sample ",
+            "plot always show the plain proportions, so they look the same with both transforms. It has no effect without a replicate field, as ",
+            "there are no p-values then.</p></div>"];
+        $("#tpPropAdvDialog").remove();
+        $(document.body).append("<div id='tpPropAdvDialog' title='Proportion plot: advanced'>"+h.join("")+"</div>");
+        $("#tpPropAdvDialog").dialog({width: 600, modal: true, close: function() { $(this).dialog("destroy").remove(); },
+            buttons: {"Close": function() { $(this).dialog("close"); }}});
+        $("input[name='tpPropTransform']").change(function() { gProp.transform = this.value; propRun(); });
+    }
+
+    function propRun() {
+        /* load the fields, count, decide the mode, compute the statistics, draw */
+        let names = [gProp.groupField, gProp.compareField];
+        if (!gProp.compareField) {
+            $("#tpPropHeader").text("This dataset has no categorical field with 2 to 20 values to compare.");
+            return;
+        }
+        propSaveSettings();
+        if (gProp.sampleField)
+            names.push(gProp.sampleField);
+        $("#tpPropHeader").text("Loading the cell annotations...");
+        $("#tpPropGuessNote").text(gProp.guessed && gProp.sampleField ? "Guessed from the field name, please check." : "");
+        let runId = gProp.runId = (gProp.runId || 0) + 1;
+        Promise.all(names.map(function(n) { return promiseMeta(n); })).then(function(infos) {
+            if (runId!==gProp.runId) return; // the settings changed while loading
+            if (infos[1].valCounts.length <= cPropFewValues) {
+                gProp.res = propCompute(infos[0], infos[1], infos.length > 2 ? infos[2] : null);
+                propDraw();
+                return;
+            }
+            $("#tpPropHeader").text("Comparing "+infos[1].valCounts.length.toLocaleString("en-US")+" values with the reference...");
+            // wait a moment, so the message is shown before the page is busy
+            setTimeout(function() {
+                if (runId!==gProp.runId || !getById("tpPropDialog")) return;
+                let t0 = performance.now();
+                try {
+                    gProp.res = propComputeMany(infos[0], infos[1], infos.length > 2 ? infos[2] : null);
+                } catch (e) {
+                    console.error(e);
+                    $("#tpPropHeader").text("Could not compute the comparison: "+e);
+                    return;
+                }
+                if (DEBUG) console.log("proportion plot, many values, computed in "+(performance.now()-t0)+" ms");
+                propInitValueCombos();
+                propSaveSettings();
+                propDrawMany();
+            }, 30);
+        }).catch(function(err) {
+            $("#tpPropHeader").text("Could not load the cell annotations: "+err);
+        });
+    }
+
+    function propCompute(groupInfo, compInfo, sampleInfo) {
+        /* count cells and run the statistics. Returns everything that propDraw and the downloads need. */
+        let G = groupInfo.valCounts.length, C = compInfo.valCounts.length;
+        let S = sampleInfo ? sampleInfo.valCounts.length : 1;
+        let gArr = groupInfo.arr, cArr = compInfo.arr, sArr = sampleInfo ? sampleInfo.arr : null;
+        let mask = null;
+        if (gProp.onlySel) {
+            let sel = renderer.getSelection();
+            if (sel.length > 0) {
+                mask = new Uint8Array(gArr.length);
+                for (let id of sel) mask[id] = 1;
+            }
+        }
+        // one pass: count[s][g][c]
+        let cnt = new Uint32Array(S*G*C);
+        let n = gArr.length;
+        for (let i=0; i < n; i++) {
+            if (mask && !mask[i]) continue;
+            let s = sArr ? sArr[i] : 0;
+            cnt[(s*G + gArr[i])*C + cArr[i]]++;
+        }
+        let res = {"G": G, "C": C, "S": S, "cnt": cnt, "groupInfo": groupInfo, "compInfo": compInfo, "sampleInfo": sampleInfo,
+            "groupLabels": groupInfo.ui.shortLabels || groupInfo.valCounts.map(function(v) { return v[0]; }),
+            "compLabels": compInfo.ui.shortLabels || compInfo.valCounts.map(function(v) { return v[0]; }),
+            "sampleLabels": sampleInfo ? (sampleInfo.ui.shortLabels || sampleInfo.valCounts.map(function(v) { return v[0]; })) : null,
+            "warnings": []};
+        // pooled counts[g][c]
+        let pooled = [];
+        for (let g=0; g < G; g++) pooled.push(new Float64Array(C));
+        for (let s=0; s < S; s++)
+            for (let g=0; g < G; g++)
+                for (let c=0; c < C; c++)
+                    pooled[g][c] += cnt[(s*G+g)*C+c];
+        res.pooled = pooled;
+        res.groupTotals = pooled.map(function(row) { return row.reduce(function(a, b) { return a+b; }, 0); });
+        res.total = res.groupTotals.reduce(function(a, b) { return a+b; }, 0);
+        res.compTotals = new Float64Array(C);
+        for (let g=0; g < G; g++) for (let c=0; c < C; c++) res.compTotals[c] += pooled[g][c];
+
+        // Decide the mode. Mode A needs a replicate field, and the compared field must be (almost) constant
+        // within each sample: it is then a property of the donor, and the donors are the replicates.
+        // Why no tests on cell counts (chi-square, Fisher): the cells of one donor are not independent, so with
+        // thousands of cells every donor-to-donor difference would come out "significant".
+        // Why no pseudo-replicates (splitting a sample's cells randomly, as scanpro does): that only gives the
+        // multinomial sampling variance, not the biological variance between donors. With one sample per
+        // compared value, the comparison is fully confounded with the sample and no method can fix that.
+        res.mode = "B";
+        if (!sampleInfo) {
+            res.reason = "no replicate field selected";
+            return res;
+        }
+        let sampleLevel = new Int32Array(S).fill(-1), sampleTotal = new Float64Array(S);
+        let mixed = [], slightly = [];
+        for (let s=0; s < S; s++) {
+            let perC = new Float64Array(C), tot = 0;
+            for (let g=0; g < G; g++)
+                for (let c=0; c < C; c++) {
+                    perC[c] += cnt[(s*G+g)*C+c];
+                    tot += cnt[(s*G+g)*C+c];
+                }
+            sampleTotal[s] = tot;
+            if (tot===0) continue;
+            let best = 0;
+            for (let c=1; c < C; c++) if (perC[c] > perC[best]) best = c;
+            let disagree = 1 - perC[best]/tot;
+            sampleLevel[s] = best;
+            if (disagree > 0.01) mixed.push(s);
+            else if (disagree > 0) slightly.push(s);
+        }
+        res.sampleLevel = sampleLevel;
+        res.sampleTotal = sampleTotal;
+        // per-sample proportions of each group, for the strip plot (also used in mode B)
+        if (mixed.length > 0) {
+            res.reason = "the compared field varies within samples ("+mixed.length+" of "+
+                sampleLevel.filter(function(l) { return l>=0; }).length+" samples have more than one value)";
+            // TODO v2: blocked/paired design with the sample as blocking factor for fields that vary within samples
+            return res;
+        }
+        if (slightly.length > 0)
+            res.warnings.push("In these samples, up to 1% of the cells have another value of the compared field, they were counted with the majority value: "+
+                slightly.map(function(s) { return res.sampleLabels[s]; }).join(", "));
+        // mode A: the samples with cells, their counts per group and their level
+        let samples = [];
+        for (let s=0; s < S; s++) if (sampleTotal[s] > 0) samples.push(s);
+        let presentLevels = [];
+        for (let s of samples) if (presentLevels.indexOf(sampleLevel[s])===-1) presentLevels.push(sampleLevel[s]);
+        presentLevels.sort(function(a, b) { return a-b; });
+        if (presentLevels.length < 2) {
+            res.reason = "all samples have the same value of the compared field";
+            return res;
+        }
+        res.mode = "A";
+        res.samples = samples;
+        res.levels = presentLevels;  // compare value index of each level
+        res.counts = samples.map(function(s) {
+            let row = new Float64Array(G);
+            for (let g=0; g < G; g++) for (let c=0; c < C; c++) row[g] += cnt[(s*G+g)*C+c];
+            return Array.from(row);
+        });
+        res.levelOfSample = samples.map(function(s) { return presentLevels.indexOf(sampleLevel[s]); });
+        res.nPerLevel = presentLevels.map(function(l, li) { return res.levelOfSample.filter(function(x) { return x===li; }).length; });
+        // mean of the per-sample proportions, per level and group
+        res.meanProps = presentLevels.map(function(l, li) {
+            let m = new Float64Array(G), k = 0;
+            for (let i=0; i < samples.length; i++) {
+                if (res.levelOfSample[i]!==li) continue;
+                let tot = sampleTotal[samples[i]];
+                for (let g=0; g < G; g++) m[g] += res.counts[i][g]/tot;
+                k++;
+            }
+            for (let g=0; g < G; g++) m[g] /= k;
+            return m;
+        });
+        let minN = Math.min.apply(null, res.nPerLevel);
+        if (minN < 2) {
+            res.statsNote = "No p-values: need at least 2 samples for each compared value.";
+            return res;
+        }
+        if (minN===2)
+            res.warnings.push("Low power: some compared values have only 2 samples.");
+        try {
+            // only the groups that have cells, e.g. with "only the selected cells", count for the statistics
+            let present = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0; });
+            let sub = res.counts.map(function(row) { return present.map(function(g) { return row[g]; }); });
+            let st = cbStats.propeller(sub, res.levelOfSample, {"transform": gProp.transform, "pseudocount": 0.5});
+            if (st && !st.error) {
+                let byGroup = new Array(G).fill(null);
+                present.forEach(function(g, i) { byGroup[g] = st.groups[i]; });
+                st.groups = byGroup;
+            }
+            res.stats = st;
+        } catch (e) {
+            res.statsNote = "The statistics could not be computed: "+e;
+        }
+        if (res.stats && res.stats.error) {
+            res.statsNote = "No p-values: "+res.stats.error;
+            res.stats = null;
+        }
+        return res;
+    }
+
+    function propFmtP(p) {
+        if (p===undefined || p===null || isNaN(p)) return "";
+        return p < 0.001 ? p.toExponential(1) : p.toFixed(3);
+    }
+
+    function propDraw() {
+        /* header, bar chart and table from gProp.res */
+        let res = gProp.res;
+        if (!res) return;
+        if (res.many) { propDrawMany(); return; }
+        let compName = res.compInfo.label || res.compInfo.name;
+        let header = [];
+        if (res.mode==="A")
+            header.push("<b>Mode: replicated</b> ("+res.samples.length+" samples: "+
+                res.levels.map(function(l, li) { return htmlEscape(res.compLabels[l])+" n="+res.nPerLevel[li]; }).join(", ")+")");
+        else
+            header.push("<b>Mode: descriptive only.</b> No p-values: "+htmlEscape(res.reason)+
+                ". Cells from the same sample are not independent, so cell-level tests would give misleadingly small p-values.");
+        if (res.mode==="A" && res.stats)
+            header.push("p-values from "+(gProp.transform==="asin" ? "arcsin square root" : "logit")+
+                "-transformed proportions (change this with Advanced...).");
+        if (res.statsNote) header.push(htmlEscape(res.statsNote));
+        for (let w of res.warnings) header.push("<span style='color:#a60'>"+htmlEscape(w)+"</span>");
+        $("#tpPropHeader").html(header.join("<br>"));
+
+        // bars
+        let G = res.G, C = res.C;
+        let groupColors = getFieldColors(res.groupInfo).map(function(c) { return "#"+c; });
+        let compColors = getFieldColors(res.compInfo).map(function(c) { return "#"+c; });
+        let levels = (res.mode==="A") ? res.levels : [...Array(C).keys()].filter(function(c) { return res.compTotals[c] > 0; });
+        let allGroups = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0; });
+        let groups = propShownGroups(res, allGroups, levels);
+        // frac(g, li): the share of level li in group g (one bar per group), or of group g in level li
+        let value = function(g, li) {
+            if (res.mode==="A")
+                return res.meanProps[li][g];
+            let c = levels[li];
+            return (gProp.orient==="group") ? res.pooled[g][c] : res.pooled[g][c]/res.compTotals[c];
+        };
+        let labels, datasets = [];
+        if (gProp.orient==="group") {
+            labels = groups.map(function(g) { return res.groupLabels[g]; });
+            for (let li=0; li < levels.length; li++) {
+                datasets.push({"label": res.compLabels[levels[li]], "backgroundColor": compColors[levels[li]],
+                    "data": groups.map(function(g) {
+                        let sum = 0;
+                        for (let lj=0; lj < levels.length; lj++) sum += value(g, lj);
+                        return sum > 0 ? 100*value(g, li)/sum : 0;
+                    })});
+            }
+            $("#tpPropCaption").text(res.mode==="A" ?
+                "Each bar: for each value of "+compName+", the mean proportion of the group in its samples, scaled to 100%." :
+                "Each bar: all cells of the group, by "+compName+".");
+        } else {
+            labels = levels.map(function(l) { return res.compLabels[l]; });
+            for (let g of groups)
+                datasets.push({"label": res.groupLabels[g], "backgroundColor": groupColors[g],
+                    "data": levels.map(function(l, li) { return 100*value(g, li); })});
+            if (groups.length < allGroups.length) {
+                // the groups that are not shown, so every bar still adds up to 100%
+                let shown = new Set(groups);
+                let rest = allGroups.filter(function(g) { return !shown.has(g); });
+                datasets.push({"label": "The other "+rest.length+" groups", "backgroundColor": "#dddddd",
+                    "data": levels.map(function(l, li) {
+                        let sum = 0;
+                        for (let g of rest) sum += value(g, li);
+                        return 100*sum;
+                    })});
+            }
+            $("#tpPropCaption").text(res.mode==="A" ?
+                "Each bar: the mean composition of the samples with this value." : "Each bar: all cells with this value.");
+        }
+        if (gProp.barChart) gProp.barChart.destroy();
+        let ctx = getById("tpPropBars").getContext("2d");
+        gProp.barChart = new Chart(ctx, {
+            type: "bar",
+            data: {"labels": labels, "datasets": datasets},
+            options: {
+                responsive: true, maintainAspectRatio: false, animation: false,
+                legend: {display: datasets.length <= 40, position: "right"},
+                scales: {xAxes: [{stacked: true, ticks: {autoSkip: false}}],
+                         yAxes: [{stacked: true, ticks: {min: 0, max: 100}, scaleLabel: {display: true, labelString: "%"}}]},
+                tooltips: {callbacks: {label: function(item, data) {
+                    let g, li;
+                    if (gProp.orient==="group") { g = groups[item.index]; li = item.datasetIndex; }
+                    else { g = groups[item.datasetIndex]; li = item.index; }
+                    let line = data.datasets[item.datasetIndex].label+": "+item.yLabel.toFixed(1)+"%";
+                    if (g===undefined) return line; // the other groups
+                    let nCells = propCellCount(g, li, levels);
+                    let tot = (gProp.orient==="group") ? res.groupTotals[g] : propLevelTotal(li, levels);
+                    line += " ("+nCells.toLocaleString("en-US")+" of "+tot.toLocaleString("en-US")+" cells";
+                    if (res.mode==="A")
+                        line += ", mean of "+res.nPerLevel[li]+" samples";
+                    return line+")";
+                }}},
+                onClick: function(ev, elements) {
+                    if (!elements || elements.length===0) return;
+                    let idx = elements[0]._index;
+                    if (gProp.orient==="group")
+                        propDrawStrip(groups[idx]);
+                    else {
+                        let ds = this.getElementAtEvent(ev);
+                        if (ds.length && ds[0]._datasetIndex < groups.length) propDrawStrip(groups[ds[0]._datasetIndex]);
+                    }
+                }
+            }
+        });
+        propDrawTable(groups, levels);
+        if (gProp.stripGroup!==undefined && groups.indexOf(gProp.stripGroup)!==-1)
+            propDrawStrip(gProp.stripGroup);
+        else if (gProp.stripChart) {
+            gProp.stripChart.destroy();
+            gProp.stripChart = null;
+        }
+    }
+
+    var cPropTopGroups = 20; // with more groups, only the ones with the strongest effect are shown
+
+    function propGroupEffect(res, g, levels) {
+        /* how strongly the composition of group g differs, larger = stronger: the p-value if there is one,
+         * otherwise the largest observed/expected ratio over the compared values. 5 cells are added to both
+         * sides, so a group with 3 cells instead of 1 expected does not come first. */
+        if (res.mode==="A" && res.stats && res.stats.groups[g] && !isNaN(res.stats.groups[g].p))
+            return 1000 - Math.log(Math.max(res.stats.groups[g].p, 1e-300)); // above every ratio below
+        let levTot = 0;
+        for (let c of levels) levTot += res.compTotals[c];
+        let gTot = 0;
+        for (let c of levels) gTot += res.pooled[g][c];
+        let best = 0;
+        for (let c of levels) {
+            let exp = gTot*res.compTotals[c]/levTot;
+            best = Math.max(best, Math.abs(Math.log2((res.pooled[g][c]+5)/(exp+5))));
+        }
+        return best;
+    }
+
+    function propShownGroups(res, allGroups, levels) {
+        /* all groups or, if there are many, the strongest ones plus the ones the user added. Fills the note above the chart. */
+        let note = $("#tpPropTopNote");
+        if (allGroups.length <= cPropTopGroups) {
+            note.empty().removeAttr("data-key");
+            return allGroups;
+        }
+        let eff = {};
+        for (let g of allGroups) eff[g] = propGroupEffect(res, g, levels);
+        let sorted = allGroups.slice().sort(function(a, b) { return eff[b] - eff[a]; });
+        let shown = sorted.slice(0, cPropTopGroups);
+        let names = res.groupInfo.valCounts.map(function(v) { return String(v[0]); });
+        let added = [];
+        for (let name of (gProp.gAdd || [])) {
+            let g = names.indexOf(name);
+            if (g!==-1 && allGroups.indexOf(g)!==-1 && shown.indexOf(g)===-1 && added.indexOf(g)===-1)
+                added.push(g);
+        }
+        let groupName = res.groupInfo.label || res.groupInfo.name;
+        let how = (res.mode==="A" && res.stats) ? "lowest p-value" : "largest observed/expected ratio";
+        let text = "Showing the "+cPropTopGroups+" of "+allGroups.length.toLocaleString("en-US")+" values of "+htmlEscape(groupName)+
+            " with the strongest effect ("+how+")"+(added.length ? " and "+added.length+" that you added" : "")+". ";
+        // the search box is built once for these settings, so it stays open while the user adds values
+        let key = [res.groupInfo.name, res.compInfo.name, res.sampleInfo ? res.sampleInfo.name : "", gProp.onlySel, gProp.transform].join("|");
+        if (note.attr("data-key")===key) {
+            $("#tpPropTopText").html(text);
+            return shown.concat(added);
+        }
+        note.attr("data-key", key);
+        note.html("<span id='tpPropTopText'>"+text+"</span>"+
+            "<button id='tpPropGroupSearchBtn'>Search other values...</button>"+
+            "<div id='tpPropGroupSearchWrap' style='margin-top:4px; max-width:700px"+(added.length ? "" : "; display:none")+"'>"+
+            "<select id='tpPropGroupAdd' multiple></select></div>");
+        let others = sorted.slice(cPropTopGroups);
+        localSelectize($("#tpPropGroupAdd"), {
+            plugins: ["remove_button"], maxOptions: 200, placeholder: "Type to search the other values of "+groupName,
+            options: others.map(function(g) {
+                return {"value": String(g), "text": res.groupLabels[g]+" ("+res.groupTotals[g].toLocaleString("en-US")+" cells)"}; }),
+            items: added.map(String),
+            onChange: function(vals) {
+                gProp.gAdd = (vals || []).map(function(v) { return names[parseInt(v)]; });
+                propSaveSettings();
+                propDraw();
+            }
+        });
+        $("#tpPropGroupSearchBtn").click(function() {
+            $("#tpPropGroupSearchWrap").show();
+            $("#tpPropGroupAdd")[0].selectize.focus();
+        });
+        return shown.concat(added);
+    }
+
+    function propCellCount(g, li, levels) {
+        /* number of cells of group g with the li-th compared value (mode A: in the samples with that value) */
+        let res = gProp.res;
+        if (res.mode!=="A")
+            return res.pooled[g][levels[li]];
+        let n = 0;
+        for (let i=0; i < res.samples.length; i++)
+            if (res.levelOfSample[i]===li) n += res.counts[i][g];
+        return n;
+    }
+
+    function propLevelTotal(li, levels) {
+        /* number of cells with the li-th compared value */
+        let res = gProp.res;
+        if (res.mode!=="A")
+            return res.compTotals[levels[li]];
+        let n = 0;
+        for (let i=0; i < res.samples.length; i++)
+            if (res.levelOfSample[i]===li) n += res.sampleTotal[res.samples[i]];
+        return n;
+    }
+
+    function propDrawTable(groups, levels) {
+        let res = gProp.res;
+        let rows = [];
+        for (let gi=0; gi < groups.length; gi++) {
+            let g = groups[gi];
+            let row = {"g": g, "label": res.groupLabels[g], "n": res.groupTotals[g], "unstable": res.groupTotals[g] < 0.02*res.total};
+            if (res.mode==="A") {
+                row.vals = levels.map(function(l, li) { return res.meanProps[li][g]; });
+                if (res.stats && res.stats.groups[g]) {
+                    let st = res.stats.groups[g];
+                    row.ratio = st.ratio; row.stat = st.stat; row.p = st.p; row.padj = st.padj;
+                }
+            } else {
+                // observed / expected from the marginal totals
+                row.vals = levels.map(function(c) { return res.pooled[g][c]/res.groupTotals[g]; });
+                row.oe = levels.map(function(c) {
+                    let exp = res.groupTotals[g]*res.compTotals[c]/res.total;
+                    return exp > 0 ? res.pooled[g][c]/exp : NaN;
+                });
+            }
+            rows.push(row);
+        }
+        gProp.tableRows = rows;
+        let cols = [{"key": "label", "title": "Group"}, {"key": "n", "title": "Cells"}];
+        levels.forEach(function(l, li) {
+            cols.push({"key": "v"+li, "title": (res.mode==="A" ? "Mean % " : "% ")+res.compLabels[l], "get": function(r) { return r.vals[li]; }, "pct": true});
+        });
+        if (res.mode==="A" && res.stats) {
+            cols.push({"key": "ratio", "title": levels.length===2 ? "Ratio "+res.compLabels[levels[0]]+"/"+res.compLabels[levels[1]] : "Ratio max/min"});
+            cols.push({"key": "stat", "title": levels.length===2 ? "Moderated t" : "Moderated F"});
+            cols.push({"key": "p", "title": "p"});
+            cols.push({"key": "padj", "title": "adj. p (BH)"});
+        }
+        if (res.mode==="B")
+            levels.forEach(function(l, li) {
+                cols.push({"key": "oe"+li, "title": "Obs/exp "+res.compLabels[l], "get": function(r) { return r.oe[li]; }});
+            });
+        gProp.tableCols = cols;
+        if (!gProp.sortKey || !cols.some(function(c) { return c.key===gProp.sortKey; })) {
+            gProp.sortKey = (res.mode==="A" && res.stats) ? "padj" : "n";
+            gProp.sortAsc = (gProp.sortKey==="padj");
+        }
+        let getVal = function(r, col) { return col.get ? col.get(r) : r[col.key]; };
+        let sortCol = cols.filter(function(c) { return c.key===gProp.sortKey; })[0];
+        rows.sort(function(a, b) {
+            let x = getVal(a, sortCol), y = getVal(b, sortCol);
+            let cmp = (typeof x==="string") ? x.localeCompare(y) : ((isNaN(x) ? Infinity : x) - (isNaN(y) ? Infinity : y));
+            return gProp.sortAsc ? cmp : -cmp;
+        });
+        let h = ["<table class='tpPropTable' style='border-collapse:collapse; font-size:13px'><tr>"];
+        for (let col of cols)
+            h.push("<th data-key='"+col.key+"' style='cursor:pointer; padding:3px 8px; border-bottom:1px solid #ccc; text-align:left'>"+
+                htmlEscape(col.title)+(col.key===gProp.sortKey ? (gProp.sortAsc ? " &#9650;" : " &#9660;") : "")+"</th>");
+        if (res.mode==="A") h.push("<th style='padding:3px 8px; border-bottom:1px solid #ccc'>Samples</th>");
+        h.push("</tr>");
+        for (let r of rows) {
+            h.push("<tr class='tpPropRow' data-g='"+r.g+"' style='cursor:pointer'>");
+            for (let col of cols) {
+                let v = getVal(r, col), txt;
+                if (col.key==="label") txt = htmlEscape(v)+(r.unstable ? " <span style='color:#a60' title='Less than 2% of all cells: proportions of small groups are unreliable'>(unstable)</span>" : "");
+                else if (col.key==="p" || col.key==="padj") txt = propFmtP(v);
+                else if (col.pct) txt = (100*v).toFixed(1);
+                else if (col.key==="n") txt = v.toLocaleString("en-US");
+                else txt = (v===undefined || isNaN(v)) ? "" : v.toFixed(2);
+                h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+txt+"</td>");
+            }
+            if (res.mode==="A") h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+res.nPerLevel.join(" / ")+"</td>");
+            h.push("</tr>");
+        }
+        h.push("</table>");
+        $("#tpPropTable").html(h.join(""));
+        $("#tpPropTable th[data-key]").click(function() {
+            let key = this.getAttribute("data-key");
+            if (gProp.sortKey===key) gProp.sortAsc = !gProp.sortAsc;
+            else { gProp.sortKey = key; gProp.sortAsc = (key==="p" || key==="padj" || key==="label"); }
+            propDrawTable(groups, levels);
+        });
+        $("#tpPropTable .tpPropRow").click(function() { propDrawStrip(parseInt(this.getAttribute("data-g"))); });
+    }
+
+    function propStripPoints(g) {
+        /* the per-sample values for the strip plot of group g: {x: level position, y: percent, name} */
+        let res = gProp.res;
+        let pts = [];
+        if (!res.sampleInfo) return {"pts": pts, "levels": []};
+        let G = res.G, C = res.C;
+        if (res.mode==="A") {
+            for (let i=0; i < res.samples.length; i++) {
+                let s = res.samples[i];
+                pts.push({"x": res.levelOfSample[i], "y": 100*res.counts[i][g]/res.sampleTotal[s], "name": res.sampleLabels[s]});
+            }
+            return {"pts": pts, "levels": res.levels};
+        }
+        // mode B: for each sample and value, the share of group g among the sample's cells with that value
+        let levels = [...Array(C).keys()].filter(function(c) { return res.compTotals[c] > 0; });
+        for (let s=0; s < res.S; s++)
+            levels.forEach(function(c, li) {
+                let tot = 0;
+                for (let gg=0; gg < G; gg++) tot += res.cnt[(s*G+gg)*C+c];
+                if (tot >= 10) // too few cells give a meaningless proportion
+                    pts.push({"x": li, "y": 100*res.cnt[(s*G+g)*C+c]/tot, "name": res.sampleLabels[s]+" ("+tot+" cells)"});
+            });
+        return {"pts": pts, "levels": levels};
+    }
+
+    function propDrawStrip(g) {
+        let res = gProp.res;
+        gProp.stripGroup = g;
+        if (gProp.stripChart) { gProp.stripChart.destroy(); gProp.stripChart = null; }
+        if (!res.sampleInfo) {
+            $("#tpPropStripTitle").text("Select a biological replicate field to see the values of each sample.");
+            return;
+        }
+        let sp = propStripPoints(g);
+        $("#tpPropStripTitle").text(res.groupLabels[g]+": % of the cells of each sample"+
+            (res.mode==="B" ? " with this value (samples with at least 10 such cells)" : "")+". Hover for the sample name.");
+        // deterministic jitter, so redrawing does not move the dots
+        let data = sp.pts.map(function(p, i) {
+            let j = ((i*2654435761) % 1000)/1000 - 0.5;
+            return {"x": p.x + j*0.3, "y": p.y, "name": p.name};
+        });
+        let compColors = getFieldColors(res.compInfo).map(function(c) { return "#"+c; });
+        gProp.stripChart = new Chart(getById("tpPropStrip").getContext("2d"), {
+            type: "scatter",
+            data: {"datasets": [{"data": data, "pointRadius": 4,
+                "pointBackgroundColor": data.map(function(d) { return compColors[sp.levels[Math.round(d.x)]]; })}]},
+            options: {
+                responsive: true, maintainAspectRatio: false, animation: false, legend: {display: false},
+                scales: {
+                    xAxes: [{afterBuildTicks: function(axis) { axis.ticks = [...Array(sp.levels.length).keys()]; },
+                        ticks: {min: -0.5, max: sp.levels.length-0.5, autoSkip: false,
+                        callback: function(v) { return Number.isInteger(v) && sp.levels[v]!==undefined ? res.compLabels[sp.levels[v]] : ""; }}}],
+                    yAxes: [{ticks: {min: 0}, scaleLabel: {display: true, labelString: "% of the sample's cells"}}]},
+                tooltips: {callbacks: {label: function(item, d) {
+                    let pt = d.datasets[0].data[item.index];
+                    return pt.name+": "+pt.y.toFixed(1)+"%"; }}}
+            }
+        });
+    }
+
+    function propDownload(lines, suffix) {
+        let blob = new Blob([lines.join("\n")+"\n"], {type: "text/tab-separated-values"});
+        let dsName = (db.conf.shortLabel || db.name || "dataset").replace(/[^A-Za-z0-9._-]+/g, "_");
+        window.saveAs(blob, "proportions_"+dsName+"_"+suffix+".tsv");
+    }
+
+    function propDownloadCounts() {
+        /* cell counts: samples x groups with the compared value of each sample, or groups x values */
+        let res = gProp.res;
+        if (!res) return;
+        if (res.many) { propDownloadManyCounts(); return; }
+        let lines = [];
+        let G = res.G, C = res.C;
+        if (res.sampleInfo) {
+            lines.push(["sample", res.compInfo.label || res.compInfo.name].concat(res.groupLabels.map(sheetText)).join("\t"));
+            for (let s=0; s < res.S; s++) {
+                let row = new Array(G).fill(0), tot = 0;
+                for (let g=0; g < G; g++) for (let c=0; c < C; c++) { row[g] += res.cnt[(s*G+g)*C+c]; tot += res.cnt[(s*G+g)*C+c]; }
+                if (tot===0) continue;
+                let lvl = (res.sampleLevel && res.sampleLevel[s]>=0) ? res.compLabels[res.sampleLevel[s]] : "";
+                if (res.mode==="B") lvl = "(varies)";
+                lines.push([sheetText(res.sampleLabels[s]), sheetText(lvl)].concat(row).join("\t"));
+            }
+        } else {
+            lines.push(["group"].concat(res.compLabels.map(sheetText)).join("\t"));
+            for (let g=0; g < G; g++)
+                lines.push([sheetText(res.groupLabels[g])].concat(Array.from(res.pooled[g])).join("\t"));
+        }
+        propDownload(lines, "counts");
+    }
+
+    function propDownloadResults() {
+        if (gProp.res && gProp.res.many) { propDownloadManyResults(); return; }
+        let cols = gProp.tableCols, rows = gProp.tableRows;
+        if (!cols || !rows) return;
+        let lines = [cols.map(function(c) { return sheetText(c.title); }).join("\t")+"\tunstable"];
+        for (let r of rows)
+            lines.push(cols.map(function(c) {
+                let v = c.get ? c.get(r) : r[c.key];
+                return (typeof v==="string") ? sheetText(v) : (v===undefined || isNaN(v) ? "" : (c.pct ? (100*v).toFixed(4) : String(v)));
+            }).join("\t")+"\t"+(r.unstable ? "yes" : "no"));
+        propDownload(lines, "results");
+    }
+
+    // ---- Proportion plot with many compared values (e.g. 2,000 CRISPR targets). Every value is compared with
+    // a reference: the control values, or all other cells. Shown as a volcano plot of all (value, group)
+    // pairs, a table with one row per value, and stacked bars for the values that the user picks. ----
+
+    var cPropFewValues = 20;      // up to this many compared values: the normal bar chart
+    var cPropMaxCompare = 50000;  // the Compare box lists fields with up to this many values
+    var cPropMinPairCells = 5;    // paired test: a sample is used if it has this many cells on both sides
+    var cPropDefaultPicks = 20;   // values in the bar chart: the ones with the strongest effect
+    var cPropMaxPicks = 40;       // values in the bar chart, at most
+    var cPropPageSize = 100;      // table rows per page
+    var cPropEps = 0.001;         // added to both proportions of the log2 ratio, so 0 does not give -Infinity
+    var cPropControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|controls?$|ctrls?$|ntc?$|scrambl|wild[-_ ]?type|wt$|untreated$|vehicle$|dmso$|mock$)/i;
+    var cPropIgnoreRe = /^(unassigned|multiple|multiplets?|doublets?|unknown|undetermined|ambiguous|none|na|n\/a|nan|null|)$/i;
+
+    function propIsMany() {
+        /* true if the compared field has too many values for the normal bar chart */
+        let info = gProp.compareField ? db.findMetaInfo(gProp.compareField) : null;
+        return !!info && info.valCounts.length > cPropFewValues;
+    }
+
+    function propValueNames(info) {
+        return info.valCounts.map(function(v) { return String(v[0]); });
+    }
+
+    function propResolveValues(info, names, re) {
+        /* the indexes of the values with these names or, if names is null, of the values whose name matches re */
+        let out = [];
+        propValueNames(info).forEach(function(name, i) {
+            if (names ? names.indexOf(name)!==-1 : re.test(name))
+                out.push(i);
+        });
+        return out;
+    }
+
+    function propLog2Ratio(a, b) {
+        return Math.log2((a+cPropEps)/(b+cPropEps));
+    }
+
+    function propValueCounts(res, c) {
+        /* cells of value c per sample and group, Float64Array(S*G) */
+        let tc = new Float64Array(res.S*res.G);
+        let sArr = res.sampleInfo ? res.sampleInfo.arr : null, gArr = res.groupInfo.arr;
+        for (let k=res.start[c]; k < res.start[c+1]; k++) {
+            let i = res.order[k];
+            tc[(sArr ? sArr[i] : 0)*res.G + gArr[i]]++;
+        }
+        return tc;
+    }
+
+    function propRefCounts(res, tc) {
+        /* the reference cells per sample and group for a value with counts tc: with "all other cells" these are
+         * all tested cells minus the value's own */
+        if (!res.refIsOthers)
+            return res.refCnt;
+        let rc = new Float64Array(res.refCnt.length);
+        for (let j=0; j < rc.length; j++) rc[j] = res.refCnt[j] - tc[j];
+        return rc;
+    }
+
+    function propComputeMany(groupInfo, compInfo, sampleInfo) {
+        /* compare every value of the compared field with the reference. Returns gProp.res for this mode. */
+        let G = groupInfo.valCounts.length, C = compInfo.valCounts.length;
+        let S = sampleInfo ? sampleInfo.valCounts.length : 1;
+        let gArr = groupInfo.arr, cArr = compInfo.arr, sArr = sampleInfo ? sampleInfo.arr : null;
+        let n = gArr.length;
+        let mask = null;
+        if (gProp.onlySel) {
+            let sel = renderer.getSelection();
+            if (sel.length > 0) {
+                mask = new Uint8Array(n);
+                for (let id of sel) mask[id] = 1;
+            }
+        }
+        let names = propValueNames(compInfo);
+        let refIdx = propResolveValues(compInfo, gProp.ref, cPropControlRe);
+        let ignIdx = propResolveValues(compInfo, gProp.ign, cPropIgnoreRe).filter(function(c) { return refIdx.indexOf(c)===-1; });
+        let role = new Uint8Array(C); // 0 = tested, 1 = reference, 2 = ignored
+        for (let c of refIdx) role[c] = 1;
+        for (let c of ignIdx) role[c] = 2;
+        let refIsOthers = (refIdx.length===0);
+
+        // sort the cells by compared value (counting sort), so the cells of one value can be counted alone
+        let cCount = new Uint32Array(C);
+        for (let i=0; i < n; i++) if (!mask || mask[i]) cCount[cArr[i]]++;
+        let start = new Uint32Array(C+1);
+        for (let c=0; c < C; c++) start[c+1] = start[c] + cCount[c];
+        let order = new Uint32Array(start[C]);
+        let pos = start.slice(0, C);
+        for (let i=0; i < n; i++) if (!mask || mask[i]) order[pos[cArr[i]]++] = i;
+
+        // reference cells per sample and group, all non-ignored cells per group, and per sample and value
+        let refCnt = new Float64Array(S*G), groupAll = new Float64Array(G);
+        let sc = (sampleInfo && S*C <= 2e7) ? new Uint32Array(S*C) : null;
+        for (let c=0; c < C; c++) {
+            if (role[c]===2) continue;
+            let isRef = refIsOthers || role[c]===1;
+            for (let k=start[c]; k < start[c+1]; k++) {
+                let i = order[k], s = sArr ? sArr[i] : 0, g = gArr[i];
+                if (isRef) refCnt[s*G + g]++;
+                groupAll[g]++;
+                if (sc) sc[s*C + c]++;
+            }
+        }
+        let res = {"many": true, "G": G, "C": C, "S": S, "groupInfo": groupInfo, "compInfo": compInfo, "sampleInfo": sampleInfo,
+            "groupLabels": groupInfo.ui.shortLabels || groupInfo.valCounts.map(function(v) { return v[0]; }),
+            "compLabels": compInfo.ui.shortLabels || names,
+            "sampleLabels": sampleInfo ? (sampleInfo.ui.shortLabels || sampleInfo.valCounts.map(function(v) { return v[0]; })) : null,
+            "names": names, "role": role, "refIdx": refIdx, "ignIdx": ignIdx, "refIsOthers": refIsOthers,
+            "cCount": cCount, "start": start, "order": order, "refCnt": refCnt, "warnings": []};
+        res.groups = [...Array(G).keys()].filter(function(g) { return groupAll[g] > 0; });
+        res.refTotal = refCnt.reduce(function(a, b) { return a+b; }, 0);
+        let groups = res.groups, Gp = groups.length;
+
+        // the design: with a sample field, is the compared value a property of the sample (unpaired: samples
+        // with the value vs. reference samples) or does it vary within each sample (paired: the value's cells
+        // vs. the reference cells of the same sample)?
+        res.design = "descriptive";
+        res.reason = "no replicate field selected";
+        let sampleValue = null;
+        if (sampleInfo) {
+            res.design = "paired";
+            if (sc) {
+                sampleValue = new Int32Array(S).fill(-1);
+                let constant = true, nSamples = 0;
+                for (let s=0; s < S; s++) {
+                    let tot = 0, best = -1, bestN = 0;
+                    for (let c=0; c < C; c++) {
+                        let v = sc[s*C+c];
+                        if (v===0 || role[c]===2) continue;
+                        tot += v;
+                        if (v > bestN) { bestN = v; best = c; }
+                    }
+                    if (tot===0) continue;
+                    nSamples++;
+                    sampleValue[s] = best;
+                    if (bestN < 0.99*tot) constant = false;
+                }
+                if (constant && nSamples > 1) res.design = "unpaired";
+            }
+        }
+        if (res.refTotal===0) {
+            res.design = "none";
+            res.reason = "the reference has no cells";
+        }
+
+        // per value: the counts, the statistics, one point per group
+        let ptC = [], ptG = [], ptLfc = [], ptP = [], ptN = [], ptOk = [];
+        let rows = [];
+        for (let c=0; c < C; c++) {
+            let row = {"c": c, "label": res.compLabels[c], "name": names[c], "n": cCount[c], "nSamp": null, "status": "",
+                "ptStart": ptC.length, "ptEnd": ptC.length};
+            rows.push(row);
+            if (role[c]===1) { row.status = "reference"; continue; }
+            if (role[c]===2) { row.status = "ignored"; continue; }
+            if (res.design==="none") { row.status = "no reference cells"; continue; }
+            if (cCount[c] < gProp.minCells) { row.status = cCount[c]===0 ? "no cells" : "fewer than "+gProp.minCells+" cells"; continue; }
+            let tc = propValueCounts(res, c);
+            let rc = propRefCounts(res, tc);
+            let tG = new Float64Array(Gp), rG = new Float64Array(Gp), tTot = 0, rTot = 0;
+            for (let s=0; s < S; s++)
+                for (let gi=0; gi < Gp; gi++) {
+                    tG[gi] += tc[s*G+groups[gi]];
+                    rG[gi] += rc[s*G+groups[gi]];
+                }
+            for (let gi=0; gi < Gp; gi++) { tTot += tG[gi]; rTot += rG[gi]; }
+            let pvals = null, meanT = null, meanR = null;
+            // without p-values, a ratio means something only with enough cells: 10 observed or expected
+            let enough = function(gi) { return Math.max(tG[gi], rTot ? rG[gi]/rTot*tTot : 0) >= 10; };
+            if (res.design==="paired") {
+                let tRows = [], rRows = [];
+                for (let s=0; s < S; s++) {
+                    let tt = 0, rt = 0;
+                    for (let g of groups) { tt += tc[s*G+g]; rt += rc[s*G+g]; }
+                    if (tt >= cPropMinPairCells && rt >= cPropMinPairCells) {
+                        tRows.push(groups.map(function(g) { return tc[s*G+g]; }));
+                        rRows.push(groups.map(function(g) { return rc[s*G+g]; }));
+                    }
+                }
+                row.nSamp = tRows.length;
+                let st = cbStats.pairedProp(tRows, rRows);
+                if (st.ok) {
+                    pvals = st.groups.map(function(x) { return x.p; });
+                    meanT = st.groups.map(function(x) { return x.meanT; });
+                    meanR = st.groups.map(function(x) { return x.meanR; });
+                } else
+                    row.status = "only "+tRows.length+" samples with "+cPropMinPairCells+"+ cells";
+            } else if (res.design==="unpaired") {
+                let cRows = [], lev = [], n0 = 0, n1 = 0;
+                for (let s=0; s < S; s++) {
+                    let v = sampleValue[s];
+                    if (v===c) {
+                        cRows.push(groups.map(function(g) { return tc[s*G+g]; }));
+                        lev.push(0); n0++;
+                    } else if (v >= 0 && role[v]!==2 && (refIsOthers || role[v]===1)) {
+                        cRows.push(groups.map(function(g) { return rc[s*G+g]; }));
+                        lev.push(1); n1++;
+                    }
+                }
+                row.nSamp = n0;
+                if (n0 >= 2 && n1 >= 2) {
+                    let st = cbStats.propeller(cRows, lev, {"transform": gProp.transform, "pseudocount": 0.5});
+                    if (st.ok) {
+                        pvals = st.groups.map(function(x) { return x.p; });
+                        meanT = st.groups.map(function(x) { return x.meanProps[0]; });
+                        meanR = st.groups.map(function(x) { return x.meanProps[1]; });
+                    } else
+                        row.status = st.error;
+                } else
+                    row.status = "only "+n0+" sample"+(n0===1 ? "" : "s");
+            }
+            for (let gi=0; gi < Gp; gi++) {
+                ptC.push(c);
+                ptG.push(groups[gi]);
+                ptLfc.push(meanT ? propLog2Ratio(meanT[gi], meanR[gi]) :
+                    propLog2Ratio(tTot ? tG[gi]/tTot : 0, rTot ? rG[gi]/rTot : 0));
+                ptP.push(pvals ? pvals[gi] : NaN);
+                ptN.push(tG[gi]);
+                ptOk.push(pvals ? true : enough(gi));
+            }
+            row.ptEnd = ptC.length;
+        }
+        let fdr = cbStats.bh(ptP);
+        res.pts = {"c": Int32Array.from(ptC), "g": Int32Array.from(ptG), "lfc": Float64Array.from(ptLfc),
+            "p": Float64Array.from(ptP), "fdr": Float64Array.from(fdr), "n": Float64Array.from(ptN)};
+        res.hasP = ptP.some(function(p) { return !isNaN(p); });
+        // the strongest group of each value: the lowest p or, without p-values, the largest ratio with 3+ cells
+        for (let row of rows) {
+            row.nSig = 0;
+            let best = -1;
+            for (let j=row.ptStart; j < row.ptEnd; j++) {
+                if (fdr[j] < 0.05) row.nSig++;
+                if (res.hasP) {
+                    if (isNaN(ptP[j])) continue;
+                    if (best===-1 || ptP[j] < ptP[best] || (ptP[j]===ptP[best] && Math.abs(ptLfc[j]) > Math.abs(ptLfc[best])))
+                        best = j;
+                } else if (ptOk[j]) {
+                    if (best===-1 || Math.abs(ptLfc[j]) > Math.abs(ptLfc[best]))
+                        best = j;
+                }
+            }
+            row.best = best;
+            if (best!==-1) {
+                row.bestG = ptG[best]; row.bestLfc = ptLfc[best]; row.bestP = ptP[best]; row.bestFdr = fdr[best];
+            }
+        }
+        res.rows = rows;
+        res.nTested = rows.filter(function(r) { return r.ptEnd > r.ptStart; }).length;
+        res.nHits = rows.filter(function(r) { return r.nSig > 0; }).length;
+        return res;
+    }
+
+    function propSelectOpts(res, idxs) {
+        return idxs.map(function(c) { return {"value": String(c), "text": res.compLabels[c]+" ("+res.cCount[c].toLocaleString("en-US")+")"}; });
+    }
+
+    function propDrawMany() {
+        let res = gProp.res;
+        let compName = res.compInfo.label || res.compInfo.name;
+        let sampleName = res.sampleInfo ? (res.sampleInfo.label || res.sampleInfo.name) : "";
+        let refText = res.refIsOthers ? "all other cells" :
+            res.refIdx.map(function(c) { return htmlEscape(res.compLabels[c]); }).join(", ")+" ("+res.refTotal.toLocaleString("en-US")+" cells)";
+        let header = [];
+        if (res.design==="paired")
+            header.push("<b>Each value of "+htmlEscape(compName)+" vs. "+refText+", paired by "+htmlEscape(sampleName)+".</b> "+
+                "In every sample with at least "+cPropMinPairCells+" cells on both sides, the proportion of each group among the value's "+
+                "cells minus its proportion among the reference cells, combined over the samples (random-effects meta-analysis).");
+        else if (res.design==="unpaired")
+            header.push("<b>Each value of "+htmlEscape(compName)+" vs. "+refText+".</b> Every "+htmlEscape(sampleName)+
+                " has one value, so the samples with the value are compared with the reference samples (propeller, "+
+                (gProp.transform==="asin" ? "arcsin square root" : "logit")+").");
+        else
+            header.push("<b>Descriptive only.</b> No p-values: "+htmlEscape(res.reason)+
+                ". Cells from the same sample are not independent, so cell-level tests would give misleadingly small p-values.");
+        let nFew = res.rows.filter(function(r) { return r.role===0 && r.ptEnd===r.ptStart; }).length;
+        header.push(res.nTested.toLocaleString("en-US")+" values tested"+(res.hasP ? ", "+res.nHits.toLocaleString("en-US")+
+            " with at least one group at FDR &lt; 5% (Benjamini-Hochberg over all values and groups)" : "")+
+            (nFew ? ". "+nFew.toLocaleString("en-US")+" values not tested, see the table" : "")+
+            (res.ignIdx.length ? ". Ignored: "+res.ignIdx.map(function(c) { return htmlEscape(res.compLabels[c]); }).join(", ") : "")+".");
+        if (res.design==="paired" && res.hasP)
+            header.push("<span style='color:#a60'>With few cells per sample, small changes are not detectable: a value that is not significant "+
+                "may still have an effect.</span>");
+        for (let w of res.warnings) header.push("<span style='color:#a60'>"+htmlEscape(w)+"</span>");
+        $("#tpPropHeader").html(header.join("<br>"));
+        // the values in the bar chart: the strongest ones, until the user changes the list
+        if (!gProp.picksUser || !gProp.picks)
+            gProp.picks = res.rows.filter(function(r) { return r.best!==-1; })
+                .sort(function(a, b) { return propRowOrder(a, b, res.hasP ? "bestP" : "absLfc", res.hasP); })
+                .slice(0, cPropDefaultPicks).map(function(r) { return r.name; });
+        let picked = propResolveValues(res.compInfo, gProp.picks).filter(function(c) { return res.role[c]===0; });
+        // keep the order of the list, which is the strongest first
+        picked.sort(function(a, b) { return gProp.picks.indexOf(res.names[a]) - gProp.picks.indexOf(res.names[b]); });
+        propTopText();
+        if (!gProp.cur || res.rows[gProp.cur.c]===undefined || res.rows[gProp.cur.c].best===-1)
+            gProp.cur = picked.length && res.rows[picked[0]].best!==-1 ? {"c": picked[0], "g": res.rows[picked[0]].bestG} : null;
+        propInitPicks(picked);
+        propDrawVolcano();
+        propDrawManyTable();
+        propDrawPickBars();
+        propDrawManyStrip();
+    }
+
+    function localSelectize(el, opts) {
+        /* a selectize box that filters its own options while typing. buildToolBar replaces
+         * Selectize.prototype.search for the whole page with one that returns every option (the gene box
+         * searches on the server), so each box with a local list has to get the real search back. */
+        el.selectize(opts);
+        el[0].selectize.search = function(query) {
+            return this.sifter.search(query, this.getSearchOptions());
+        };
+        return el;
+    }
+
+    function propInitValueCombos() {
+        /* the Reference and Ignore boxes, with all values of the compared field */
+        let res = gProp.res;
+        let all = propSelectOpts(res, [...Array(res.C).keys()].filter(function(c) { return res.cCount[c] > 0 || res.role[c]!==0; }));
+        let make = function(id, idxs, setter) {
+            let el = $(id);
+            if (!el.length) return;
+            if (el[0].selectize) el[0].selectize.destroy();
+            localSelectize(el, {
+                plugins: ["remove_button"], maxOptions: 200, options: all, items: idxs.map(String),
+                placeholder: id==="#tpPropRef" ? "All other cells" : "None",
+                onChange: function(vals) {
+                    setter((vals || []).map(function(v) { return res.names[parseInt(v)]; }));
+                    gProp.cur = null;
+                    propRun();
+                }
+            });
+        };
+        make("#tpPropRef", res.refIdx, function(names) { gProp.ref = names; });
+        make("#tpPropIgn", res.ignIdx, function(names) { gProp.ign = names; });
+    }
+
+    function propInitPicks(picked) {
+        let res = gProp.res;
+        let el = $("#tpPropPicks");
+        if (el[0] && el[0].selectize) el[0].selectize.destroy();
+        localSelectize(el, {
+            plugins: ["remove_button"], maxItems: cPropMaxPicks, maxOptions: 200,
+            options: propSelectOpts(res, [...Array(res.C).keys()].filter(function(c) { return res.role[c]===0 && res.cCount[c] > 0; })),
+            items: picked.map(String),
+            placeholder: "Type to search the values of "+(res.compInfo.label || res.compInfo.name),
+            onChange: function(vals) {
+                gProp.picks = (vals || []).map(function(v) { return res.names[parseInt(v)]; });
+                gProp.picksUser = true;
+                propSaveSettings();
+                propTopText();
+                propDrawPickBars();
+                propDrawManyTable();
+            }
+        });
+    }
+
+    function propValueSel(c, g) {
+        /* the user clicked a point or a table row: show this value in the bars and in the strip plot */
+        let res = gProp.res;
+        if (res.rows[c].best===-1)
+            return;
+        gProp.cur = {"c": c, "g": (g===undefined || g===null) ? res.rows[c].bestG : g};
+        let name = res.names[c];
+        if (gProp.picks.indexOf(name)===-1 && gProp.picks.length < cPropMaxPicks) {
+            gProp.picks.push(name);
+            gProp.picksUser = true;
+            let sz = $("#tpPropPicks")[0].selectize;
+            sz.addItem(String(c), true);
+            propSaveSettings();
+        }
+        propDrawVolcano();
+        propDrawPickBars();
+        propDrawManyStrip();
+    }
+
+    function propDrawVolcano() {
+        /* all (value, group) pairs: x = log2 ratio to the reference, y = -log10 p, or the cell count without p-values */
+        let res = gProp.res, pts = res.pts;
+        let wrap = getById("tpPropVolcWrap"), canv = getById("tpPropVolcano");
+        if (!wrap || !canv || !gProp.volcano) return;
+        let w = wrap.clientWidth, h = wrap.clientHeight, dpr = window.devicePixelRatio || 1;
+        canv.width = w*dpr; canv.height = h*dpr;
+        canv.style.width = w+"px"; canv.style.height = h+"px";
+        let ctx = canv.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        let N = pts.c.length;
+        let yVal = function(j) { return res.hasP ? (isNaN(pts.p[j]) ? NaN : -Math.log10(Math.max(pts.p[j], 1e-300))) : Math.log10(pts.n[j]+1); };
+        let xMax = 1, yMax = 1;
+        for (let j=0; j < N; j++) {
+            let y = yVal(j);
+            if (isNaN(y)) continue;
+            xMax = Math.max(xMax, Math.abs(pts.lfc[j]));
+            yMax = Math.max(yMax, y);
+        }
+        xMax = Math.ceil(Math.min(xMax, 12)); yMax = Math.ceil(yMax*1.05);
+        let ml = 48, mr = 10, mt = 8, mb = 34;
+        let px = function(x) { return ml + (Math.max(-xMax, Math.min(xMax, x)) + xMax)/(2*xMax)*(w-ml-mr); };
+        let py = function(y) { return h - mb - y/yMax*(h-mt-mb); };
+        // axes
+        ctx.strokeStyle = "#999"; ctx.fillStyle = "#444"; ctx.font = "11px sans-serif"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(ml, mt); ctx.lineTo(ml, h-mb); ctx.lineTo(w-mr, h-mb); ctx.stroke();
+        ctx.textAlign = "center";
+        let xStep = xMax > 6 ? 2 : 1;
+        for (let x=-xMax; x <= xMax; x += xStep) {
+            ctx.fillText(String(x), px(x), h-mb+14);
+            ctx.strokeStyle = x===0 ? "#bbb" : "#eee";
+            ctx.beginPath(); ctx.moveTo(px(x), mt); ctx.lineTo(px(x), h-mb); ctx.stroke();
+        }
+        ctx.fillText("log2 ratio to the reference ("+(res.hasP ? "mean of the samples" : "all cells")+")", (ml+w-mr)/2, h-4);
+        ctx.textAlign = "right";
+        let yStep = Math.max(1, Math.ceil(yMax/8));
+        for (let y=0; y <= yMax; y += yStep)
+            ctx.fillText(String(y), ml-4, py(y)+4);
+        ctx.save(); ctx.translate(12, (mt+h-mb)/2); ctx.rotate(-Math.PI/2); ctx.textAlign = "center";
+        ctx.fillText(res.hasP ? "-log10 p" : "log10 cells of the value in the group", 0, 0);
+        ctx.restore();
+        // the FDR 5% line: the largest p with FDR < 0.05
+        if (res.hasP) {
+            let pCut = -1;
+            for (let j=0; j < N; j++) if (pts.fdr[j] < 0.05 && pts.p[j] > pCut) pCut = pts.p[j];
+            if (pCut > 0) {
+                let y = py(-Math.log10(pCut));
+                ctx.strokeStyle = "#d88"; ctx.setLineDash([4, 3]);
+                ctx.beginPath(); ctx.moveTo(ml, y); ctx.lineTo(w-mr, y); ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#c44"; ctx.textAlign = "left"; ctx.fillText("FDR 5%", ml+4, y-3);
+            }
+        }
+        // the dots: not significant grey first, then the significant ones in the group color
+        let colors = getFieldColors(res.groupInfo).map(function(c) { return "#"+c; });
+        let q = (gProp.search || "").toLowerCase();
+        let sx = new Float32Array(N), sy = new Float32Array(N);
+        for (let pass=0; pass < 2; pass++)
+            for (let j=0; j < N; j++) {
+                let y = yVal(j);
+                if (isNaN(y)) { sx[j] = -1000; continue; }
+                let sig = res.hasP ? pts.fdr[j] < 0.05 : true;
+                if ((pass===0)===sig) continue;
+                sx[j] = px(pts.lfc[j]); sy[j] = py(y);
+                ctx.fillStyle = sig ? colors[pts.g[j]] : "#c8c8c8";
+                ctx.fillRect(sx[j]-1.5, sy[j]-1.5, 3, 3);
+            }
+        // the values that match the search, and the current value
+        let ring = function(j, r, color, lw) {
+            ctx.strokeStyle = color; ctx.lineWidth = lw;
+            ctx.beginPath(); ctx.arc(sx[j], sy[j], r, 0, 2*Math.PI); ctx.stroke();
+        };
+        if (q!=="") {
+            let nMatch = 0;
+            for (let row of res.rows) {
+                if (row.ptEnd===row.ptStart || String(row.label).toLowerCase().indexOf(q)===-1) continue;
+                if (++nMatch > 200) break;
+                for (let j=row.ptStart; j < row.ptEnd; j++) if (sx[j] > -1000) ring(j, 4, "#e08000", 1.5);
+            }
+        }
+        if (gProp.cur) {
+            let row = res.rows[gProp.cur.c];
+            for (let j=row.ptStart; j < row.ptEnd; j++) {
+                if (sx[j]===-1000) continue;
+                ring(j, pts.g[j]===gProp.cur.g ? 7 : 4, "#000", pts.g[j]===gProp.cur.g ? 2 : 1);
+            }
+        }
+        ctx.lineWidth = 1;
+        gProp.volc = {"sx": sx, "sy": sy};
+        let tip = $("#tpPropTip");
+        $(canv).off("mousemove mouseleave click");
+        let nearest = function(ev) {
+            let rect = canv.getBoundingClientRect();
+            let mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+            let best = -1, bestD = 36;
+            for (let j=0; j < N; j++) {
+                let dx = sx[j]-mx, dy = sy[j]-my, d = dx*dx+dy*dy;
+                if (d < bestD) { bestD = d; best = j; }
+            }
+            return best;
+        };
+        $(canv).on("mousemove", function(ev) {
+            let j = nearest(ev);
+            if (j===-1) { tip.hide(); canv.style.cursor = "default"; return; }
+            canv.style.cursor = "pointer";
+            let lines = ["<b>"+htmlEscape(res.compLabels[pts.c[j]])+"</b> &middot; "+htmlEscape(res.groupLabels[pts.g[j]]),
+                "log2 ratio "+pts.lfc[j].toFixed(2)+", "+pts.n[j].toLocaleString("en-US")+" cells of the value in this group"];
+            if (res.hasP) lines.push("p "+propFmtP(pts.p[j])+", FDR "+propFmtP(pts.fdr[j]));
+            tip.html(lines.join("<br>")).css({"left": ev.clientX+12, "top": ev.clientY+12}).show();
+        });
+        $(canv).on("mouseleave", function() { tip.hide(); });
+        $(canv).on("click", function(ev) {
+            let j = nearest(ev);
+            if (j!==-1) propValueSel(pts.c[j], pts.g[j]);
+        });
+    }
+
+    function propRowOrder(a, b, key, asc) {
+        /* sort table rows: rows without results always last */
+        let ea = (a.best===-1), eb = (b.best===-1);
+        if (ea!==eb) return ea ? 1 : -1;
+        if (ea) return b.n - a.n;
+        let get = function(r) {
+            if (key==="absLfc") return -Math.abs(r.bestLfc);
+            if (key==="bestGroup") return gProp.res.groupLabels[r.bestG];
+            return r[key];
+        };
+        let x = get(a), y = get(b);
+        let cmp = (typeof x==="string") ? String(x).localeCompare(String(y)) : ((isNaN(x) ? Infinity : x) - (isNaN(y) ? Infinity : y));
+        return asc ? cmp : -cmp;
+    }
+
+    function propTopText() {
+        /* the line above the "Values shown" box */
+        let res = gProp.res;
+        let compName = htmlEscape(res.compInfo.label || res.compInfo.name);
+        let how = res.hasP ? "lowest p-value" : "largest ratio";
+        $("#tpPropTopText").html(gProp.picksUser ?
+            "Showing the "+(gProp.picks || []).length+" values of "+compName+" that you chose, of "+res.nTested.toLocaleString("en-US")+" tested." :
+            "Showing the "+Math.min(cPropDefaultPicks, res.nTested)+" of "+res.nTested.toLocaleString("en-US")+" values of "+compName+
+            " with the strongest effect ("+how+"). Type in the box below to add others.");
+    }
+
+    function propDrawManyTable() {
+        /* one row per value of the compared field, searchable, sortable, in pages */
+        let res = gProp.res;
+        let cols = [{"key": "label", "title": "Value"}, {"key": "n", "title": "Cells"}];
+        if (res.design==="paired" || res.design==="unpaired")
+            cols.push({"key": "nSamp", "title": "Samples"});
+        cols.push({"key": "bestGroup", "title": res.hasP ? "Strongest change" : "Largest ratio"});
+        cols.push({"key": "bestLfc", "title": "log2 ratio"});
+        if (res.hasP) {
+            cols.push({"key": "bestP", "title": "p"});
+            cols.push({"key": "bestFdr", "title": "FDR"});
+            cols.push({"key": "nSig", "title": "Groups FDR<5%"});
+        }
+        if (!gProp.manySort || !cols.some(function(c) { return c.key===gProp.manySort; })) {
+            gProp.manySort = res.hasP ? "bestP" : "bestLfc";
+            gProp.manyAsc = res.hasP;
+        }
+        // volcano view: all values, searchable, in pages. Bar chart view: only the values in the chart.
+        let tableId = gProp.volcano ? "#tpPropTable" : "#tpPropPickTable";
+        let q = (gProp.search || "").toLowerCase();
+        let pickSet = new Set(gProp.picks || []);
+        let rows = res.rows.filter(function(r) {
+            if (!gProp.volcano) return pickSet.has(r.name);
+            return q==="" || String(r.label).toLowerCase().indexOf(q)!==-1; });
+        let key = gProp.manySort;
+        rows.sort(function(a, b) { return propRowOrder(a, b, key==="bestLfc" && !res.hasP ? "absLfc" : key, key==="bestLfc" && !res.hasP ? true : gProp.manyAsc); });
+        gProp.manyRows = rows;
+        let pages = Math.max(1, Math.ceil(rows.length/cPropPageSize));
+        gProp.page = Math.min(gProp.page || 0, pages-1);
+        let first = gProp.page*cPropPageSize, last = Math.min(rows.length, first+cPropPageSize);
+        $("#tpPropPager").html(rows.length===0 ? "No value matches." :
+            (first+1)+"-"+last+" of "+rows.length.toLocaleString("en-US")+" values "+
+            "<button id='tpPropPrev'"+(gProp.page===0 ? " disabled" : "")+">&lt;</button> "+
+            "<button id='tpPropNext'"+(gProp.page>=pages-1 ? " disabled" : "")+">&gt;</button>");
+        let td = "<td style='padding:2px 6px; border-bottom:1px solid #eee'>";
+        let h = ["<table class='tpPropTable' style='border-collapse:collapse; font-size:13px; width:100%'><tr>"];
+        for (let col of cols)
+            h.push("<th data-key='"+col.key+"' style='cursor:pointer; padding:3px 6px; border-bottom:1px solid #ccc; text-align:left; "+
+                "position:sticky; top:0; background:#fff'>"+htmlEscape(col.title)+
+                (col.key===gProp.manySort ? (gProp.manyAsc ? " &#9650;" : " &#9660;") : "")+"</th>");
+        h.push("</tr>");
+        for (let r of rows.slice(first, last)) {
+            let cur = gProp.cur && gProp.cur.c===r.c;
+            h.push("<tr class='tpPropRow' data-c='"+r.c+"' style='cursor:"+(r.best===-1 ? "default" : "pointer")+
+                (cur ? "; background:#e8f0fb" : "")+"'>");
+            for (let col of cols) {
+                let txt = "";
+                if (col.key==="label") txt = htmlEscape(r.label);
+                else if (col.key==="n") txt = r.n.toLocaleString("en-US");
+                else if (col.key==="nSamp") txt = r.nSamp===null ? "" : String(r.nSamp);
+                else if (r.best===-1) txt = (col.key==="bestGroup") ? "<i style='color:#888'>"+htmlEscape(r.status || "not tested")+"</i>" : "";
+                else if (col.key==="bestGroup") txt = htmlEscape(res.groupLabels[r.bestG]);
+                else if (col.key==="bestLfc") txt = r.bestLfc.toFixed(2);
+                else if (col.key==="bestP" || col.key==="bestFdr") txt = propFmtP(r[col.key]);
+                else if (col.key==="nSig") txt = String(r.nSig);
+                h.push(td+txt+"</td>");
+            }
+            h.push("</tr>");
+        }
+        h.push("</table>");
+        $(tableId).html(h.join(""));
+        $(tableId+" th[data-key]").click(function() {
+            let k = this.getAttribute("data-key");
+            if (gProp.manySort===k) gProp.manyAsc = !gProp.manyAsc;
+            else { gProp.manySort = k; gProp.manyAsc = (k==="bestP" || k==="bestFdr" || k==="label" || k==="bestGroup"); }
+            gProp.page = 0;
+            propDrawManyTable();
+        });
+        $(tableId+" .tpPropRow").click(function() {
+            let c = parseInt(this.getAttribute("data-c"));
+            propValueSel(c);
+            propDrawManyTable();
+        });
+        $("#tpPropPrev").click(function() { gProp.page--; propDrawManyTable(); });
+        $("#tpPropNext").click(function() { gProp.page++; propDrawManyTable(); });
+    }
+
+    function propDrawPickBars() {
+        /* stacked bars: the composition of the picked values and of the reference, all their cells */
+        let res = gProp.res;
+        let picked = propResolveValues(res.compInfo, gProp.picks || []).filter(function(c) { return res.role[c]===0 && res.cCount[c] > 0; });
+        picked.sort(function(a, b) { return gProp.picks.indexOf(res.names[a]) - gProp.picks.indexOf(res.names[b]); }); // strongest first
+        let groups = res.groups, G = res.G, S = res.S;
+        let comp = picked.map(function(c) {
+            let tc = propValueCounts(res, c), out = new Float64Array(groups.length);
+            for (let s=0; s < S; s++) groups.forEach(function(g, gi) { out[gi] += tc[s*G+g]; });
+            return out;
+        });
+        let ref = new Float64Array(groups.length);
+        for (let s=0; s < S; s++) groups.forEach(function(g, gi) { ref[gi] += res.refCnt[s*G+g]; });
+        let labels = picked.map(function(c) { return res.compLabels[c]; });
+        if (res.refTotal > 0) {
+            comp.push(ref);
+            labels.push(res.refIsOthers ? "All tested cells" : "Reference");
+        }
+        let totals = comp.map(function(row) { return row.reduce(function(a, b) { return a+b; }, 0); });
+        let colors = getFieldColors(res.groupInfo).map(function(c) { return "#"+c; });
+        let datasets = groups.map(function(g, gi) {
+            return {"label": res.groupLabels[g], "backgroundColor": colors[g],
+                "data": comp.map(function(row, k) { return totals[k] ? 100*row[gi]/totals[k] : 0; })};
+        });
+        $("#tpPropCaption").text(picked.length ? "Each bar: all cells with this value. Hover for the group, click a segment to see the samples." :
+            "Pick values above, or click a dot or a table row.");
+        if (gProp.barChart) gProp.barChart.destroy();
+        gProp.barChart = new Chart(getById("tpPropBars").getContext("2d"), {
+            type: "bar",
+            data: {"labels": labels, "datasets": datasets},
+            options: {
+                responsive: true, maintainAspectRatio: false, animation: false,
+                legend: {display: datasets.length <= 15, position: "right"},
+                scales: {xAxes: [{stacked: true, ticks: {autoSkip: false}}],
+                         yAxes: [{stacked: true, ticks: {min: 0, max: 100}, scaleLabel: {display: true, labelString: "%"}}]},
+                tooltips: {callbacks: {label: function(item, data) {
+                    let n = comp[item.index][item.datasetIndex];
+                    return data.datasets[item.datasetIndex].label+": "+item.yLabel.toFixed(1)+"% ("+
+                        n.toLocaleString("en-US")+" of "+totals[item.index].toLocaleString("en-US")+" cells)";
+                }}},
+                onClick: function(ev) {
+                    let el = this.getElementAtEvent(ev);
+                    if (!el.length || el[0]._index >= picked.length) return;
+                    propValueSel(picked[el[0]._index], groups[el[0]._datasetIndex]);
+                    propDrawManyTable();
+                }
+            }
+        });
+    }
+
+    function propDrawManyStrip() {
+        /* the current value and group: its % among the value's cells and among the reference cells of each sample */
+        let res = gProp.res;
+        if (gProp.stripChart) { gProp.stripChart.destroy(); gProp.stripChart = null; }
+        if (!gProp.cur) {
+            $("#tpPropStripTitle").text("Click a dot, a table row or a bar to see the values of each sample.");
+            return;
+        }
+        let c = gProp.cur.c, g = gProp.cur.g;
+        let title = res.compLabels[c]+" · "+res.groupLabels[g];
+        if (!res.sampleInfo) {
+            $("#tpPropStripTitle").text(title+": select a biological replicate field to see the values of each sample.");
+            return;
+        }
+        let tc = propValueCounts(res, c), rc = propRefCounts(res, tc);
+        let G = res.G, data = [], links = [];
+        for (let s=0; s < res.S; s++) {
+            let tt = 0, rt = 0;
+            for (let gg of res.groups) { tt += tc[s*G+gg]; rt += rc[s*G+gg]; }
+            let j = ((s*2654435761) % 1000)/1000 - 0.5;
+            if (tt >= cPropMinPairCells)
+                data.push({"x": j*0.3, "y": 100*tc[s*G+g]/tt, "name": res.sampleLabels[s]+" ("+tt+" cells)", "side": 0});
+            if (rt >= cPropMinPairCells)
+                data.push({"x": 1 + j*0.3, "y": 100*rc[s*G+g]/rt, "name": res.sampleLabels[s]+" ("+rt+" cells)", "side": 1});
+        }
+        $("#tpPropStripTitle").text(title+": % of the cells of each sample (samples with at least "+cPropMinPairCells+" cells). Hover for the sample name.");
+        let refLabel = res.refIsOthers ? "All other cells" : "Reference";
+        gProp.stripChart = new Chart(getById("tpPropStrip").getContext("2d"), {
+            type: "scatter",
+            data: {"datasets": [{"data": data, "pointRadius": 3,
+                "pointBackgroundColor": data.map(function(d) { return d.side===0 ? "#d45500" : "#777"; })}]},
+            options: {
+                responsive: true, maintainAspectRatio: false, animation: false, legend: {display: false},
+                scales: {
+                    xAxes: [{afterBuildTicks: function(axis) { axis.ticks = [0, 1]; },
+                        ticks: {min: -0.5, max: 1.5, autoSkip: false,
+                        callback: function(v) { return v===0 ? res.compLabels[c] : (v===1 ? refLabel : ""); }}}],
+                    yAxes: [{ticks: {min: 0}, scaleLabel: {display: true, labelString: "% "+res.groupLabels[g]}}]},
+                tooltips: {callbacks: {label: function(item, d) {
+                    let pt = d.datasets[0].data[item.index];
+                    return pt.name+": "+pt.y.toFixed(1)+"%"; }}}
+            }
+        });
+    }
+
+    function propDownloadManyCounts() {
+        /* cells per value and group, all values */
+        let res = gProp.res;
+        let lines = [["value", "role"].concat(res.groups.map(function(g) { return sheetText(res.groupLabels[g]); })).join("\t")];
+        let roleNames = ["tested", "reference", "ignored"];
+        for (let c=0; c < res.C; c++) {
+            if (res.cCount[c]===0) continue;
+            let tc = propValueCounts(res, c), out = new Float64Array(res.G);
+            for (let s=0; s < res.S; s++) for (let g=0; g < res.G; g++) out[g] += tc[s*res.G+g];
+            lines.push([sheetText(res.compLabels[c]), roleNames[res.role[c]]].concat(res.groups.map(function(g) { return out[g]; })).join("\t"));
+        }
+        propDownload(lines, "counts");
+    }
+
+    function propDownloadManyResults() {
+        /* one line per value and group */
+        let res = gProp.res, pts = res.pts;
+        let lines = [["value", "group", "cells_of_value_in_group", "log2_ratio", "p", "fdr"].join("\t")];
+        for (let j=0; j < pts.c.length; j++)
+            lines.push([sheetText(res.compLabels[pts.c[j]]), sheetText(res.groupLabels[pts.g[j]]), pts.n[j], pts.lfc[j].toFixed(4),
+                isNaN(pts.p[j]) ? "" : pts.p[j], isNaN(pts.fdr[j]) ? "" : pts.fdr[j]].join("\t"));
+        propDownload(lines, "results");
+    }
+
+    // ---- Compare datasets: the clusters of this dataset (A) against those of another one (B), by the overlap
+    // of their top marker genes. The scoring is in cbCompare.js. Only the marker files that cbBuild already
+    // wrote are used, plus each dataset's exprMatrix.json for the list of all genes. ----
+
+    var gCmp = null;            // {nameB, confB, setA, setB, n, scoreType, threshold, res, ...}
+    var gCmpCache = {};         // "dataset|markerSet" -> {cluster: [top 200 normalized genes]}
+    var gCmpGeneCache = {};     // dataset -> Set of normalized genes of the matrix
+    var cCmpMaxGenes = 200;     // genes kept per cluster in the cache, the largest possible N
+    var cCmpParallel = 8;       // concurrent requests for marker files
+
+    function cmpClusterNames(conf, setIdx) {
+        /* the clusters of a marker set: clusterList, written by newer cbBuilds, or the values of the cluster field */
+        let ms = conf.markers[setIdx];
+        if (ms.clusterList && ms.clusterList.length)
+            return ms.clusterList.slice();
+        let fieldName = conf.clusterField || conf.labelField;
+        let field = (conf.metaFields || []).filter(function(f) { return f.name===fieldName || f.label===fieldName; })[0];
+        if (!field || !field.valCounts)
+            return [];
+        return field.valCounts.map(function(vc) { return vc[0]; });
+    }
+
+    function cmpLoadMarkers(dsName, conf, setIdx, onProgress, onDone) {
+        /* top genes of every cluster of a marker set, cached. Uses markers/<set>/topMarkers.json if cbBuild
+         * wrote it, otherwise one request per cluster file. onDone({lists: {cluster: genes}, warnings}) */
+        let setName = conf.markers[setIdx].name;
+        let key = dsName+"|"+setName;
+        if (gCmpCache[key]) {
+            onDone(gCmpCache[key]);
+            return;
+        }
+        let clusters = cmpClusterNames(conf, setIdx);
+        let out = {"lists": {}, "warnings": [], "clusters": clusters};
+        let summaryUrl = cbUtil.dataUrl([dsName, "markers", setName, "topMarkers.json"]);
+        $.ajax({url: summaryUrl, dataType: "json", timeout: 60000}).done(function(summary) {
+            for (let cl of clusters)
+                if (summary && Array.isArray(summary[cl]))
+                    out.lists[cl] = summary[cl].map(cbCompare.normGene);
+                else
+                    out.warnings.push(cl+": no markers");
+            gCmpCache[key] = out;
+            onDone(out);
+        }).fail(function() {
+            // older builds: one file per cluster, at most cCmpParallel requests at a time
+            let next = 0, done = 0;
+            if (clusters.length===0) {
+                gCmpCache[key] = out;
+                onDone(out);
+                return;
+            }
+            let startOne = function() {
+                if (next >= clusters.length)
+                    return;
+                let cl = clusters[next++];
+                let url = cbUtil.dataUrl([dsName, "markers", setName, sanitizeName(cl)+".tsv.gz"]);
+                let finish = function() {
+                    done++;
+                    onProgress(done, clusters.length);
+                    if (done===clusters.length) {
+                        gCmpCache[key] = out;
+                        onDone(out);
+                    } else
+                        startOne();
+                };
+                loadTsvFile(url, function(results) {
+                    try {
+                        out.lists[cl] = cbCompare.topGenesFromRows(results.data, cCmpMaxGenes);
+                    } catch (e) {
+                        out.warnings.push(cl+": could not read the file: "+e);
+                    }
+                    finish();
+                }, function(msg) {
+                    out.warnings.push(cl+": "+msg); // a missing file only leaves out this cluster
+                    finish();
+                });
+            };
+            for (let i=0; i < cCmpParallel; i++)
+                startOne();
+        });
+    }
+
+    function cmpLoadGenes(dsName, onDone) {
+        /* all genes of a dataset's matrix, normalized, or null if exprMatrix.json could not be loaded */
+        if (gCmpGeneCache[dsName]!==undefined) {
+            onDone(gCmpGeneCache[dsName]);
+            return;
+        }
+        if (dsName===db.name && db.geneOffsets) {
+            // cbData keys geneOffsets by gene ID only, the symbol is in getGeneInfo. Use the symbol, like the marker files.
+            gCmpGeneCache[dsName] = new Set(Object.keys(db.geneOffsets).map(function(id) {
+                let info = db.getGeneInfo(id);
+                return cbCompare.normGene(info && info.sym ? info.sym : id);
+            }));
+            onDone(gCmpGeneCache[dsName]);
+            return;
+        }
+        $.ajax({url: cbUtil.dataUrl([dsName, "exprMatrix.json"]), dataType: "json", timeout: 120000}).done(function(idx) {
+            gCmpGeneCache[dsName] = new Set(Object.keys(idx).map(cbCompare.normGene));
+            onDone(gCmpGeneCache[dsName]);
+        }).fail(function() {
+            gCmpGeneCache[dsName] = null;
+            onDone(null);
+        });
+    }
+
+    // ---- picking dataset B ----
+
+    function openComparePicker() {
+        /* a search box over all datasets, favorites and recently opened datasets first */
+        if (!cbPropCmpEnabled())
+            return;
+        if (!db || !db.conf || !db.conf.metaFields) {
+            alert("Please open a dataset first.");
+            return;
+        }
+        if (!db.conf.markers || db.conf.markers.length===0) {
+            alert("This dataset has no cluster marker genes, so its cell types cannot be compared with another dataset.");
+            return;
+        }
+        $("#tpCmpPick").remove();
+        let h = ["<div id='tpCmpPick' title='Compare cell types with another dataset'>"];
+        h.push("<p>The clusters of <b>"+htmlEscape(db.conf.shortLabel || db.name)+"</b> are compared with the clusters of the "+
+            "other dataset by the overlap of their top marker genes.</p>");
+        h.push("<input id='tpCmpSearch' type='search' placeholder='Search datasets...' style='width:100%; padding:4px 8px'>");
+        h.push("<div id='tpCmpList' style='margin-top:8px; max-height:420px; overflow-y:auto'></div>");
+        h.push("</div>");
+        $(document.body).append(h.join(""));
+        $("#tpCmpPick").dialog({modal: true, width: 650, close: function() { $(this).dialog("destroy").remove(); }});
+        cmpPickRender("");
+        let timer = null;
+        $("#tpCmpSearch").on("input", function() {
+            let q = this.value;
+            clearTimeout(timer);
+            timer = setTimeout(function() { cmpPickRender(q); }, 200);
+        }).focus();
+    }
+
+    function cmpPickItem(name, label, note) {
+        return "<div class='tpCmpItem' data-name='"+htmlEscape(name)+"' style='padding:4px 6px; cursor:pointer; border-bottom:1px solid #eee'>"+
+            htmlEscape(label)+" <span style='color:#888; font-size:11px'>"+htmlEscape(name)+(note ? " &middot; "+note : "")+"</span></div>";
+    }
+
+    function cmpPickRender(query) {
+        let h = [];
+        let here = db.name;
+        let q = query.trim().toLowerCase();
+        let matches = function(d) { return q==="" || d.name.toLowerCase().indexOf(q)!==-1 || d.label.toLowerCase().indexOf(q)!==-1; };
+        let favs = favDatasetsLoad().filter(matches);
+        let favNames = favs.map(function(d) { return d.name; });
+        let recent = recentDatasetsLoad().filter(function(d) { return favNames.indexOf(d.name)===-1 && matches(d); });
+        if (favs.length) {
+            h.push("<div style='font-weight:bold; margin-top:4px'>&#9733; Favorite datasets</div>");
+            for (let d of favs) h.push(cmpPickItem(d.name, d.label, d.name===here ? "this dataset" : ""));
+        }
+        if (recent.length) {
+            h.push("<div style='font-weight:bold; margin-top:8px'>Recently opened</div>");
+            for (let d of recent) h.push(cmpPickItem(d.name, d.label, d.name===here ? "this dataset" : ""));
+        }
+        if (!favs.length && !recent.length && q==="")
+            h.push("<p style='color:#666'>Type to search. Datasets that you add to your favorites (Open dataset dialog, &#9734; button) "+
+                "are shown here first.</p>");
+        $("#tpCmpList").html(h.join("")+"<div id='tpCmpSearchRes'></div>");
+        $("#tpCmpList").off("click").on("click", ".tpCmpItem", function() {
+            let name = this.getAttribute("data-name");
+            $("#tpCmpPick").dialog("close");
+            openCompare(name);
+        });
+        if (q.length < 2)
+            return;
+        $("#tpCmpSearchRes").html("<p style='color:#666'>Searching...</p>");
+        loadSearchIndex(null, function(ms) {
+            if (!ms) {
+                $("#tpCmpSearchRes").html("<p>The dataset search index could not be loaded.</p>");
+                return;
+            }
+            let shown = new Set(favNames.concat(recent.map(function(d) { return d.name; })));
+            let hits = ms.search(query).filter(function(r) { return !shown.has(r.name); }).slice(0, 50);
+            let hh = ["<div style='font-weight:bold; margin-top:8px'>Search results</div>"];
+            if (hits.length===0) hh.push("<p style='color:#666'>No dataset found.</p>");
+            for (let r of hits) hh.push(cmpPickItem(r.name, r.shortLabel || r.name, ""));
+            $("#tpCmpSearchRes").html(hh.join(""));
+        });
+    }
+
+    // ---- running the comparison ----
+
+    // The compare dialog settings in the URL argument compare=: b=dataset B, a/sb=marker set index of
+    // this dataset / of B, n=top markers, sc=score type, th=threshold. Old URLs have compare=<dataset B>.
+    urlViewRegister("compare", openCompareFromUrl);
+
+    function openCompareFromUrl() {
+        if (!cbPropCmpEnabled())
+            return;
+        let st = urlViewLoad("compare", true);
+        if (!st) {
+            let raw = getVar("compare");
+            if (raw && raw.charAt(0)!=="~")
+                st = {"b": raw}; // compare=<dataset name>
+        }
+        if (!st || typeof st.b!=="string" || st.b==="") {
+            urlViewClose("compare");
+            return;
+        }
+        openCompare(st.b, st);
+    }
+
+    function cmpApplySettings(st) {
+        /* set gCmp from a settings object; values that do not fit dataset A or B are ignored */
+        if (!st)
+            return;
+        let a = parseInt(st.a), sb = parseInt(st.sb), n = parseInt(st.n), th = parseFloat(st.th);
+        if (a>=0 && a < db.conf.markers.length)
+            gCmp.setA = a;
+        if (st.b===gCmp.nameB && sb>=0 && sb < gCmp.confB.markers.length)
+            gCmp.setB = sb;
+        if (n>=10 && n<=200)
+            gCmp.n = n;
+        if (st.sc==="jaccard" || st.sc==="logp") {
+            gCmp.scoreType = st.sc;
+            gCmp.threshold = isNaN(th) ? null : th;
+        }
+    }
+
+    function cmpSaveSettings() {
+        let st = {"b": gCmp.nameB, "a": gCmp.setA, "sb": gCmp.setB, "n": gCmp.n, "sc": gCmp.scoreType};
+        if (gCmp.threshold!==null && !isNaN(gCmp.threshold))
+            st.th = gCmp.threshold;
+        urlViewSave("compare", st);
+    }
+
+    function openCompare(nameB, urlSettings) {
+        /* load dataset B's config, then show the result dialog. urlSettings: from the URL, applied
+         * after the settings in localStorage */
+        cbUtil.loadJson(cbUtil.dataUrl([nameB, "dataset.json"]), function(confB) {
+            if (!confB) return;
+            if (!confB.metaFields) {
+                alert("'"+(confB.shortLabel || nameB)+"' is a collection. Please choose one of the datasets in it.");
+                return;
+            }
+            if (!confB.markers || confB.markers.length===0) {
+                alert("'"+(confB.shortLabel || nameB)+"' has no cluster marker genes, so it cannot be compared.");
+                return;
+            }
+            gCmp = {"nameB": nameB, "confB": confB, "setA": 0, "setB": 0, "n": 50, "scoreType": "jaccard",
+                "threshold": null, "selCell": null};
+            cmpApplySettings(urlViewLoad("compare", false));
+            cmpApplySettings(urlSettings);
+            cmpBuildDialog();
+            cmpRun();
+        }, false);
+    }
+
+    function cmpSetOptions(conf, sel) {
+        return conf.markers.map(function(m, i) {
+            return "<option value='"+i+"'"+(i===sel ? " selected" : "")+">"+htmlEscape(markerSetLabel(m.shortLabel))+"</option>";
+        }).join("");
+    }
+
+    function cmpBuildDialog() {
+        $("#tpCmpDialog").remove();
+        let labelA = db.conf.shortLabel || db.name, labelB = gCmp.confB.shortLabel || gCmp.nameB;
+        let h = ["<div id='tpCmpDialog' title='Compare cell types: "+htmlEscape(labelA)+" (rows) vs. "+htmlEscape(labelB)+" (columns)'>"];
+        h.push("<div style='display:flex; flex-wrap:wrap; gap:6px 16px; align-items:center'>");
+        if (db.conf.markers.length > 1)
+            h.push("<label>Markers rows <select id='tpCmpSetA'>"+cmpSetOptions(db.conf, gCmp.setA)+"</select></label>");
+        if (gCmp.confB.markers.length > 1)
+            h.push("<label>Markers columns <select id='tpCmpSetB'>"+cmpSetOptions(gCmp.confB, gCmp.setB)+"</select></label>");
+        h.push("<label>Top <input id='tpCmpN' type='number' min='10' max='200' step='10' value='"+gCmp.n+"' style='width:60px'> markers per cluster</label>");
+        h.push("<label>Score <select id='tpCmpScore'><option value='jaccard'>Jaccard index</option>"+
+            "<option value='logp'>-log10 p (hypergeometric)</option></select></label>");
+        h.push("<label>No good match below <input id='tpCmpThresh' type='number' step='0.01' min='0' style='width:70px'></label>");
+        h.push("<button id='tpCmpDlMatrix'>Download score matrix (TSV)</button>");
+        h.push("<button id='tpCmpDlBest'>Download best matches (TSV)</button>");
+        h.push("<button id='tpCmpOther'>Other dataset...</button>");
+        h.push("</div>");
+        h.push("<div id='tpCmpStatus' style='margin:6px 0; color:#555'></div>");
+        h.push("<div id='tpCmpProgress' style='display:none; height:14px; background:#eee; border-radius:3px'>"+
+            "<div id='tpCmpProgressBar' style='height:14px; width:0; background:#5a8ac6; border-radius:3px'></div></div>");
+        h.push("<div style='display:flex; gap:16px; align-items:flex-start; margin-top:6px'>");
+        h.push("<div id='tpCmpHeatWrap' style='flex:1; min-width:0; overflow:auto; position:relative'><canvas id='tpCmpHeat'></canvas></div>");
+        h.push("<div id='tpCmpSide' style='width:260px; flex:none; font-size:13px'><p style='color:#666'>Hover over a cell to see the shared genes, "+
+            "click it to list them all here. Click a gene to color the cells by it.</p></div>");
+        h.push("</div>");
+        h.push("<div id='tpCmpTable' style='margin-top:12px'></div>");
+        h.push("<div id='tpCmpTip' style='display:none; position:fixed; z-index:20000; background:#fff; border:1px solid #aaa; "+
+            "padding:4px 6px; font-size:12px; pointer-events:none; max-width:360px'></div>");
+        h.push("</div>");
+        $(document.body).append(h.join(""));
+        $("#tpCmpDialog").dialog({modal: true, width: $(window).width()-40, height: $(window).height()-40,
+            close: function() { urlViewClose("compare"); $(this).dialog("destroy").remove(); }});
+        $("#tpCmpScore").val(gCmp.scoreType);
+        $("#tpCmpSetA").change(function() { gCmp.setA = parseInt(this.value); cmpRun(); });
+        $("#tpCmpSetB").change(function() { gCmp.setB = parseInt(this.value); cmpRun(); });
+        $("#tpCmpN").change(function() {
+            gCmp.n = Math.max(10, Math.min(200, parseInt(this.value) || 50));
+            this.value = gCmp.n;
+            cmpRun();
+        });
+        $("#tpCmpScore").change(function() {
+            gCmp.scoreType = this.value;
+            gCmp.threshold = null;
+            cmpSaveSettings();
+            if (gCmp.res) { cbCompare.rescore(gCmp.res, gCmp.scoreType, null); cmpDraw(); }
+        });
+        $("#tpCmpThresh").change(function() {
+            gCmp.threshold = parseFloat(this.value);
+            cmpSaveSettings();
+            if (gCmp.res) { cbCompare.rescore(gCmp.res, gCmp.scoreType, gCmp.threshold); cmpDraw(); }
+        });
+        $("#tpCmpDlMatrix").click(cmpDownloadMatrix);
+        $("#tpCmpDlBest").click(cmpDownloadBest);
+        $("#tpCmpOther").click(function() { $("#tpCmpDialog").dialog("close"); openComparePicker(); });
+    }
+
+    function cmpRun() {
+        cmpSaveSettings();
+        let nameA = db.name, nameB = gCmp.nameB;
+        let total = 0, progress = {};
+        let showProgress = function(key, done, n) {
+            progress[key] = [done, n];
+            let d = 0, t = 0;
+            for (let k in progress) { d += progress[k][0]; t += progress[k][1]; }
+            $("#tpCmpProgress").show();
+            $("#tpCmpProgressBar").css("width", (t ? 100*d/t : 0)+"%");
+            $("#tpCmpStatus").text("Loading marker genes: "+d+" of "+t+" clusters");
+        };
+        $("#tpCmpStatus").text("Loading marker genes...");
+        let parts = {};
+        let runId = gCmp.runId = (gCmp.runId || 0) + 1;
+        let failed = false;
+        let fail = function(e) {
+            /* show the error instead of leaving "Loading..." on the screen forever */
+            if (failed) return;
+            failed = true;
+            console.error("Compare datasets:", e);
+            $("#tpCmpProgress").hide();
+            $("#tpCmpStatus").html("<span style='color:#c00'>Error: "+htmlEscape(String(e && e.message ? e.message : e))+
+                "</span> <button id='tpCmpRetry'>Try again</button>");
+            $("#tpCmpRetry").click(cmpRun);
+        };
+        let guard = function(func) {
+            return function() {
+                if (runId!==gCmp.runId || failed) return; // a newer run started, or this one failed
+                try { func.apply(null, arguments); } catch (e) { fail(e); }
+            };
+        };
+        let check = function() {
+            if (!("a" in parts && "b" in parts && "ga" in parts && "gb" in parts))
+                return;
+            clearTimeout(watchdog);
+            $("#tpCmpProgress").hide();
+            cmpCompute(parts);
+        };
+        let watchdog = setTimeout(guard(function() {
+            let missing = [];
+            if (!("a" in parts)) missing.push("marker genes of this dataset");
+            if (!("b" in parts)) missing.push("marker genes of the other dataset");
+            if (!("ga" in parts) || !("gb" in parts)) missing.push("gene lists (exprMatrix.json)");
+            fail("still waiting after 3 minutes for: "+missing.join(", "));
+        }), 180000);
+        try {
+            cmpLoadMarkers(nameA, db.conf, gCmp.setA, guard(function(d, n) { showProgress("a", d, n); }), guard(function(r) { parts.a = r; check(); }));
+            cmpLoadMarkers(nameB, gCmp.confB, gCmp.setB, guard(function(d, n) { showProgress("b", d, n); }), guard(function(r) { parts.b = r; check(); }));
+            cmpLoadGenes(nameA, guard(function(g) { parts.ga = g; check(); }));
+            cmpLoadGenes(nameB, guard(function(g) { parts.gb = g; check(); }));
+        } catch (e) {
+            fail(e);
+        }
+    }
+
+    function cmpCompute(parts) {
+        let clA = parts.a.clusters.filter(function(c) { return parts.a.lists[c] && parts.a.lists[c].length; });
+        let clB = parts.b.clusters.filter(function(c) { return parts.b.lists[c] && parts.b.lists[c].length; });
+        let universe = null;
+        if (parts.ga && parts.gb) {
+            universe = new Set();
+            for (let g of parts.ga) if (parts.gb.has(g)) universe.add(g);
+        }
+        let res = cbCompare.compare(clA.map(function(c) { return parts.a.lists[c]; }),
+            clB.map(function(c) { return parts.b.lists[c]; }),
+            {"n": gCmp.n, "universe": universe, "score": gCmp.scoreType, "threshold": gCmp.threshold});
+        res.labelsA = clA;
+        res.labelsB = clB;
+        gCmp.res = res;
+        let notes = [clA.length+" x "+clB.length+" clusters, top "+gCmp.n+" markers each."];
+        if (res.universeApprox)
+            notes.push("Gene universe: the union of all marker genes (approximation: a gene list could not be loaded), "+res.M+" genes.");
+        else
+            notes.push("Gene universe: "+res.M+" genes in both matrices.");
+        if (universe && universe.size < 2000)
+            notes.push("Few genes are shared between the two datasets: different species or gene identifiers? "+
+                "Human and mouse symbols are only matched by upper-casing them.");
+        let warn = parts.a.warnings.concat(parts.b.warnings);
+        if (warn.length)
+            notes.push("<span style='color:#a60' title='"+htmlEscape(warn.join("\n"))+"'>"+warn.length+
+                " cluster(s) without marker file were left out (hover for the list).</span>");
+        gCmp.notes = notes;
+        cmpDraw();
+    }
+
+    function cmpDraw() {
+        let res = gCmp.res;
+        $("#tpCmpThresh").val(res.threshold);
+        $("#tpCmpStatus").html(gCmp.notes.join(" "));
+        let order = cbCompare.displayOrder(res, res.labelsA, res.labelsB);
+        gCmp.order = order;
+        let nR = order.rows.length, nC = order.cols.length;
+        let trunc = function(s) { s = String(s); return s.length > 24 ? s.slice(0, 23)+"…" : s; };
+        let wrap = getById("tpCmpHeatWrap");
+        let canvas = getById("tpCmpHeat");
+        let ctx = canvas.getContext("2d");
+        ctx.font = "11px sans-serif";
+        let labW = 10, labH = 10;
+        for (let i of order.rows) labW = Math.max(labW, ctx.measureText(trunc(res.labelsA[i])).width);
+        for (let j of order.cols) labH = Math.max(labH, ctx.measureText(trunc(res.labelsB[j])).width);
+        labW += 8; labH = labH*0.75 + 14; // column labels are rotated by 45 degrees
+        let avail = Math.max(200, wrap.clientWidth - labW - 30);
+        let cell = Math.max(3, Math.min(22, Math.floor(avail / Math.max(nC, 1))));
+        let legendH = 40;
+        let w = labW + nC*cell + 20 + labH*0.75, h = labH + nR*cell + legendH;
+        let dpr = window.devicePixelRatio || 1;
+        canvas.width = w*dpr; canvas.height = h*dpr;
+        canvas.style.width = w+"px"; canvas.style.height = h+"px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        let max = 0;
+        for (let i = 0; i < res.nA; i++) for (let j = 0; j < res.nB; j++) max = Math.max(max, res.score[i][j]);
+        if (max<=0) max = 1;
+        let pal = makeColorPalette(cDefGradPalette, 64);
+        for (let r = 0; r < nR; r++)
+            for (let c = 0; c < nC; c++) {
+                let v = res.score[order.rows[r]][order.cols[c]];
+                ctx.fillStyle = "#"+pal[Math.min(63, Math.round(63*v/max))];
+                ctx.fillRect(labW + c*cell, labH + r*cell, cell, cell);
+            }
+        // outline the reciprocal best hits
+        ctx.strokeStyle = "#00b3ff"; ctx.lineWidth = 1.5;
+        for (let r = 0; r < nR; r++) {
+            let m = res.bestA[order.rows[r]];
+            if (m.reciprocal && !m.noMatch && cell >= 6) {
+                let c = order.cols.indexOf(m.j);
+                ctx.strokeRect(labW + c*cell + 0.75, labH + r*cell + 0.75, cell-1.5, cell-1.5);
+            }
+        }
+        ctx.fillStyle = (lightMode===1) ? "#000" : "#fff";
+        ctx.font = Math.min(11, Math.max(7, cell-2))+"px sans-serif";
+        if (cell >= 7) {
+            ctx.textAlign = "right"; ctx.textBaseline = "middle";
+            for (let r = 0; r < nR; r++)
+                ctx.fillText(trunc(res.labelsA[order.rows[r]]), labW - 4, labH + r*cell + cell/2);
+            ctx.textAlign = "left";
+            for (let c = 0; c < nC; c++) {
+                ctx.save();
+                ctx.translate(labW + c*cell + cell/2, labH - 4);
+                ctx.rotate(-Math.PI/4);
+                ctx.fillText(trunc(res.labelsB[order.cols[c]]), 0, 0);
+                ctx.restore();
+            }
+        }
+        // legend
+        let ly = labH + nR*cell + 12;
+        for (let i = 0; i < 64; i++) {
+            ctx.fillStyle = "#"+pal[i];
+            ctx.fillRect(labW + i*3, ly, 3, 12);
+        }
+        ctx.fillStyle = (lightMode===1) ? "#000" : "#fff";
+        ctx.font = "11px sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+        let scoreName = res.scoreType==="logp" ? "-log10 p" : "Jaccard";
+        ctx.fillText("0", labW, ly+14);
+        ctx.textAlign = "right";
+        ctx.fillText(max.toFixed(res.scoreType==="logp" ? 1 : 2)+" "+scoreName, labW + 192, ly+14);
+        ctx.textAlign = "left";
+        ctx.fillText("blue frame: reciprocal best hit", labW + 210, ly);
+
+        gCmp.geom = {"labW": labW, "labH": labH, "cell": cell, "nR": nR, "nC": nC};
+        $(canvas).off("mousemove mouseleave click");
+        $(canvas).on("mousemove", function(ev) {
+            let hit = cmpHit(ev);
+            if (!hit) { $("#tpCmpTip").hide(); canvas.title = ""; return; }
+            let i = hit[0], j = hit[1];
+            let shared = res.shared(i, j);
+            let lines = ["<b>"+htmlEscape(res.labelsA[i])+"</b> vs. <b>"+htmlEscape(res.labelsB[j])+"</b>",
+                "Shared genes: "+shared.length+", Jaccard "+res.jaccard[i][j].toFixed(3)+", p = "+cmpFmtP(res.logp[i][j])];
+            if (shared.length)
+                lines.push(htmlEscape(shared.slice(0, 10).join(", "))+(shared.length > 10 ? ", ..." : ""));
+            $("#tpCmpTip").html(lines.join("<br>")).css({left: ev.clientX+14, top: ev.clientY+14}).show();
+        });
+        $(canvas).on("mouseleave", function() { $("#tpCmpTip").hide(); });
+        $(canvas).on("click", function(ev) {
+            let hit = cmpHit(ev);
+            if (hit) cmpShowShared(hit[0], hit[1]);
+        });
+        cmpDrawTable();
+    }
+
+    function cmpHit(ev) {
+        /* the A and B cluster index under the mouse, or null */
+        let g = gCmp.geom;
+        let rect = getById("tpCmpHeat").getBoundingClientRect();
+        let x = ev.clientX - rect.left - g.labW, y = ev.clientY - rect.top - g.labH;
+        let c = Math.floor(x / g.cell), r = Math.floor(y / g.cell);
+        if (x < 0 || y < 0 || c >= g.nC || r >= g.nR)
+            return null;
+        return [gCmp.order.rows[r], gCmp.order.cols[c]];
+    }
+
+    function cmpFmtP(logp) {
+        /* a natural-log p-value as text, also when it is far below the smallest double */
+        if (logp===0) return "1";
+        let l10 = logp / Math.LN10;
+        if (l10 > -3) return Math.pow(10, l10).toFixed(3);
+        let e = Math.floor(l10);
+        return (Math.pow(10, l10 - e)).toFixed(1)+"e"+e;
+    }
+
+    function cmpShowShared(i, j) {
+        let res = gCmp.res;
+        let shared = res.shared(i, j);
+        let h = ["<div><b>"+htmlEscape(res.labelsA[i])+"</b> vs. <b>"+htmlEscape(res.labelsB[j])+"</b></div>",
+            "<div style='color:#666'>"+shared.length+" shared of "+res.listsA[i].length+" and "+res.listsB[j].length+
+            " markers. Jaccard "+res.jaccard[i][j].toFixed(3)+", p = "+cmpFmtP(res.logp[i][j])+"</div>",
+            "<div style='margin-top:6px; line-height:1.8'>"];
+        for (let g of shared)
+            h.push("<span class='tpCmpGene link' data-gene='"+htmlEscape(g)+"' style='margin-right:8px'>"+htmlEscape(g)+"</span>");
+        h.push("</div>");
+        $("#tpCmpSide").html(h.join(""));
+        $("#tpCmpSide .tpCmpGene").click(function() {
+            // the genes are normalized (upper case): look up the gene of this dataset
+            let ids = db.findGenesExact(this.getAttribute("data-gene"));
+            if (ids.length===0) {
+                alert(this.getAttribute("data-gene")+" was not found in this dataset.");
+                return;
+            }
+            $("#tpCmpDialog").dialog("close");
+            colorByLocus(ids[0]);
+        });
+    }
+
+    function cmpDrawTable() {
+        let res = gCmp.res;
+        let rows = res.bestA.map(function(m, i) {
+            return {"a": res.labelsA[i], "b": m.j===-1 ? "" : res.labelsB[m.j], "score": m.score, "shared": m.j===-1 ? 0 : res.inter[i][m.j],
+                "recip": m.reciprocal, "noMatch": m.noMatch};
+        });
+        let key = gCmp.sortKey || "score", asc = !!gCmp.sortAsc;
+        rows.sort(function(x, y) {
+            let a = x[key], b = y[key];
+            let cmp = (typeof a==="string") ? a.localeCompare(b, undefined, {numeric: true}) : (a===b ? 0 : (a < b ? -1 : 1));
+            return asc ? cmp : -cmp;
+        });
+        let cols = [["a", "Cluster (this dataset)"], ["b", "Best match (other dataset)"], ["score", res.scoreType==="logp" ? "-log10 p" : "Jaccard"],
+            ["shared", "Shared genes"], ["recip", "Reciprocal"]];
+        let h = ["<table style='border-collapse:collapse; font-size:13px'><tr>"];
+        for (let c of cols)
+            h.push("<th data-key='"+c[0]+"' style='cursor:pointer; text-align:left; padding:3px 8px; border-bottom:1px solid #ccc'>"+
+                c[1]+(c[0]===key ? (asc ? " &#9650;" : " &#9660;") : "")+"</th>");
+        h.push("</tr>");
+        for (let r of rows)
+            h.push("<tr"+(r.noMatch ? " style='color:#999'" : "")+"><td style='padding:2px 8px'>"+htmlEscape(r.a)+"</td><td style='padding:2px 8px'>"+
+                (r.noMatch ? "no good match ("+htmlEscape(r.b)+")" : htmlEscape(r.b))+"</td><td style='padding:2px 8px'>"+
+                r.score.toFixed(res.scoreType==="logp" ? 1 : 3)+"</td><td style='padding:2px 8px'>"+r.shared+"</td><td style='padding:2px 8px'>"+
+                (r.recip ? "yes" : "no")+"</td></tr>");
+        h.push("</table>");
+        $("#tpCmpTable").html(h.join(""));
+        $("#tpCmpTable th").click(function() {
+            let k = this.getAttribute("data-key");
+            if (gCmp.sortKey===k) gCmp.sortAsc = !gCmp.sortAsc;
+            else { gCmp.sortKey = k; gCmp.sortAsc = (k==="a" || k==="b"); }
+            cmpDrawTable();
+        });
+    }
+
+    function cmpDownload(lines, suffix) {
+        let blob = new Blob([lines.join("\n")+"\n"], {type: "text/tab-separated-values"});
+        let part = function(s) { return String(s).replace(/[^A-Za-z0-9._-]+/g, "_"); };
+        window.saveAs(blob, "compare_"+part(db.name)+"_vs_"+part(gCmp.nameB)+"_"+suffix+".tsv");
+    }
+
+    function cmpDownloadMatrix() {
+        /* one row per pair of clusters, with all scores, in a "long" format that is easy to read back */
+        let res = gCmp.res;
+        if (!res) return;
+        let lines = [["clusterA", "clusterB", "nMarkersA", "nMarkersB", "shared", "jaccard", "log10p", "sharedGenes"].join("\t")];
+        for (let i = 0; i < res.nA; i++)
+            for (let j = 0; j < res.nB; j++)
+                lines.push([sheetText(res.labelsA[i]), sheetText(res.labelsB[j]), res.listsA[i].length, res.listsB[j].length,
+                    res.inter[i][j], res.jaccard[i][j], res.logp[i][j]/Math.LN10, res.shared(i, j).join(",")].join("\t"));
+        cmpDownload(lines, "scores");
+    }
+
+    function cmpDownloadBest() {
+        let res = gCmp.res;
+        if (!res) return;
+        let lines = [["clusterA", "bestB", "score("+res.scoreType+")", "shared", "reciprocal", "goodMatch"].join("\t")];
+        res.bestA.forEach(function(m, i) {
+            lines.push([sheetText(res.labelsA[i]), m.j===-1 ? "" : sheetText(res.labelsB[m.j]), m.score,
+                m.j===-1 ? 0 : res.inter[i][m.j], m.reciprocal ? "yes" : "no", m.noMatch ? "no" : "yes"].join("\t"));
+        });
+        cmpDownload(lines, "bestMatches");
+    }
+
     function buildExprViewWindow() {
-        /* build the expression viewer dialog box */
+        /* build the expression viewer dialog box, as the user left it last time for this dataset,
+         * unless the URL says which genes to show */
+        if (db.conf.atacSearch) {
+            buildExprViewWindowWith(null);
+            return;
+        }
+        // genes in the URL win over the saved genes, but the row order and hidden rows are still restored
+        exprViewLoadSaved(buildExprViewWindowWith);
+    }
+
+    function buildExprViewWindowWith(saved) {
+        /* build the expression viewer dialog box. saved: the state that exprViewSave stored, or null */
         if (db.conf.atacSearch) {
             alert("This is an ATAC-Seq dataset. Creating dot/violin/barchart gene plots from ATAC-Seq peak data "+
                     "is not obvious, as the Cell Browser does not know how to associate peaks to genes. "+
                     "Therefore this feature has been disabled. If you have suggestions or feedback about this choice, please "+
                     " do not hesitate to contact us at cells@ucsc.edu");
+            return;
+        }
+
+        // the plots split the cells by a cell annotation. If the cells are colored by a number and the
+        // dataset's default color field is a number, too (e.g. a zonation score), there is nothing to fall
+        // back to below, so say so, like for ATAC, instead of opening a window that cannot work
+        let splitInfo = db.findMetaInfo(getVar("exprMeta", getActiveColorField()));
+        let defColorInfo = db.findMetaInfo(db.getDefaultColorField());
+        if ((!splitInfo || splitInfo.type!=="enum") && (!defColorInfo || defColorInfo.type!=="enum")) {
+            let enumLabels = db.conf.metaFields.filter(function(f) { return f.type==="enum"; })
+                .map(function(f) { return '"'+(f.label || f.name)+'"'; });
+            // when a gene is shown, getActiveColorField() still returns the default field, so don't name it
+            let colorNote = "";
+            if (getVar("gene")===undefined && splitInfo)
+                colorNote = "The cells are now colored by \""+(splitInfo.label || splitInfo.name)+"\", which is a number. ";
+            if (enumLabels.length===0)
+                alert("Gene expression plots split the cells by a cell annotation, like a cluster or cell type. "+
+                    "This dataset has no such annotation, so these plots are not available here.");
+            else
+                alert("Gene expression plots split the cells by a cell annotation, like a cluster or cell type. "+
+                    colorNote+
+                    "Please color the cells by "+enumLabels.join(", ")+" first, then click 'Gene Expression Plots' again.");
             return;
         }
 
@@ -11011,13 +15753,24 @@ var cellbrowser = function() {
 
         htmls.push("<div style='display:flex; justify-content:space-between; align-items:center; padding: 6px 10px 6px 6px'>");
         htmls.push('<div class="link" id="tpBackToCb">&#8592; Back to Cell Browser</div>');
-        htmls.push("<div id='tpExprExportRow'>");
-        htmls.push("<button id='tpExprExportSvg' title='Save the dot plot as a vector image'>Export SVG</button>");
-        htmls.push("<button id='tpExprExportTsv' title='Save the average expression and percent-expressed values behind the dot plot' style='margin-left:6px'>Export TSV</button>");
-        htmls.push("</div>"); // tpExprExportRow
         htmls.push("</div>"); // back-to-cb + export row
 
         htmls.push("<div id='tpExprViewHeader'>");
+
+        // Row -1: plot type
+        htmls.push("<div class='tpExprHeaderRow'>");
+        htmls.push("<label for='tpExprPlotType' style='margin-left:6px; margin-right:6px; margin-bottom:0'>Plot type</label>");
+        buildComboBox(htmls, "tpExprPlotType", [["dot", "Dot plot"], ["violin", "Violin plot"], ["heat", "Heatmap"]],
+            ["dot", "violin", "heat"].indexOf(gExprPlotType), "Plot type", 150);
+        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
+            "to each other: hierarchical clustering with optimal leaf ordering'>Order by similarity</button>");
+        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' style='margin-left:6px' title='Show the rows in their original order "+
+            "and the genes in the order in which they were added'>Reset order</button>");
+        htmls.push("<span id='tpExprExportRow' style='margin-left:30px'>");
+        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot as a vector image'>Export SVG</button>");
+        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot' style='margin-left:6px'>Export TSV</button>");
+        htmls.push("</span>");
+        htmls.push("</div>");
 
         // Row 0: perturbation filter (only shown for perturbation datasets)
         if (db.conf.perturbationField) {
@@ -11032,11 +15785,19 @@ var cellbrowser = function() {
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprLabel" for="tpGeneExprGeneCombo">Show expression of </label>');
         htmls.push('<select style="width:250px" id="tpGeneExprGeneCombo" placeholder="Gene" class="tpCombo"></select>');
-        htmls.push('<button id="tpGeneExprAddMulti" style="padding-left: 15px; padding-right: 15px; padding-bottom: 5px; padding-top: 5px; margin-left: 6px">Add multiple genes</button>');
+        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn" style="margin-left: 6px">Add multiple genes</button>');
+        // favorite genes are gene symbols, they do not make sense for ATAC peaks
+        if (!db.peakOffsets)
+            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset" style="margin-left: 6px">Load all favorite genes</button>');
         htmls.push("</div>"); // tpExprHeaderRow row1
 
         // try to use the current color field, but you cannot split on a number, so fall back to the default color field
         let metaName = getActiveColorField();
+        if (saved && saved.meta) {
+            let savedInfo = db.findMetaInfo(saved.meta);
+            if (savedInfo && savedInfo.type==="enum")
+                metaName = saved.meta;
+        }
         metaName = getVar("exprMeta", metaName);
 
         var fieldInfo = db.findMetaInfo(metaName);
@@ -11059,6 +15820,9 @@ var cellbrowser = function() {
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
+        htmls.push("<button id='tpExprRename' class='tpExprBtn' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
+            "The new names are saved as a custom annotation field.'>Rename</button>");
+        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
         htmls.push("</div>"); // tpExprHeaderRow row2
 
         // Row 3: subsplit by + filter
@@ -11090,6 +15854,7 @@ var cellbrowser = function() {
 
         activateComboboxFixedWidth("tpGeneExprMetaCombo");
         activateComboboxFixedWidth("tpGeneExprSubsplitCombo");
+        activateComboboxFixedWidth("tpExprPlotType");
         syncSubsplitCombo();
 
         if (db.conf.perturbationField) {
@@ -11110,6 +15875,11 @@ var cellbrowser = function() {
             }
             document.body.removeChild(perturbProbe);
 
+            // A single-choice selectize that already holds a value ignores all typing, and
+            // "All cells" is always selected, so you could never search the perturbations.
+            // Empty the box while the list is open, put the old choice back if nothing new was
+            // picked. maxOptions: by default only the first 1000 options are ever listed.
+            var perturbLastVal = "tpPerturb_none";
             $("#tpExprPerturbCombo").selectize({
                 options: perturbOpts,
                 items: ["tpPerturb_none"],
@@ -11117,9 +15887,22 @@ var cellbrowser = function() {
                 labelField: "text",
                 searchField: "text",
                 maxItems: 1,
+                maxOptions: perturbOpts.length,
                 closeAfterSelect: true,
-                onChange: function(val) { onExprPerturbFilterChange(); }
+                onDropdownOpen: function() { if (this.getValue()) this.clear(true); },
+                onDropdownClose: function() { if (!this.getValue()) this.setValue(perturbLastVal, true); },
+                onBlur: function() { if (!this.getValue()) this.setValue(perturbLastVal, true); },
+                onChange: function(val) {
+                    if (!val || val === perturbLastVal) return;
+                    perturbLastVal = val;
+                    onExprPerturbFilterChange();
+                }
             });
+            // buildToolBar replaces Selectize.prototype.search with one that returns every option
+            // (the gene combo searches server-side). This list is local, so restore real filtering.
+            $("#tpExprPerturbCombo")[0].selectize.search = function(query) {
+                return this.sifter.search(query, this.getSearchOptions());
+            };
 
             // lock selectize control width with !important so selection changes don't resize it
             var perturbStyleEl = document.createElement('style');
@@ -11136,8 +15919,19 @@ var cellbrowser = function() {
         $("#tpBackToCb").click( closeExprView );
         $('#tpCloseButton').click( closeExprView );
         $('#tpGeneExprAddMulti').click( onGeneExprAddGenesClick  );
+        $('#tpGeneExprAddFavs').click( onGeneExprAddFavsClick );
         $('#tpExprExportSvg').click( onExprExportSvgClick );
         $('#tpExprExportTsv').click( onExprExportTsvClick );
+        $('#tpExprShowAllRows').click( onExprShowAllRowsClick );
+        $('#tpExprRename').click( onExprRenameClick );
+        $('#tpExprOrderSim').click( onExprOrderSimClick );
+        $('#tpExprOrderReset').click( onExprOrderResetClick );
+        chosenSetValue("tpExprPlotType", gExprPlotType);
+        $('#tpExprPlotType').change( function() {
+            gExprPlotType = this.value;
+            if (db.exprData && !gExprLoading)
+                buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
+        });
 
         // toggle filter panels on button click; close on outside click
         $(document.body).on('click', '.tpExprFilterBtn', function(ev) {
@@ -11183,10 +15977,16 @@ var cellbrowser = function() {
             //getById("tpGeneExprLimitApply").disabled = isDisabled;
         //});
         
-        // URL variables override everything; otherwise load quickGenes (only first for large datasets); last resort: single gene
+        // the rest of the saved state: subsplit, row order, hidden rows, filters
+        let savedGenes = exprViewApplySaved(saved, metaName);
+
+        // URL variables override everything; then the genes of last time; otherwise load quickGenes (only first
+        // for large datasets); last resort: single gene
         let geneIds;
         if (getVar("exprGene", null) !== null) {
             geneIds = getVar("exprGene", null).split(" ");
+        } else if (savedGenes.length > 0) {
+            geneIds = savedGenes;
         } else if (db.conf.quickGenes && db.conf.quickGenes.length > 0) {
             // Big datasets default to a single gene because dot-plot averages
             // over millions of cells are slow. dotPlotMaxGenes lets a dataset
@@ -11209,9 +16009,90 @@ var cellbrowser = function() {
         buildGeneExprPlotsAddGenes(geneIds, metaName); 
     }
 
+    // toolbar buttons that move into the 'More' menu when the window is too narrow, in this order
+    var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpOpenImgButton", "tpHeatButton",
+        "tpOpenExprButton", "tpOpenPropButton", "tpOpenCmpButton", "tpClusterMarkersBtn", "tpOpenDatasetButton"];
+
+    function toolBarOverflows(toolBar) {
+        /* true if a visible toolbar element extends past the left edge of the legend bar */
+        var limit = window.innerWidth - legendBarWidth;
+        var kids = toolBar.children;
+        for (var i = 0; i < kids.length; i++) {
+            if (kids[i].style.display!=="none" && kids[i].getBoundingClientRect().right > limit)
+                return true;
+        }
+        return false;
+    }
+
+    function fitToolBar() {
+        /* hide the toolbar buttons that do not fit the window width and list them in the 'More' menu instead */
+        var toolBar = getById("tpToolBar");
+        var moreButton = getById("tpToolBarMore");
+        var moreList = getById("tpToolBarMoreList");
+        if (!toolBar || !moreButton || !moreList)
+            return;
+
+        moreList.style.display = "none";
+        moreList.innerHTML = "";
+        moreButton.style.display = "none";
+        for (var i = 0; i < cToolBarCollapseOrder.length; i++) {
+            var el = getById(cToolBarCollapseOrder[i]);
+            if (el) el.style.display = "";
+        }
+        if (!toolBarOverflows(toolBar))
+            return;
+
+        moreButton.style.display = "";
+        for (i = 0; i < cToolBarCollapseOrder.length; i++) {
+            el = getById(cToolBarCollapseOrder[i]);
+            if (!el) continue;
+            el.style.display = "none";
+            if (!toolBarOverflows(toolBar))
+                break;
+        }
+
+        // the menu lists the hidden buttons in toolbar order
+        var htmls = [];
+        var kids = toolBar.children;
+        for (i = 0; i < kids.length; i++) {
+            var kid = kids[i];
+            if (kid.style.display==="none" && cToolBarCollapseOrder.indexOf(kid.id)!==-1)
+                htmls.push("<li><a href='#' data-target='"+kid.id+"'>"+kid.innerHTML+"</a></li>");
+        }
+        moreList.innerHTML = htmls.join("");
+    }
+
+    function onToolBarMoreClick(ev) {
+        /* show or hide the 'More' menu under its button */
+        ev.stopPropagation();
+        var list = $('#tpToolBarMoreList');
+        $('#tpClusterMarkersList').hide();
+        if (list.is(":visible")) {
+            list.hide();
+            return false;
+        }
+        var rect = this.getBoundingClientRect();
+        list.css({top: rect.bottom + 'px', left: rect.left + 'px'}).show();
+        // keep the menu inside the window
+        var overRight = rect.left + list.outerWidth() - window.innerWidth + 5;
+        if (overRight > 0)
+            list.css("left", Math.max(0, rect.left - overRight) + "px");
+        return false;
+    }
+
+    function onToolBarMoreItemClick(ev) {
+        /* user clicked an entry in the 'More' menu: click the hidden toolbar button that it stands for */
+        ev.preventDefault();
+        ev.stopPropagation();
+        $('#tpToolBarMoreList').hide();
+        $('#' + this.getAttribute("data-target")).trigger("click");
+    }
+
     function buildToolBar (coordInfo, dataset, fromLeft, fromTop) {
     /* add the tool bar with icons of tools and add under body to the DOM */
         $("#tpToolBar").remove();
+        $("#tpToolBarMoreList").remove();
+        $("#tpClusterMarkersList").remove();
 
         var htmls = [];
 
@@ -11226,6 +16107,10 @@ var cellbrowser = function() {
 
         //if (!db.conf.atacSearch)
         htmls.push('<button id="tpOpenExprButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Open Gene Expression Dot Plot Viewer" data-placement="bottom">Gene Expression Plots</button>');
+        if (cbPropCmpEnabled()) {
+            htmls.push('<button id="tpOpenPropButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell type composition between conditions, e.g. sex or disease" data-placement="bottom">Proportion plot</button>');
+            htmls.push('<button id="tpOpenCmpButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="Compare the cell types of this dataset with those of another dataset, by their marker genes" data-placement="bottom">Compare datasets</button>');
+        }
 
         if (db.conf.markers && db.conf.markers.length > 0) {
             var labelMetaInfo = db.findMetaInfo(db.conf.labelField);
@@ -11249,6 +16134,7 @@ var cellbrowser = function() {
         if (db.conf.hubUrl!==undefined) {
             htmls.push('<a target=_blank href="#" id="tpOpenGenome" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show sequencing read coverage and gene expression on UCSC Genome Browser" data-placement="bottom">Genome Browser</a>');
             //nextLeft += 155;
+            // no IGV button here, to save space: 'Open in IGV' is in the Info & Download dialog
         }
 
         var xenaId = db.conf.xenaId;
@@ -11256,6 +16142,10 @@ var cellbrowser = function() {
             htmls.push('<a target=_blank href="#" id="tpOpenXena" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show gene expression heatmap on UCSC Xena Browser, creates heatmap of current gene (if coloring by gene) and all dataset genes. Click this button also if you have an active Xena window open and want to update the view there." data-placement="bottom">Xena</a>');
             //nextLeft += 80;
         }
+
+        // shown by fitToolBar() when some buttons do not fit the window width
+        htmls.push('<button id="tpToolBarMore" class="gradientBackground ui-button ui-widget ui-corner-all" style="display:none; margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="The buttons that do not fit the window width">More</button>');
+        $('body').append('<ul id="tpToolBarMoreList" class="dropdown-menu" style="display:none; position:fixed; z-index:9999"></ul>');
 
         if (coordInfo && coordInfo.length>0 && coordInfo[coordInfo.length-1].shortLabel.length > 20)
             //$('.chosen-drop').css({"width": "300px"});
@@ -11342,25 +16232,37 @@ var cellbrowser = function() {
         $('#tpLayoutCombo').change(onLayoutChange);
         $('#tpOpenDatasetButton').click(openCurrentDataset);
         $('#tpOpenExprButton').click(buildExprViewWindow);
+        $('#tpOpenPropButton').click(function() { openPropView(); });
+        $('#tpOpenCmpButton').click(function() { openComparePicker(); });
         if (db.conf.showHeatmap) $('#tpHeatButton').click(switchToHeat);
+
+        $('#tpToolBarMore').click(onToolBarMoreClick);
+        // buildToolBar runs on every dataset change: .off() first, so the document handlers are bound only once
+        $(document).off('.tpToolBar');
+        $(document).on('click.tpToolBar', '#tpToolBarMoreList a', onToolBarMoreItemClick);
+        $(document).on('click.tpToolBar', function() {
+            $('#tpToolBarMoreList').hide();
+            $('#tpClusterMarkersList').hide();
+        });
 
         if (db.conf.markers && db.conf.markers.length > 0) {
             $('#tpClusterMarkersBtn').click(function(e) {
                 e.stopPropagation();
                 var list = $('#tpClusterMarkersList');
-                var rect = this.getBoundingClientRect();
+                // when the button is in the 'More' menu, open the list under the 'More' button
+                var anchor = (this.style.display==="none") ? getById("tpToolBarMore") : this;
+                var rect = anchor.getBoundingClientRect();
                 list.css({top: rect.bottom + 'px', left: rect.left + 'px'});
                 list.toggle();
             });
-            $(document).on('click', '.tpClusterMarkersItem', function() {
+            $(document).on('click.tpToolBar', '.tpClusterMarkersItem', function() {
                 var clusterName = $(this).attr('data-cluster');
                 $('#tpClusterMarkersList').hide();
                 onClusterNameClick(clusterName, clusterName, {}, true);
             });
-            $(document).click(function() {
-                $('#tpClusterMarkersList').hide();
-            });
         }
+
+        fitToolBar();
     }
 
     function metaFieldToLabel(fieldName) {
@@ -11469,11 +16371,10 @@ var cellbrowser = function() {
         //$('[title!=""]').tooltip();
     }
 
-    function parseGenesFromTextBox(textBoxQuery, onDone) {
-        /* parse the geneIds from a text box that matches selector textBoxQuery. runs onDone(geneIds) when done */
-        //let inText = $('#tpMultiGeneText').val();
-        let inText = $(textBoxQuery).val();
-
+    function geneNamesFromText(inText) {
+        /* split the text of a multi-gene text box into gene names. Several lines: the first word
+         * of every line, lines starting with # are skipped. One line: words separated by commas
+         * and/or spaces. */
         inText = inText.trim().replace(/\r\n/g,"\n");
         let geneNames = [];
         if (inText.indexOf("\n")!==-1) {
@@ -11482,16 +16383,22 @@ var cellbrowser = function() {
             for (let l of inLines) {
                 if (l.startsWith("#"))
                     continue;
-                let part1 = l.split(/[ ,]/)[0];
+                let part1 = l.trim().split(/[ ,\t]/)[0];
                 geneNames.push(part1);
             }
         } else {
             // single line of text - accept comma or space or combinations
-            inText = inText.replace(/\n/g, " ");
-            inText = inText.replace(/,/g, " ");
+            inText = inText.replace(/[,\t]/g, " ");
             inText = inText.replace(/ +/g, " ");
             geneNames = inText.split(" ");
         }
+        return geneNames.filter(function(g) { return g!==""; });
+    }
+
+    function parseGenesFromTextBox(textBoxQuery, onDone) {
+        /* parse the geneIds from a text box that matches selector textBoxQuery. runs onDone(geneIds) when done */
+        //let inText = $('#tpMultiGeneText').val();
+        let geneNames = geneNamesFromText($(textBoxQuery).val());
 
         // check if all the inputs are either a geneId or a uniquely resolving gene symbol
         // if not, alert the user, fix the text box by commenting out the errors and stop.
@@ -11554,11 +16461,47 @@ var cellbrowser = function() {
         buildGeneExprPlotsAddGenes(inGenes.geneIds, null);
     }
 
-    function buildMultiGeneBox (htmls) {
+    function onGeneExprAddFavsClick() {
+        /* user clicked 'Load all favorite genes' on the gene expression dialog: add the favorite genes
+         * that are in this dataset and not yet in the dot plot */
+        let favs = favGenesLoad();
+        if (favs.length===0) {
+            alert("You have no favorite genes yet. Close this view and click 'Edit' next to 'My favorite genes' "+
+                "in the left sidebar to add some.");
+            return;
+        }
+        let res = favGenesResolve(favs);
+        let shown = exprPlotGeneIds();
+        let geneIds = [];
+        for (let geneInfo of res.geneInfos) {
+            let geneId = geneInfo[0].split("|")[0];
+            if (shown.indexOf(geneId)===-1)
+                geneIds.push(geneId);
+        }
+        if (geneIds.length===0) {
+            if (res.geneInfos.length===0)
+                alert("None of your favorite genes are in this dataset.");
+            else
+                alert("All of your favorite genes that are in this dataset are already in the dot plot.");
+            return;
+        }
+        if (res.missing.length > 0)
+            alert("Not in this dataset, so left out of the dot plot: "+res.missing.join(", "));
+        buildGeneExprPlotsAddGenes(geneIds, null);
+    }
+
+    function buildMultiGeneBox (htmls, introText, buttonLabel, linesText) {
+        /* linesText: optional, explains what happens when several lines are entered */
+        if (introText===undefined)
+            introText = "Enter multiple genes below.";
+        if (buttonLabel===undefined)
+            buttonLabel = "Load the genes below";
+        if (linesText===undefined)
+            linesText = "Or as one geneId or symbol per line, in which case only the first word of every line is used.";
         htmls.push("<div style='margin-bottom:5px'>");
-        htmls.push("<span>Enter multiple genes below. Either as a single line, separated by commas or spaces.<br>");
-        htmls.push("Or as one geneId or symbol per line, in which case only the first word of every line is used.</span>");
-        htmls.push("<button id='tpGenesLoad' style='height: 1.3em; width: 200px; float:right'>Load the genes below</button>");
+        htmls.push("<span>"+introText+" Either as a single line, separated by commas or spaces.<br>");
+        htmls.push(linesText+"</span>");
+        htmls.push("<button id='tpGenesLoad' style='height: 1.3em; width: 200px; float:right'>"+buttonLabel+"</button>");
         htmls.push("</div>");
 
         htmls.push("<textarea placeholder='Enter or paste gene names here' id='tpMultiGeneText' style='width:100%; height:100%'/>");
@@ -11589,6 +16532,450 @@ var cellbrowser = function() {
             $("#tpMultiGeneText").val(lastVal);
 
         $('#tpGenesLoad').click( onMultiGeneLoadClick );
+    }
+
+    // "My favorite genes": a list of gene symbols or IDs that the user keeps in localStorage, the same
+    // list for all datasets. Unlike the dataset genes, they are not colored by expression.
+    var cFavGenesKey = "cbFavGenes";
+
+    function favGenesLoad() {
+        /* return the favorite genes from localStorage, an array of symbols or geneIds */
+        try {
+            let favs = JSON.parse(localStorage.getItem(cFavGenesKey));
+            if (Array.isArray(favs))
+                return favs.filter(function(g) { return typeof g==="string" && g!==""; });
+        } catch (e) {
+            // localStorage blocked or not valid JSON: no favorites
+        }
+        return [];
+    }
+
+    // where each favorite gene came from: {lower-case name: [[database label, cell type], ...]}.
+    // Only genes added from the marker gene browser have an entry.
+    var cFavGenesSrcKey = "cbFavGenesSrc";
+
+    function favGenesSrcLoad() {
+        /* return the sources of the favorite genes from localStorage */
+        try {
+            let srcs = JSON.parse(localStorage.getItem(cFavGenesSrcKey));
+            if (srcs && typeof srcs==="object" && !Array.isArray(srcs))
+                return srcs;
+        } catch (e) {
+            // localStorage blocked or not valid JSON: no sources
+        }
+        return {};
+    }
+
+    function favGenesSrcSave(srcs, favs) {
+        /* write the sources to localStorage, only for the genes still in favs */
+        let keep = {};
+        for (let name of favs) {
+            let key = name.toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(srcs, key) && Array.isArray(srcs[key]))
+                keep[key] = srcs[key];
+        }
+        try {
+            localStorage.setItem(cFavGenesSrcKey, JSON.stringify(keep));
+        } catch (e) {
+            // not important enough for an error message
+        }
+        favChanged("genes");
+    }
+
+    // notes on favorite genes, entered in the Edit dialog after the symbol: {lower-case name: note}
+    var cFavGenesNoteKey = "cbFavGenesNote";
+
+    function favGenesNoteLoad() {
+        /* return the notes on the favorite genes from localStorage */
+        try {
+            let notes = JSON.parse(localStorage.getItem(cFavGenesNoteKey));
+            if (notes && typeof notes==="object" && !Array.isArray(notes))
+                return notes;
+        } catch (e) {
+            // localStorage blocked or not valid JSON: no notes
+        }
+        return {};
+    }
+
+    function favGenesNoteSave(notes, favs) {
+        /* write the notes to localStorage, only for the genes in favs */
+        let keep = {};
+        for (let name of favs) {
+            let key = name.toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(notes, key) && typeof notes[key]==="string" && notes[key]!=="")
+                keep[key] = notes[key];
+        }
+        try {
+            localStorage.setItem(cFavGenesNoteKey, JSON.stringify(keep));
+        } catch (e) {
+            // not important enough for an error message
+        }
+        favChanged("genes");
+    }
+
+    function favGenesParseText(inText) {
+        /* parse the text of the favorite genes dialog. Several lines: the first word of every line is
+         * the gene, the rest of the line is a note. One line: genes separated by commas or spaces.
+         * Returns {names: [...], notes: {lower-case name: note}} */
+        inText = inText.trim().replace(/\r\n/g,"\n");
+        if (inText.indexOf("\n")===-1)
+            return {"names": geneNamesFromText(inText), "notes": {}};
+        let names = [];
+        let notes = {};
+        for (let line of inText.split("\n")) {
+            line = line.trim();
+            if (line==="" || line.startsWith("#"))
+                continue;
+            let match = line.match(/^([^ ,\t]+)[ ,\t]*(.*)$/);
+            names.push(match[1]);
+            let note = match[2].trim();
+            if (note!=="" && !(match[1].toLowerCase() in notes))
+                notes[match[1].toLowerCase()] = note;
+        }
+        return {"names": names, "notes": notes};
+    }
+
+    function favGenesMouseOver(name, sym, geneId) {
+        /* tooltip of a favorite gene: 'click to color' and the databases and cell types it came from.
+         * The tooltips are HTML and go into a title attribute, so escape twice. */
+        let lines = ["Click to color by "+sym+(sym!==geneId ? " ("+geneId+")" : "")];
+        let note = favGenesNoteLoad()[name.toLowerCase()];
+        if (note)
+            lines.push(note);
+        let srcs = favGenesSrcLoad()[name.toLowerCase()];
+        if (Array.isArray(srcs) && srcs.length > 0) {
+            lines.push("Added from:");
+            for (let src of srcs)
+                lines.push(src[0]+": "+src[1]);
+        } else
+            lines.push("Added by hand");
+        return htmlEscape(lines.map(htmlEscape).join("<br>"));
+    }
+
+    function favGenesSave(favs) {
+        /* write the favorite genes to localStorage. Returns false if this did not work. */
+        try {
+            localStorage.setItem(cFavGenesKey, JSON.stringify(favs));
+        } catch (e) {
+            return false;
+        }
+        favChanged("genes");
+        return true;
+    }
+
+    // ---- Favorites (genes, datasets): kept in localStorage and, when signed in, on the server, as one
+    // setting per kind. A change made while signed out sets a "dirty" flag: at the next sign-in, the
+    // favorites of this browser are merged with the server copy, otherwise the server copy replaces them.
+    // Each kind says how to read, write and merge its data. ----
+
+    var gFavKinds = {
+        "genes": {
+            "server": "_cbSettings/favGenes",
+            "dirtyKey": "cbFavGenesDirty",
+            "getLocal": function() { return {"genes": favGenesLoad(), "notes": favGenesNoteLoad(), "srcs": favGenesSrcLoad()}; },
+            "isEmpty": function(o) { return o.genes.length===0; },
+            "isValid": function(o) { return o && Array.isArray(o.genes); },
+            "setLocal": function(o) {
+                localStorage.setItem(cFavGenesKey, JSON.stringify(o.genes.filter(function(g) { return typeof g==="string" && g!==""; })));
+                localStorage.setItem(cFavGenesNoteKey, JSON.stringify((o.notes && typeof o.notes==="object") ? o.notes : {}));
+                localStorage.setItem(cFavGenesSrcKey, JSON.stringify((o.srcs && typeof o.srcs==="object") ? o.srcs : {}));
+            },
+            "merge": function(srv, loc) {
+                // the server's genes first, then the ones only in this browser
+                let out = {"genes": srv.genes.slice(), "notes": Object.assign({}, srv.notes || {}), "srcs": Object.assign({}, srv.srcs || {})};
+                let seen = new Set(out.genes.map(function(g) { return String(g).toLowerCase(); }));
+                for (let g of loc.genes)
+                    if (!seen.has(g.toLowerCase())) {
+                        out.genes.push(g);
+                        seen.add(g.toLowerCase());
+                    }
+                for (let k in loc.notes)
+                    if (!(k in out.notes))
+                        out.notes[k] = loc.notes[k];
+                for (let k in loc.srcs) {
+                    let list = Array.isArray(out.srcs[k]) ? out.srcs[k] : [];
+                    for (let src of loc.srcs[k])
+                        if (!list.some(function(x) { return x[0]===src[0] && x[1]===src[1]; }))
+                            list.push(src);
+                    out.srcs[k] = list;
+                }
+                return out;
+            },
+            "onUpdated": function() {
+                if ($("#tpFavGenesBox").length!==0 && db && db.conf && !db.isAtacMode())
+                    favGenesBuild();
+            }
+        },
+        "datasets": {
+            "server": "_cbSettings/favDatasets",
+            "dirtyKey": "cbFavDatasetsDirty",
+            "getLocal": function() { return {"datasets": favDatasetsLoad()}; },
+            "isEmpty": function(o) { return o.datasets.length===0; },
+            "isValid": function(o) { return o && Array.isArray(o.datasets); },
+            "setLocal": function(o) { localStorage.setItem(cFavDatasetsKey, JSON.stringify(favDatasetsClean(o.datasets))); },
+            "merge": function(srv, loc) {
+                let out = favDatasetsClean(srv.datasets);
+                for (let d of loc.datasets)
+                    if (!out.some(function(x) { return x.name===d.name; }))
+                        out.push(d);
+                return {"datasets": out};
+            },
+            "onUpdated": function() { favDatasetsRefreshUi(); }
+        }
+    };
+    var gFavTimers = {};
+
+    function favChanged(kind) {
+        /* favorites of this kind changed: send them to the server a second later, or remember to do it at sign-in */
+        let spec = gFavKinds[kind];
+        try {
+            if (!isLoggedIn()) {
+                localStorage.setItem(spec.dirtyKey, "1");
+                return;
+            }
+        } catch (e) {
+            return;
+        }
+        clearTimeout(gFavTimers[kind]);
+        gFavTimers[kind] = setTimeout(function() { favPushServer(kind); }, 1000);
+    }
+
+    function favPushServer(kind, onOk) {
+        let spec = gFavKinds[kind];
+        userSettingServerSave(spec.server, spec.getLocal(), function() {
+            try { localStorage.removeItem(spec.dirtyKey); } catch (e) { /* blocked */ }
+            if (onOk) onOk();
+        });
+    }
+
+    function favSyncServer(kind) {
+        /* at sign-in: get the favorites from the server, merge them with changes made here while signed out */
+        if (!isLoggedIn())
+            return;
+        let spec = gFavKinds[kind];
+        let isDirty = false;
+        try { isDirty = localStorage.getItem(spec.dirtyKey)==="1"; } catch (e) { return; }
+        userSettingServerLoad(spec.server, function(data) {
+            let loc = spec.getLocal();
+            if (!spec.isValid(data)) {
+                if (!spec.isEmpty(loc))
+                    favPushServer(kind);
+                return;
+            }
+            let out = isDirty ? spec.merge(data, loc) : data;
+            try {
+                spec.setLocal(out);
+            } catch (e) {
+                return;
+            }
+            if (isDirty)
+                favPushServer(kind);
+            spec.onUpdated();
+        });
+    }
+
+    // ---- favorite datasets: [{name, label}], name is the dataset path, e.g. "brain-spatial-omics/e13" ----
+    var cFavDatasetsKey = "cbFavDatasets";
+
+    function favDatasetsClean(list) {
+        if (!Array.isArray(list))
+            return [];
+        return list.filter(function(d) { return d && typeof d.name==="string" && d.name!==""; })
+            .map(function(d) { return {"name": d.name, "label": String(d.label || d.name)}; });
+    }
+
+    function favDatasetsLoad() {
+        try {
+            return favDatasetsClean(JSON.parse(localStorage.getItem(cFavDatasetsKey)));
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function isFavDataset(name) {
+        return favDatasetsLoad().some(function(d) { return d.name===name; });
+    }
+
+    function favDatasetToggle(name, label) {
+        /* add or remove a favorite dataset. Returns true if it is a favorite now, null if it could not be saved. */
+        let favs = favDatasetsLoad();
+        let isFav = favs.some(function(d) { return d.name===name; });
+        if (isFav)
+            favs = favs.filter(function(d) { return d.name!==name; });
+        else
+            favs.push({"name": name, "label": label || name});
+        try {
+            localStorage.setItem(cFavDatasetsKey, JSON.stringify(favs));
+        } catch (e) {
+            return null;
+        }
+        favChanged("datasets");
+        return !isFav;
+    }
+
+    function favDatasetsRefreshUi() {
+        /* the star button in the dataset dialog */
+        let btn = $("#tpFavDsBtn");
+        if (btn.length===0)
+            return;
+        let name = btn.attr("data-name");
+        btn.html(isFavDataset(name) ? "&#9733; Remove from favorite datasets" : "&#9734; Add to favorite datasets");
+    }
+
+    // ---- recently opened datasets, only in this browser ----
+    var cRecentDatasetsKey = "cbRecentDatasets";
+
+    function recentDatasetsLoad() {
+        try {
+            return favDatasetsClean(JSON.parse(localStorage.getItem(cRecentDatasetsKey)));
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function recentDatasetsAdd(name, label) {
+        let list = recentDatasetsLoad().filter(function(d) { return d.name!==name; });
+        list.unshift({"name": name, "label": label || name});
+        try {
+            localStorage.setItem(cRecentDatasetsKey, JSON.stringify(list.slice(0, 20)));
+        } catch (e) {
+            // blocked: no recent datasets
+        }
+    }
+
+    function favGenesResolve(favs) {
+        /* map favorite genes to the genes of the current dataset. Returns an object with
+         * .geneInfos (for buildGeneTable) and .missing (names not found in this dataset) */
+        let geneInfos = [];
+        let missing = [];
+        let seen = Object.create(null);
+        for (let name of favs) {
+            let geneId = null;
+            if (db.geneOffsets && Object.prototype.hasOwnProperty.call(db.geneOffsets, name))
+                geneId = name;
+            else if (db.geneSyns) {
+                let geneIds = db.findGenesExact(name);
+                if (geneIds.length > 0)
+                    geneId = geneIds[0];
+            }
+            if (geneId===null) {
+                missing.push(name);
+                continue;
+            }
+            if (geneId in seen)
+                continue;
+            seen[geneId] = true;
+            let sym = db.getGeneInfo(geneId).sym;
+            let mouseOver = favGenesMouseOver(name, sym, geneId);
+            let idSym = (sym===geneId) ? geneId : geneId+"|"+sym;
+            geneInfos.push([idSym, mouseOver]);
+        }
+        return {"geneInfos":geneInfos, "missing":missing};
+    }
+
+    function favGenesBuild() {
+        /* (re)build the content of the "My favorite genes" section in the left sidebar */
+        let favs = favGenesLoad();
+        let res = favGenesResolve(favs);
+        let plural = getGeneLabelPlural().toLowerCase();
+
+        let htmls = [];
+        let help = "Your own list of "+plural+", the same for all datasets. It is saved in this web browser only. "+
+            "Click Edit to change it, click any of them to color the plot by it.";
+        let noteStr = "<span class='tpHint'>No favorite "+plural+" yet. Click Edit to add some.</span>";
+        if (favs.length!==0)
+            noteStr = "<span class='tpHint'>None of your favorite "+plural+" are in this dataset.</span>";
+        buildGeneTable(htmls, "tpFavGenes", "My favorite "+plural, null, res.geneInfos, noteStr, help, "tpFavGeneCell_");
+        if (res.missing.length!==0 && res.geneInfos.length!==0)
+            htmls.push("<div class='tpHint' style='padding-left:3px'>Not in this dataset: "+
+                htmlEscape(res.missing.join(", "))+"</div>");
+
+        $("#tpFavGenesBox").html(htmls.join(""));
+        $("#tpFavGenes_title").append("<button id='tpFavGenesEdit' style='margin-left:6px; font-size:12px; padding:0 6px'>Edit</button>");
+        $("#tpFavGenesEdit").click( onFavGenesEditClick );
+        $("#tpFavGenes .tpGeneBarCell").click( onGeneClick );
+        resizeGeneTableDivs("tpFavGenes");
+        activateTooltip("#tpFavGenesBox .hasTooltip");
+    }
+
+    function favGenesAdd(geneIds, doReplace, src) {
+        /* append genes of the current dataset to the favorites, as symbols, skipping those already there.
+         * doReplace: replace the favorites with these genes instead.
+         * src: optional [database label, cell type], stored for the tooltip, also for genes already there.
+         * Returns the number added, or null if they could not be saved. */
+        let favs = doReplace ? [] : favGenesLoad();
+        let srcs = doReplace ? {} : favGenesSrcLoad();
+        let seen = Object.create(null);
+        for (let name of favs)
+            seen[name.toLowerCase()] = true;
+        let added = 0;
+        for (let geneId of geneIds) {
+            let name = geneId;
+            if (db.geneOffsets && Object.prototype.hasOwnProperty.call(db.geneOffsets, geneId))
+                name = db.getGeneInfo(geneId).sym;
+            if (src) {
+                // a gene already in the favorites may be stored under its geneId
+                let key = (geneId.toLowerCase() in seen && !(name.toLowerCase() in seen)) ?
+                    geneId.toLowerCase() : name.toLowerCase();
+                let list = Array.isArray(srcs[key]) ? srcs[key] : [];
+                if (!list.some(function(x) { return x[0]===src[0] && x[1]===src[1]; }))
+                    list.push(src);
+                srcs[key] = list;
+            }
+            if (name.toLowerCase() in seen || geneId.toLowerCase() in seen)
+                continue;
+            seen[name.toLowerCase()] = true;
+            favs.push(name);
+            added++;
+        }
+        if (!favGenesSave(favs))
+            return null;
+        favGenesSrcSave(srcs, favs);
+        favGenesNoteSave(favGenesNoteLoad(), favs);
+        if (!db.isAtacMode())
+            favGenesBuild();
+        return added;
+    }
+
+    function onFavGenesSaveClick() {
+        /* user clicked 'Save' in the favorite genes dialog */
+        let parsed = favGenesParseText($("#tpMultiGeneText").val());
+        let names = parsed.names;
+        // remove duplicates, ignoring case
+        let favs = [];
+        let seen = Object.create(null);
+        for (let name of names) {
+            let key = name.toLowerCase();
+            if (key in seen)
+                continue;
+            seen[key] = true;
+            favs.push(name);
+        }
+        if (!favGenesSave(favs)) {
+            alert("Could not save the favorite "+getGeneLabelPlural().toLowerCase()+": this web browser does not allow this page to store data.");
+            return;
+        }
+        favGenesSrcSave(favGenesSrcLoad(), favs);
+        favGenesNoteSave(parsed.notes, favs);
+        $("#tpDialog").dialog("close");
+        favGenesBuild();
+    }
+
+    function onFavGenesEditClick(ev) {
+        /* user clicked 'Edit' next to 'My favorite genes' */
+        let plural = getGeneLabelPlural().toLowerCase();
+        let htmls = [];
+        buildMultiGeneBox(htmls, "Enter your favorite "+plural+" below, they will be saved in this web browser.", "Save",
+            "Or as one per line: then the first word of every line is the symbol, and any text after the first "+
+            "space is shown when the mouse is over the gene.");
+        showDialogBox(htmls, "My favorite "+plural, {"width": 900, "height":600});
+        let notes = favGenesNoteLoad();
+        $("#tpMultiGeneText").val(favGenesLoad().map(function(name) {
+            let note = notes[name.toLowerCase()];
+            return note ? name+" "+note : name;
+        }).join("\n"));
+        $("#tpGenesLoad").click( onFavGenesSaveClick );
+        ev.stopPropagation();
     }
 
     function buildLeftSidebar () {
@@ -11622,7 +17009,7 @@ var cellbrowser = function() {
         htmls = htmlAddInfoIcon(htmls, "Choose a field to generate labels for. Labels will be placed in the center between all the cells with "+
                 "this annotation, so this is most useful for fields that label cells that are close together. Numerical "+
                 "fields or fields with several hundred values cannot be selected here, as the labels would fill the screen.", "bottom");
-        buildMetaFieldCombo(htmls, "tpLabelComboBox", "tpLabelCombo", 0, db.conf.labelField, "doLabels");
+        buildMetaFieldCombo(htmls, "tpLabelComboBox", "tpLabelCombo", 0, getActiveLabelField(), "doLabels");
 
         htmls.push('<div style="padding-top:4px; padding-bottom: 4px; padding-left:2px; padding-right:8px" id="tpHoverHint" class="tpHint">Hover over a '+gSampleDesc+' to update data below</div>');
         htmls.push('<div style="padding-top:4px; padding-bottom: 4px; padding-left:2px; padding-right:8px; display: none" id="tpSelectHint" class="tpHint">Cells are selected. No update on hover.</div>');
@@ -11648,6 +17035,10 @@ var cellbrowser = function() {
         buildGeneTable(htmls, "tpRecentGenes", "Recent "+getGeneLabelPlural(),
             "Hover or select cells to update colors here<br>Click to color by "+gFeatDesc, gRecentGenes, null, recentHelp);
 
+        // favorite genes are gene symbols, they do not make sense for ATAC peaks
+        if (!db.isAtacMode())
+            htmls.push("<div id='tpFavGenesBox'></div>");
+
         var noteStr = "No genes or peaks defined: Use quickGenesFile in cellbrowser.conf.";
         var geneHelp = "The dataset genes were defined by the dataset submitter, publication author or data wrangler at UCSC. " +
             "Click any of them to color the plot on the right hand side by the gene.";
@@ -11668,7 +17059,12 @@ var cellbrowser = function() {
         htmls.push("<div style='margin-bottom:8px'><b>Annotations</b></div>");
         htmls.push("<button id='tpToolsNameSel' style='width:100%;margin-bottom:6px'>Name Selection</button>");
         htmls.push("<button id='tpToolsCustomAnnot' style='width:100%'>Manage Custom Annotations</button>");
-        if (cbDeEnabled()) {
+        if (cbPropCmpEnabled()) {
+            htmls.push("<div style='margin:12px 0 8px'><b>Cell type composition</b></div>");
+            htmls.push("<button id='tpToolsProp' style='width:100%'>Proportion plot&hellip;</button>");
+            htmls.push("<button id='tpToolsCmp' style='width:100%; margin-top:6px'>Compare with another dataset&hellip;</button>");
+        }
+        if (deAvailable()) {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
         }
@@ -11681,6 +17077,8 @@ var cellbrowser = function() {
 
         resizeGeneTableDivs("tpRecentGenes");
         resizeGeneTableDivs("tpQuickGenes");
+        if (!db.isAtacMode())
+            favGenesBuild();
 
         loadMarkerIndex();
         $("#tpMarkerBrowseBtn").click(onMarkerBrowseClick);
@@ -11718,6 +17116,8 @@ var cellbrowser = function() {
 
         $("#tpToolsNameSel").click(onSelectNameClick);
         $("#tpToolsCustomAnnot").click(onCustomAnnotationsManagerClick);
+        $("#tpToolsProp").click(function() { openPropView(); });
+        $("#tpToolsCmp").click(function() { openComparePicker(); });
         $("#tpToolsDe").click(deOpen);
 
         $('.tpGeneBarCell').click( onGeneClick );
@@ -12066,6 +17466,13 @@ var cellbrowser = function() {
                 pal[0]='f4f7ff';
         }
 
+        // fixed-size palettes run out: Tatarize has 104 colors, Iwanthue 30 (and returns null above
+        // that). Keep their colors and give the remaining values rainbow colors, so none is left without one
+        if (!pal)
+            pal = [];
+        if (pal.length < n)
+            pal = pal.concat(palette("rainbow", n - pal.length));
+
         return pal;
     }
 
@@ -12074,44 +17481,26 @@ var cellbrowser = function() {
         //setZoomRange();
     }
 
+    function loadTsvFile(fullUrl, onDone, onError) {
+        /* load a .tsv or .tsv.gz file and parse it, reply checked. onDone(results), onError(message, httpStatus). */
+        cbUtil.loadTsvUrl(fullUrl, onDone, onError);
+    }
+
     function loadClusterTsv(fullUrl, func, divName, clusterName, errorMsg) {
     /* load a tsv file relative to baseUrl and call a function when done */
-        function conversionDone(data) {
-            Papa.parse(data, {
-                    complete: function(results, localFile) {
-                                func(results, localFile, divName, clusterName);
-                            },
-                    error: function(err, file) {
-                                if (divName!==undefined)
-                                    alert("could not load "+fullUrl);
-                            }
-                    });
-        }
-
-        function onTsvLoadDone(res) {
-            if (res.target.status === 404 || res.target.status === 0) {
+        loadTsvFile(fullUrl, function(results) {
+            func(results, undefined, divName, clusterName);
+        }, function(msg, status) {
+            if (status===404 || status===0) {
                 if (divName !== undefined) {
                     var el = document.getElementById(divName);
                     el.innerHTML = '<p style="padding:8px 10px 0 10px">'+(errorMsg || "No markers found for this cluster.")+'</p>';
                 }
                 return;
             }
-            var data = res.target.response;
-            if (res.target.responseURL.endsWith(".gz")) {
-                data = pako.ungzip(data);
-                //data = String.fromCharCode.apply(null, data); // only good for short strings
-                data = arrayBufferToString(data, conversionDone);
-            }
-            else
-                conversionDone(data);
-        }
-
-    var req = new XMLHttpRequest();
-    req.addEventListener("load", onTsvLoadDone);
-    req.addEventListener("error", function() { alert("error")});
-    req.open('GET', fullUrl, true);
-    req.responseType = "arraybuffer";
-    req.send();
+            if (divName!==undefined)
+                alert("could not load "+fullUrl+": "+msg);
+        });
     }
 
     function removeFocus() {
@@ -12407,11 +17796,20 @@ var cellbrowser = function() {
     }
 
     function onLegendHover(ev) {
-        /* mouse hovers over legend */
-        var legendId = parseInt(ev.target.id.split("_")[1]);
-        var legendLabel = ev.target.innerText;
-        var intKey = parseInt(ev.target.getAttribute("data-intkey"));
+        /* mouse enters a legend row (checkbox, color, label or percentage): fatten its cells */
+        var labelEl = $(ev.currentTarget).find(".tpLegendLabel")[0];
+        if (!labelEl)
+            return;
+        var legendId = parseInt(labelEl.id.split("_")[1]);
+        var legendLabel = labelEl.innerText;
+        var intKey = parseInt(labelEl.getAttribute("data-intkey"));
         onClusterNameHover(legendLabel, legendId, ev, true, false, isNaN(intKey) ? undefined : intKey);
+    }
+
+    function onLegendLeave(ev) {
+        /* mouse leaves the legend rows: back to normal drawing */
+        hideTooltip();
+        resetFattening();
     }
 
     function onLegendLabelClick(ev) {
@@ -12671,7 +18069,7 @@ var cellbrowser = function() {
             let count = row.count;
             var freq  = 100*count/sum;
             label = label.replace("&ndash;", "-");
-            var rowLine = [ label, longLabel, "#"+colorHex.toUpperCase(), count, freq].join("\t");
+            var rowLine = [ sheetText(label), sheetText(longLabel), "#"+colorHex.toUpperCase(), count, freq].join("\t");
             lines.push( rowLine );
         }
         
@@ -12811,6 +18209,10 @@ var cellbrowser = function() {
         } 
 
         htmls.push("<button id='tpLegendColorChecked'>"+buttonText+"</button></small>");
+        // rename (or merge) the values of a category field, into a custom annotation field
+        if (gLegend.type === "meta" && gLegend.metaInfo && gLegend.metaInfo.type === "enum")
+            htmls.push("<br><button id='tpLegendRename' style='margin-top:3px' title='Rename or merge the values of this field. "+
+                "The result is saved as a custom annotation field.'>Rename</button>");
 
         htmls.push("</div>"); // title
 
@@ -12903,6 +18305,9 @@ var cellbrowser = function() {
         htmls.push('</div>'); // tpLegendRows
 
         htmls.push('<button id="tpExpColorButton" style="margin-top: 3px; line-height:9x">Export Legend</button>'); 
+        // a custom annotation field (made with Name selection or imported) can be edited in the manager dialog
+        if (gLegend.metaInfo && gLegend.metaInfo.isCustom)
+            htmls.push('<br><button id="tpLegendAnnotMgr" style="margin-top: 3px; white-space: nowrap" title="Open the Custom Annotations dialog: import, export, share or delete custom annotation fields">Manage annotations...</button>');
 
         // add the div where the violin plot will later be shown
         htmls.push("<div id='tpViolin' style='padding-top:8px;padding-bottom:8px'>");
@@ -12933,12 +18338,14 @@ var cellbrowser = function() {
         $("#tpLegendClear").click( onLegendClearClick );
         $("#tpExprLimitApply").click( onLegendApplyLimitsClick );
         $("#tpExpColorButton").click( onLegendExportClick );
+        $("#tpLegendAnnotMgr").click( onCustomAnnotationsManagerClick );
 
         $("#tpLegendNone").click( function() { legendSetCheckboxes("none"); } );
         $("#tpLegendAll").click( function() { legendSetCheckboxes("all"); } );
         $("#tpLegendInvert").click( function() { legendSetCheckboxes("invert"); } );
         $("#tpLegendNotNull").click( function() { legendSetCheckboxes("notNull"); } );
         $("#tpLegendColorChecked").click( function(ev) { legendColorOnlyChecked(ev); } );
+        $("#tpLegendRename").click( onLegendRenameClick );
 
         if (gLegend.type === "meta" && gLegend.metaInfo && gLegend.metaInfo.type === "enum") {
             $('#tpValueSearch').val('');
@@ -12966,7 +18373,9 @@ var cellbrowser = function() {
         }
 
         $('.tpLegendLabel').on("mouseup", onLegendLabelClick ); // clicking the legend should have the same effect as clicking the checkbox
-        $('.tpLegendLabel').on("mouseover", onLegendHover ); // hovering over the legend should have the same effect hovering over the label
+        // hovering over a legend row has the same effect as hovering over the cluster label in the plot
+        $('#tpLegendRows .tpLegend').on("mouseenter", onLegendHover );
+        $('#tpLegendRows').on("mouseleave", onLegendLeave );
         //$('.tpLegendLabel').attr( "title", "Click to select samples with this value. Shift click to select multiple values.");
         activateTooltip(".tpLegendLabel");
         activateTooltip(".tpLegendCount");
@@ -13048,10 +18457,10 @@ var cellbrowser = function() {
         var oldName = metaInfo.ui.shortLabels[intKey];
         var htmls = [];
         htmls.push('<p><b>New name:</b><br>');
-        htmls.push('<input class="tpDialogInput" id="tpRenameVal" type="text" value="'+oldName+'">');
+        htmls.push('<input class="tpDialogInput" id="tpRenameVal" type="text" value="'+htmlEscape(oldName)+'">');
         htmls.push('</p>');
         var buttons = [{text:"OK", click: function() {
-            var newName = $('#tpRenameVal').val().trim();
+            var newName = cleanCustomText($('#tpRenameVal').val().trim());
             if (!newName) return;
             metaInfo.ui.shortLabels[intKey] = newName;
             metaInfo.valCounts[intKey][0] = newName;
@@ -13073,8 +18482,7 @@ var cellbrowser = function() {
                 deletedCount++;
             }
         }
-        metaInfo.valCounts[0][1] += deletedCount;
-        metaInfo.valCounts[intKey][1] = 0;
+        customFieldRecount(metaInfo); // removes the value, it has no cells any more
         saveCustomFieldsToStorage();
         db.metaHist[metaInfo.name] = null;
         colorByMetaField(metaInfo.name);
@@ -13090,8 +18498,7 @@ var cellbrowser = function() {
                 movedCount++;
             }
         }
-        metaInfo.valCounts[toIntKey][1] += movedCount;
-        metaInfo.valCounts[fromIntKey][1] = 0;
+        customFieldRecount(metaInfo); // removes the value that was moved, it has no cells any more
         saveCustomFieldsToStorage();
         db.metaHist[metaInfo.name] = null;
         colorByMetaField(metaInfo.name);
@@ -13707,8 +19114,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             return text;
         var nl = (text.indexOf("\r\n")!==-1) ? "\r\n" : "\n";
         var lines = text.split(nl);
-        var heads = extraCols.map(function(c) { return c[0]; }).join("\t");
-        var vals  = extraCols.map(function(c) { return c[1]; }).join("\t");
+        var heads = extraCols.map(function(c) { return sheetText(c[0]); }).join("\t");
+        var vals  = extraCols.map(function(c) { return typeof c[1]==="number" ? c[1] : sheetText(c[1]); }).join("\t");
         var out = [];
         for (var i=0; i<lines.length; i++) {
             if (lines[i]==="") { out.push(lines[i]); continue; }
@@ -13725,6 +19132,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var req = new XMLHttpRequest();
         req.responseType = "arraybuffer";
         req.addEventListener("load", function(res) {
+            if (!cbUtil.checkXhr(res.target, url))
+                return;
             if (res.target.status !== 200) {
                 alert("Could not download "+url);
                 return;
@@ -14707,8 +20116,64 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
            warn("Cannot save current changes to the URL, the URL would be too long. "+
                "You can try to shorten some cluster labels to work around the problem temporarily. "+
                "But please contact us at cells@ucsc.edu and tell us about the error. Thanks!");
-        else
-           history.pushState({}, dsName, baseUrl+"?"+argStr);
+        else {
+           var newUrl = baseUrl+"?"+argStr;
+           if (newUrl===window.location.href)
+               return; // an identical history entry would need two clicks on the back button
+           if (gHistoryReplace)
+               history.replaceState({}, dsName, newUrl);
+           else
+               history.pushState({}, dsName, newUrl);
+        }
+    }
+
+    function shownDatasetName() {
+        /* return the name of the collection shown in the open dataset dialog, or the loaded dataset,
+         * or null if neither */
+        var dlg = $("#tpDialog");
+        if (dlg.length!==0 && dlg.attr("data-coll")!==undefined && dlg.is(":visible"))
+            return dlg.attr("data-coll");
+        if (db!==null && db.conf && db.conf.metaFields)
+            return db.name;
+        return null;
+    }
+
+    function onPopState(ev) {
+        /* the user pressed the browser's back or forward button: show the collection or the
+         * dataset in the URL, if it is not the one already shown. Other URL changes, e.g. the gene,
+         * are not undone. */
+        var newName = getDatasetNameFromUrl();
+        var oldName = shownDatasetName();
+        if (newName===oldName)
+            return;
+
+        // dataset already loaded, the dialog on top of it shows a collection: close the dialog
+        if (db!==null && db.conf && db.conf.metaFields && db.name===newName) {
+            $(".ui-dialog-content").dialog("close");
+            return;
+        }
+
+        // when going back up, select the dataset or collection we came from
+        var selName;
+        if (oldName!==null) {
+            var depth = (newName==="") ? 0 : newName.split("/").length;
+            selName = oldName.split("/").slice(0, depth+1).join("/");
+        }
+
+        loadCollectionInfo(newName, function(dsInfo) {
+            // the URL may have changed again while the file was loading
+            if (getDatasetNameFromUrl()!==newName)
+                return;
+            gHistoryReplace = true;
+            try {
+                if (dsInfo.metaFields)
+                    loadDataset(newName, false);
+                else
+                    openDatasetDialog(dsInfo, selName);
+            } finally {
+                gHistoryReplace = false;
+            }
+        });
     }
 
     function delVars(varNames) {
@@ -14879,19 +20344,24 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     }
 
     /* ==== MAIN ==== ENTRY FUNCTION */
-    function main(rootMd5) {
+    function main(rootMd5, markerMd5) {
         /* Load the site config first (it may set the login API endpoint), then
          * start the app. loadClientConf always calls back, even if cb.conf is
          * absent, so startup is never blocked by a missing config file. */
         initDebugMode();
+        cbUtil.installAjaxCheck(); // a wifi login page or a captcha instead of data: stop with a hard error
         loadClientConf(function() {
             // rootMd5 is baked into index.html from the dataset.json sitting next
             // to the code. With dataRoot set we read a different dataset.json, so
             // that md5 describes the wrong file: it would pin the cache-buster to
             // a value that never changes when the real one does, hiding new
             // datasets. Drop it and let loadConfig() fall back to a random buster.
-            if (cbUtil.dataRoot !== "")
+            // the same for the md5 of the marker database index
+            gMarkerMd5 = markerMd5 || null;
+            if (cbUtil.dataRoot !== "") {
                 rootMd5 = null;
+                gMarkerMd5 = null;
+            }
             loadProjectSubdomains(function() {
                 mainInit(rootMd5);
             });
@@ -14906,7 +20376,10 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         }
 
         changeUrl({"nc":null});
+        window.addEventListener("popstate", onPopState);
         setupKeyboard();
+        // 'Open in IGV' links in the dataset info pane and the IGV toolbar button
+        $(document).on("click", ".tpIgvLink", onIgvLinkClick);
         buildMenuBar();
         checkLoginState();  // updates the account menu once /api/auth/me responds
         // Report and clear the ?cbAuth=... an OAuth callback redirected us back
@@ -14934,6 +20407,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     // ============================================================
 
     var DE_A_COL = "c2603a", DE_B_COL = "42559f", DE_NEUTRAL = "dedcd6";
+    // stop polling a job after this long (queue wait plus the worker's own limit)
+    var DE_POLL_MAX_MS = 60*60*1000;
 
     var gDe = {
         active: false,
@@ -14944,9 +20419,10 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         target: 'A',            // which group a value click assigns to ('A'|'B')
         bMode: 'rest',          // 'rest' | 'pick'; default one-vs-rest
         aField: '', aValues: [], bField: '', bValues: [],   // per-group cross-field filter (multi-value)
-        test: 'wilcox', lfcCut: 1, padjCut: 0.05, minPct: 0.1, subsample: 5000,
+        test: 'auto', lfcCut: 1, padjCut: 0.05, minPct: 0.1, subsample: 5000,
         paramsOpen: false,
         running: false, canceled: false, jobId: null,
+        runGen: 0,              // bumped per submit and on dataset change; a poll from an older run stops
         results: null,          // snapshot: { genes, nA, nB, aLabel, bLabel, lfcCut, padjCut, minPct, test }
         selectedGene: null,
         sortKey: 'auc', sortDir: -1,
@@ -14963,7 +20439,14 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         /* the cell-type / cluster field that group A/B are defined over */
         return db.conf.labelField || (db.getDefaultColorField && db.getDefaultColorField());
     }
-    function deFmt(n) { return (n===undefined||n===null) ? "" : n.toLocaleString(); }
+    function deFmt(n) {
+        /* a count for display. Anything that isn't a finite number shows as "",
+         * so a value from a shared annotation or saved comparison can't put
+         * markup in the page. */
+        if (n===undefined||n===null||n==="") return "";
+        n = Number(n);
+        return isFinite(n) ? n.toLocaleString() : "";
+    }
     function deTypeLabel(intKey) {
         var mi = gDe.metaInfo;
         if (mi.ui && mi.ui.shortLabels && mi.ui.shortLabels[intKey]!==undefined)
@@ -14973,13 +20456,17 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     }
     function deTypeCount(intKey) {
         var mi = gDe.metaInfo;
-        return (mi.valCounts && mi.valCounts[intKey]) ? mi.valCounts[intKey][1] : 0;
+        return (mi.valCounts && mi.valCounts[intKey]) ? (Number(mi.valCounts[intKey][1]) || 0) : 0;
     }
     function deTypeColor(intKey) {
+        /* a 6-digit hex color, without the "#". Legend colors can come from a
+         * shared annotation, so anything else falls back to grey. */
         if (gLegend && gLegend.rows)
             for (var i=0;i<gLegend.rows.length;i++)
-                if (gLegend.rows[i].intKey===intKey)
-                    return gLegend.rows[i].color || gLegend.rows[i].defColor || "888888";
+                if (gLegend.rows[i].intKey===intKey) {
+                    var c = gLegend.rows[i].color || gLegend.rows[i].defColor;
+                    return /^[0-9a-fA-F]{6}$/.test(c) ? c : "888888";
+                }
         return "888888";
     }
     function deGroupCount(list) {
@@ -15015,7 +20502,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     // ---- open / close --------------------------------------------------
 
     function deOpen() {
-        if (!db || !db.conf) return;
+        if (!db || !db.conf || !deAvailable()) return;
         // Group by whatever categorical field the legend is currently showing, so
         // assignment always matches what the user sees (datasets often color by a
         // clustering field that isn't conf.labelField, e.g. "leiden_1.5 names").
@@ -15083,6 +20570,14 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
          * do NOT re-color — the old renderer/legend is about to be rebuilt for
          * the new dataset. */
         gDe.active = false;
+        // stop watching a job for the old dataset, and tell the backend to drop it
+        gDe.runGen++;
+        gDe.running = false;
+        var url = deUrl();
+        if (url && gDe.jobId)
+            cbUtil.fetch(url+"?jobId="+encodeURIComponent(gDe.jobId), {method:"DELETE"}).catch(function(){});
+        deForgetJob(gDe.jobId);
+        gDe.jobId=null;
         $("#tpDeBuilder").remove();
         $("#tpToolsTabMain").show();
         $("#tpLeftTabs").off("tabsbeforeactivate.de");
@@ -15164,12 +20659,12 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             h.push("<div class='tpDeChips'>");
             for (var i=0;i<list.length;i++){
                 var k=list[i];
-                h.push("<span class='tpDeChip' data-key='"+k+"' data-grp='"+which+"' "+
+                h.push("<span class='tpDeChip' data-key='"+htmlEscape(k)+"' data-grp='"+which+"' "+
                     "style='background:"+deTint(col,0.06)+";border-color:"+deTint(col,0.25)+"'>");
                 h.push("<span class='tpDeChipDot' style='background:#"+deTypeColor(k)+"'></span>");
-                h.push("<span>"+deTypeLabel(k)+"</span>");
+                h.push("<span>"+htmlEscape(deTypeLabel(k))+"</span>");
                 h.push("<span class='tpDeChipN' style='color:"+col+"'>"+deFmt(deTypeCount(k))+"</span>");
-                h.push("<span class='tpDeChipX' data-key='"+k+"' data-grp='"+which+"' style='color:"+col+"'>&times;</span>");
+                h.push("<span class='tpDeChipX' data-key='"+htmlEscape(k)+"' data-grp='"+which+"' style='color:"+col+"'>&times;</span>");
                 h.push("</span>");
             }
             h.push("</div>");
@@ -15184,7 +20679,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         for (var j=0;j<fields.length;j++){
             var fn=fields[j].name;
             if (fn===gDe.field) continue;   // no point filtering by the field being compared
-            h.push("<option value='"+deEsc(fn)+"'"+(fn===fSel?" selected":"")+">"+deEsc(fields[j].label||fn)+"</option>");
+            h.push("<option value='"+htmlEscape(fn)+"'"+(fn===fSel?" selected":"")+">"+htmlEscape(fields[j].label||fn)+"</option>");
         }
         h.push("</select>");
         h.push("<select class='tpDeFilterValue'>");
@@ -15194,7 +20689,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             var vc=fi.valCounts||[];
             for (var v=0;v<vc.length;v++){
                 if (vSel.indexOf(vc[v][0])>-1) continue;   // already added
-                h.push("<option value='"+deEsc(vc[v][0])+"'>"+deEsc(vc[v][0])+"</option>");
+                h.push("<option value='"+htmlEscape(vc[v][0])+"'>"+htmlEscape(vc[v][0])+"</option>");
             }
         } else {
             h.push("<option value=''>&mdash;</option>");
@@ -15205,7 +20700,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (fSel && vSel.length){
             h.push("<div class='tpDeFilterChips' data-grp='"+which+"'>");
             for (var vi=0; vi<vSel.length; vi++)
-                h.push("<span class='tpDeFilterChip'>"+deEsc(vSel[vi])+
+                h.push("<span class='tpDeFilterChip'>"+htmlEscape(vSel[vi])+
                        "<span class='tpDeFilterChipX' data-grp='"+which+"' data-idx='"+vi+"'>&times;</span></span>");
             h.push("</div>");
         }
@@ -15236,7 +20731,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             h.push("<select class='tpDeField' id='tpDeField'>");
             for (var ei=0; ei<efields.length; ei++){
                 var ef=efields[ei];
-                h.push("<option value='"+deEsc(ef.name)+"'"+(ef.name===gDe.field?" selected":"")+">"+deEsc(ef.label||ef.name)+"</option>");
+                h.push("<option value='"+htmlEscape(ef.name)+"'"+(ef.name===gDe.field?" selected":"")+">"+htmlEscape(ef.label||ef.name)+"</option>");
             }
             h.push("</select></div>");
         }
@@ -15260,20 +20755,24 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         h.push(deGroupCardHtml("B"));
 
         // test settings (collapsed by default)
-        var sum = gDe.test+" &middot; |lfc|&ge;"+gDe.lfcCut+" &middot; p<"+gDe.padjCut;
+        var testName = {auto:"automatic", wilcox:"wilcox", ttest:"t-test"}[gDe.test] || gDe.test;
+        var sum = testName+" &middot; |lfc|&ge;"+gDe.lfcCut+" &middot; p<"+gDe.padjCut;
         h.push("<div class='tpDeCard tpDeSettings'>");
         h.push("<div class='tpDeSettingsHead' id='tpDeSettingsHead'><b>Test settings</b><span class='tpDeSummary'>"+sum+"</span></div>");
         if (gDe.paramsOpen) {
             h.push("<div class='tpDeSettingsBody'>");
-            // Wilcoxon rank-sum is the only implemented test (see de/wilcoxon_np.py
-            // and runDeJob METHODS); don't offer tests that would fail on submit.
+            // the tests runDeJob knows (METHODS, plus "auto"); see de/README.md
             h.push(deSetRow("Test","<select id='tpDeTest'>"+
-                deOpt("wilcox","Wilcoxon rank-sum",gDe.test)+"</select>"));
+                deOpt("auto","Automatic",gDe.test)+
+                deOpt("wilcox","Wilcoxon rank-sum",gDe.test)+
+                deOpt("ttest","t-test (Welch)",gDe.test)+"</select>"));
             h.push(deSetRow("Min. log₂ fold change","<input id='tpDeLfc' type='number' step='0.1' value='"+gDe.lfcCut+"'>"));
             h.push(deSetRow("Adjusted p cutoff","<input id='tpDePadj' type='number' step='0.01' value='"+gDe.padjCut+"'>"));
             h.push(deSetRow("Min. fraction expressing","<input id='tpDeMinPct' type='number' step='0.05' value='"+gDe.minPct+"'>"));
             h.push(deSetRow("Subsample per group","<input id='tpDeSub' type='number' step='500' value='"+gDe.subsample+"'>"));
-            h.push("<div class='tpDeFoot'>Benjamini-Hochberg correction across all tested genes.</div>");
+            h.push("<div class='tpDeFoot'>Automatic uses a t-test on very large datasets when both groups are "+
+                   "values of one field, which takes seconds. Otherwise it uses Wilcoxon. "+
+                   "Benjamini-Hochberg correction across all tested genes.</div>");
             h.push("</div>");
         }
         h.push("</div>");
@@ -15512,8 +21011,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             h.push("<div class='tpDeValRow"+((inA||inB)?" tpDeValOn":"")+"' data-key='"+r.key+"'"+
                    (tint?" style='background:"+tint+"'":"")+">");
             h.push("<span class='tpDeValDot' style='background:#"+deTypeColor(r.key)+"'></span>");
-            h.push("<span class='tpDeValLbl' title='"+deEsc(r.label)+"'>"+deEsc(r.label)+"</span>");
-            h.push("<span class='tpDeValN'>"+r.count.toLocaleString()+"</span>");
+            h.push("<span class='tpDeValLbl' title='"+htmlEscape(r.label)+"'>"+htmlEscape(r.label)+"</span>");
+            h.push("<span class='tpDeValN'>"+deFmt(r.count)+"</span>");
             if (inA)      h.push("<span class='tpDeValBadge' style='background:#"+DE_A_COL+"'>A</span>");
             else if (inB) h.push("<span class='tpDeValBadge' style='background:#"+DE_B_COL+"'>B</span>");
             else          h.push("<span class='tpDeValBadge tpDeValBadgeEmpty'></span>");
@@ -15533,7 +21032,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                "<span class='tpDeValTot'>"+mi.valCounts.length+" types</span>"+
                "</div>"+
                "<input class='tpDeValFilter' id='tpDeValFilter' placeholder='Filter "+
-                    deEsc(mi.label||mi.name)+"…' value='"+deEsc(gDe.valFilter||"")+"'>"+
+                    htmlEscape(mi.label||mi.name)+"…' value='"+htmlEscape(gDe.valFilter||"")+"'>"+
                "<div class='tpDeValList' id='tpDeValList' style='border-left:3px solid #"+tcol+"'>"+
                     deValueRowsHtml()+"</div>";
     }
@@ -15604,7 +21103,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (gDe.bMode==='pick' && gDe.b.length===0)
             return "Add at least one cell type to Group B, or switch B to all other cells.";
         var overlap=gDe.a.filter(function(k){ return gDe.b.indexOf(k)>-1; });
-        if (overlap.length) return "The same cell type is in both groups: "+overlap.map(deTypeLabel).join(", ")+".";
+        if (overlap.length) return "The same cell type is in both groups: "+htmlEscape(overlap.map(deTypeLabel).join(", "))+".";
         var nA=deGroupCount(gDe.a);
         if (nA>0 && nA<25) return "Group A has only "+nA+" cells. At least 25 are needed for a stable rank-sum test.";
         var nB=(gDe.bMode==='rest') ? Math.max(0, db.conf.sampleCount-nA) : deGroupCount(gDe.b);
@@ -15691,19 +21190,32 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 function(result){ if (gDe.canceled) return; gDe.running=false;
                     // result.elapsed is the backend's own runtime, when it reported one
                     cbTiming("de job"+(result.elapsed!=null ? " (server "+result.elapsed+"s)" : ""));
-                    deHideRunning(); deOnResults(result, spec); deRenderBody(); },
-                function(err){ gDe.running=false; deHideRunning(); deRenderBody(); alert("Differential expression failed: "+err); }
+                    deHideRunning(); deOnResults(result, spec); deRenderBody();
+                    deNotifyDone(deComparisonTitle(), null); },
+                function(err){ gDe.running=false; deHideRunning(); deRenderBody();
+                    deNotifyDone(deComparisonTitle(), err);
+                    alert("Differential expression failed: "+err); },
+                true
             );
         });
+    }
+
+    function deTestRan(result, asked) {
+        // the test the backend actually ran ("auto" resolves to one of these)
+        if (result && result.method==="ttest") return "ttest";
+        if (result && result.method==="wilcoxon") return "wilcox";
+        return (asked==="ttest") ? "ttest" : "wilcox";
     }
 
     function deOnResults(result, spec) {
         // snapshot the thresholds at run time so the pop-up can re-filter without a re-run
         gDe.results = {
-            genes: result.genes, nA: result.nA, nB: result.nB,
+            genes: deCleanGenes(result.genes), nA: deNum(result.nA, 0), nB: deNum(result.nB, 0),
             aLabel: deComparisonTitle().split("  vs  ")[0],
             bLabel: (gDe.bMode==='rest') ? "All other cells" : deComparisonTitle().split("  vs  ")[1],
-            lfcCut: spec.lfcCut, padjCut: spec.padjCut, minPct: spec.minPct, test: spec.test,
+            lfcCut: spec.lfcCut, padjCut: spec.padjCut, minPct: spec.minPct,
+            test: deTestRan(result, spec.test),
+            requested: String(result.requested||spec.test||""), source: String(result.source||""),
             filters: result.filters,   // the gene filters the backend actually applied
             spec: spec                 // the recipe, so the pop-up can Save this comparison
         };
@@ -15730,38 +21242,160 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
      * UI flow — running → results → gene select → recolor — works before the
      * backend is deployed. Only the DE statistics are placeholder; the genes
      * and their expression coloring are real. */
-    function deSubmitJob(spec, onProgress, onDone, onErr) {
-        var url = (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
-        if (url) { deSubmitJobHttp(url, spec, onProgress, onDone, onErr); return; }
+    function deSubmitJob(spec, onProgress, onDone, onErr, remember) {
+        var url = deUrl();
+        if (url) { deSubmitJobHttp(url, spec, onProgress, onDone, onErr, remember); return; }
         deSubmitJobStub(spec, onProgress, onDone);
     }
 
-    function deSubmitJobHttp(url, spec, onProgress, onDone, onErr) {
+    function deUrl() {
+        return (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
+    }
+
+    function deSubmitJobHttp(url, spec, onProgress, onDone, onErr, remember) {
         // POST spec -> {jobId}; then poll url?jobId=... every 2s until done/failed.
-        fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(spec)})
+        // gen ties this run to the page state: a newer run or a dataset change
+        // bumps gDe.runGen, and this run's callbacks then stop quietly.
+        // remember: keep the jobId in localStorage so a reload can pick it up.
+        var gen = ++gDe.runGen, t0 = Date.now();
+        cbUtil.fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(spec)})
             .then(function(r){ return r.json(); })
             .then(function(sub){
-                if (!sub || !sub.jobId) throw new Error("no jobId returned");
+                if (gen!==gDe.runGen) return;
+                // a refusal (queue full, bad request) carries its reason in .error
+                if (!sub || !sub.jobId) throw new Error((sub && sub.error) || "no jobId returned");
                 gDe.jobId = sub.jobId;    // so Cancel can tell the backend to stop it
-                var poll=function(){
-                    if (gDe.canceled) return;
-                    fetch(url+"?jobId="+encodeURIComponent(sub.jobId))
-                        .then(function(r){ return r.json(); })
-                        .then(function(st){
-                            // elapsed is the worker's own runtime (runDeJob.py writes it
-                            // to status.json); the debug bar shows it next to the round trip
-                            if (st.status==="done") { gDe.jobId=null; onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed}); }
-                            else if (st.status==="failed" || st.status==="canceled") { gDe.jobId=null; onErr(st.error||st.status); }
-                            else {
-                                var label = st.stage || "running";
-                                if (st.step && st.nSteps) label = "Step "+st.step+" of "+st.nSteps+": "+label;
-                                onProgress(st.progress!=null ? st.progress*100 : null, label);
-                                setTimeout(poll, 2000);
-                            }
-                        }).catch(function(e){ onErr(""+e); });
-                };
-                poll();
-            }).catch(function(e){ onErr(""+e); });
+                if (remember) deRememberJob(sub.jobId, spec);
+                dePollJob(url, sub.jobId, gen, t0, onProgress, onDone, onErr);
+            }).catch(function(e){ if (gen===gDe.runGen) onErr((e && e.message) || ""+e); });
+    }
+
+    function dePollJob(url, jobId, gen, t0, onProgress, onDone, onErr) {
+        // Ask for the job's status every 2 s until it ends. A finished job is
+        // reported even if t0 is long ago (a reload reattaching to it); only a job
+        // still waiting or running after DE_POLL_MAX_MS is given up on.
+        var poll=function(){
+            if (gDe.canceled || gen!==gDe.runGen) return;
+            cbUtil.fetch(url+"?jobId="+encodeURIComponent(jobId))
+                .then(function(r){ return r.json(); })
+                .then(function(st){
+                    if (gDe.canceled || gen!==gDe.runGen) return;
+                    // elapsed is the worker's own runtime; the debug bar shows it
+                    // next to the round trip
+                    if (st.status==="done") {
+                        gDe.jobId=null; deForgetJob(jobId);
+                        onDone({genes:st.result.genes, nA:st.result.n_pop1, nB:st.result.n_pop2, filters:st.result.filters, elapsed:st.elapsed,
+                                method:st.result.method, requested:st.result.requested, source:st.result.source});
+                    }
+                    else if (st.status==="failed" || st.status==="canceled") {
+                        gDe.jobId=null; deForgetJob(jobId); onErr(st.error||st.status);
+                    }
+                    else if (Date.now()-t0 > DE_POLL_MAX_MS) {
+                        gDe.jobId=null; deForgetJob(jobId);
+                        onErr("no result after "+Math.round(DE_POLL_MAX_MS/60000)+" minutes, stopped waiting");
+                    }
+                    else {
+                        var label = st.stage || "running";
+                        if (st.step && st.nSteps) label = "Step "+st.step+" of "+st.nSteps+": "+label;
+                        onProgress(st.progress!=null ? st.progress*100 : null, label);
+                        setTimeout(poll, 2000);
+                    }
+                }).catch(function(e){ if (gen===gDe.runGen) onErr(""+e); });
+        };
+        poll();
+    }
+
+    // ---- a running comparison survives a reload, and says when it's done -----
+    // The job keeps running on the server when the tab is closed or reloaded, and
+    // its result stays there for days. Remember the jobId per dataset in
+    // localStorage, and when the dataset is opened again, pick the job back up.
+
+    var DE_PENDING_KEY = "cbDePendingJobs";
+    var DE_PENDING_MAX_MS = 6*24*60*60*1000;   // the server keeps results 7 days
+
+    function dePendingLoad() {
+        try {
+            var o=JSON.parse(localStorage.getItem(DE_PENDING_KEY) || "{}");
+            return (o && typeof o==="object") ? o : {};
+        } catch(e) { return {}; }
+    }
+    function dePendingSave(o) {
+        try {
+            if (Object.keys(o).length) localStorage.setItem(DE_PENDING_KEY, JSON.stringify(o));
+            else localStorage.removeItem(DE_PENDING_KEY);
+        } catch(e) {}
+    }
+    function deRememberJob(jobId, spec) {
+        var title=deComparisonTitle(), parts=title.split("  vs  ");
+        // the full spec lets Save work on a reattached result; skip it when it
+        // carries thousands of cell ids (a custom field), to keep storage small
+        var full=JSON.stringify(spec);
+        var o=dePendingLoad();
+        o[spec.dataset]={ jobId:jobId, started:Date.now(), title:title,
+            aLabel:parts[0], bLabel:(gDe.bMode==='rest') ? "All other cells" : (parts[1]||"B"),
+            lfcCut:spec.lfcCut, padjCut:spec.padjCut, minPct:spec.minPct, test:spec.test,
+            spec:(full.length < 20000 ? spec : null) };
+        // keep the five newest
+        var keys=Object.keys(o).sort(function(a,b){ return o[b].started-o[a].started; });
+        keys.slice(5).forEach(function(k){ delete o[k]; });
+        dePendingSave(o);
+    }
+    function deForgetJob(jobId) {
+        if (!jobId) return;
+        var o=dePendingLoad(), changed=false;
+        Object.keys(o).forEach(function(k){ if (o[k] && o[k].jobId===jobId) { delete o[k]; changed=true; } });
+        if (changed) dePendingSave(o);
+    }
+
+    function deResumePending() {
+        /* On opening a dataset: if a comparison on it was still running when this
+         * page was last closed or reloaded, show its progress again, or its
+         * results if it has finished since. */
+        var url=deUrl(), name=db.name || (db.conf && db.conf.name);
+        if (!url || !name || gDe.running) return;
+        var o=dePendingLoad(), it=o[name];
+        if (!it || typeof it.jobId!=="string") return;
+        if (!(Date.now()-it.started < DE_PENDING_MAX_MS)) { delete o[name]; dePendingSave(o); return; }
+        gDe.running=true; gDe.canceled=false; gDe.jobId=it.jobId;
+        deShowRunning();
+        deUpdateProgress(null, "Reconnecting to your comparison");
+        var gen=++gDe.runGen;
+        dePollJob(url, it.jobId, gen, it.started,
+            function(p,label){ deUpdateProgress(p,label); },
+            function(result){
+                if (gDe.canceled) return;
+                gDe.running=false; deHideRunning();
+                gDe.results={ genes:deCleanGenes(result.genes), nA:deNum(result.nA, 0), nB:deNum(result.nB, 0),
+                    aLabel:String(it.aLabel||"A"), bLabel:String(it.bLabel||"B"),
+                    lfcCut:deNum(it.lfcCut, 1), padjCut:deNum(it.padjCut, 0.05),
+                    minPct:deNum(it.minPct, 0.1), test:deTestRan(result, it.test),
+                    requested:String(result.requested||it.test||""), source:String(result.source||""),
+                    filters:result.filters, spec:it.spec||null };
+                gDe.selectedGene=null; gDe.geneFilter=''; gDe.side='all'; gDe.sortKey='auc'; gDe.sortDir=-1;
+                deRenderBody();
+                deShowResults();
+                deNotifyDone(String(it.title||""), null);
+            },
+            function(err){
+                gDe.running=false; deHideRunning(); deRenderBody();
+                // an expired job is simply gone; anything else is worth saying
+                if (!/unknown jobId/.test(err)) alert("Your earlier comparison ("+(it.title||"")+") failed: "+err);
+            });
+    }
+
+    function deNotifyDone(title, err) {
+        /* Tell someone who switched to another tab that the comparison ended: mark
+         * the tab title until they come back. */
+        if (!document.hidden) return;
+        var what = err ? "Comparison failed" : "Comparison finished";
+        if (!gDe.origTitle) gDe.origTitle=document.title;
+        document.title=(err ? "\u2716 " : "\u2714 ")+what+" \u2013 "+gDe.origTitle;
+        var restore=function(){
+            if (document.hidden) return;
+            if (gDe.origTitle) { document.title=gDe.origTitle; gDe.origTitle=null; }
+            document.removeEventListener("visibilitychange", restore);
+        };
+        document.addEventListener("visibilitychange", restore);
     }
 
     function deHash(str){ var h=2166136261>>>0; for(var i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,16777619); } return (h>>>0)/4294967296; }
@@ -15817,15 +21451,17 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             "</div></div>";
         document.body.insertAdjacentHTML("beforeend", h);
         $("#tpDeCancel").click(deCancelJob);
+
     }
 
     function deCancelJob(){
         // stop watching locally, and tell the backend to actually stop the job
         // (it kills the running compute, or skips it if not yet started)
         gDe.canceled=true; gDe.running=false;
-        var url = (typeof gClientConf !== "undefined" && gClientConf && gClientConf["deUrl"]) || window.cbDeUrl || null;
+        var url = deUrl();
         if (url && gDe.jobId)
-            fetch(url+"?jobId="+encodeURIComponent(gDe.jobId), {method:"DELETE"}).catch(function(){});
+            cbUtil.fetch(url+"?jobId="+encodeURIComponent(gDe.jobId), {method:"DELETE"}).catch(function(){});
+        deForgetJob(gDe.jobId);
         gDe.jobId=null;
         deHideRunning(); deRenderBody();
     }
@@ -15839,6 +21475,31 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
 
     // ---- results pop-up (§5) — non-modal dialog over the canvas ---------
 
+    function deNum(v, dflt) {
+        /* v as a finite number, else dflt */
+        var n = Number(v);
+        return (v===null || v===undefined || v==="" || !isFinite(n)) ? dflt : n;
+    }
+
+    function deCleanGenes(genes) {
+        /* Result genes come from the DE backend or, for a saved or shared
+         * comparison, from a blob the server stores as-is. Keep only well-formed
+         * rows: a non-empty string symbol and numeric statistics. */
+        var out=[];
+        if (!Array.isArray(genes)) return out;
+        for (var i=0;i<genes.length;i++){
+            var g=genes[i];
+            if (!g || typeof g.symbol!=="string" || !g.symbol) continue;
+            var lfc=deNum(g.log2FC, null), padj=deNum(g.pAdj, null);
+            if (lfc===null || padj===null) continue;
+            out.push({ symbol:g.symbol, log2FC:lfc, pAdj:padj,
+                       auc:deNum(g.auc, undefined), meanA:deNum(g.meanA, undefined),
+                       meanB:deNum(g.meanB, undefined),
+                       pctA:deNum(g.pctA, 0), pctB:deNum(g.pctB, 0) });
+        }
+        return out;
+    }
+
     function deSignificant(genes, thr) {
         return genes.filter(function(g){
             return Math.abs(g.log2FC)>=thr.lfcCut && g.pAdj<thr.padjCut && Math.max(g.pctA,g.pctB)>=thr.minPct;
@@ -15847,6 +21508,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
 
     function deShowResults() {
         deCloseResults();
+        // a t-test has no AUC; sort those results by adjusted p instead
+        if (gDe.results && gDe.results.test==="ttest" && gDe.sortKey==="auc") { gDe.sortKey="padj"; gDe.sortDir=1; }
         var div=document.createElement("div"); div.id="tpDeResults";
         document.body.appendChild(div);
         deRenderResults();
@@ -15908,8 +21571,6 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     // significant-gene subset (LZString-compressed) for an instant preview. See
     // the cbAnnotServer /api/de/saved endpoints (de_saved.py).
 
-    function deEsc(s){ return String(s==null?"":s).replace(/[&<>"]/g, function(c){
-        return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]; }); }
 
     function deToast(msg){
         // brief, non-blocking confirmation (the Save button sits in the results
@@ -15938,8 +21599,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var h="";
         for (var i=0;i<gDe.saved.length;i++){
             var sv=gDe.saved[i];
-            h+="<div class='tpDeSaved' data-id='"+sv.id+"'>"
-              +"<div class='tpDeSavedMain'><div class='tpDeRecentTitle'>"+deEsc(sv.label)+"</div>"
+            h+="<div class='tpDeSaved' data-id='"+deNum(sv.id, 0)+"'>"
+              +"<div class='tpDeSavedMain'><div class='tpDeRecentTitle'>"+htmlEscape(sv.label)+"</div>"
               +"<div class='tpDeRecentSub'>"+deSavedDate(sv.updated_at)+"</div></div>"
               +"<span class='tpDeSavedAct tpDeSavedShare' title='Copy a shareable link'>Share</span>"
               +"<span class='tpDeSavedAct tpDeSavedDel' title='Delete this saved comparison'>&times;</span>"
@@ -15953,7 +21614,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         for (var i=0;i<gDe.history.length;i++){
             var e=gDe.history[i];
             h+="<div class='tpDeRecent' data-idx='"+i+"'>"
-              +"<div class='tpDeRecentTitle'>"+deEsc(e.title)+"</div>"
+              +"<div class='tpDeRecentTitle'>"+htmlEscape(e.title)+"</div>"
               +"<div class='tpDeRecentSub'>"+e.n+" significant genes</div>"
               +"</div>";
         }
@@ -16005,10 +21666,16 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     }
 
     function deCacheToResults(cache, spec){
-        return { genes:cache.genes, nA:cache.nA, nB:cache.nB,
-                 aLabel:cache.aLabel, bLabel:cache.bLabel,
-                 lfcCut:cache.lfcCut, padjCut:cache.padjCut, minPct:cache.minPct, test:cache.test,
-                 filters:cache.filters, spec:spec, cached:true };
+        // the cache is whatever the saver sent, so treat every field as untrusted
+        var f=cache.filters||{};
+        return { genes:deCleanGenes(cache.genes), nA:deNum(cache.nA, 0), nB:deNum(cache.nB, 0),
+                 aLabel:String(cache.aLabel||"A"), bLabel:String(cache.bLabel||"B"),
+                 lfcCut:deNum(cache.lfcCut, 1), padjCut:deNum(cache.padjCut, 0.05),
+                 minPct:deNum(cache.minPct, 0.1), test:String(cache.test||"wilcox"),
+                 filters:{ exclude_mito:!!f.exclude_mito, exclude_ribo:!!f.exclude_ribo,
+                           exclude_hemo:!!f.exclude_hemo,
+                           min_gene_cells:deNum(f.min_gene_cells, null), min_pct:deNum(f.min_pct, null) },
+                 spec:spec, cached:true };
     }
 
     function deShowCachedThenRerun(it, allowRerun){
@@ -16025,7 +21692,10 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         deSubmitJob(spec, function(){},
             function(result){
                 if (!gDe.results) return;
-                gDe.results.genes=result.genes; gDe.results.nA=result.nA; gDe.results.nB=result.nB;
+                gDe.results.genes=deCleanGenes(result.genes);
+                gDe.results.nA=deNum(result.nA, 0); gDe.results.nB=deNum(result.nB, 0);
+                gDe.results.test=deTestRan(result, spec.test);
+                gDe.results.requested=String(result.requested||""); gDe.results.source=String(result.source||"");
                 gDe.results.cached=false;
                 if ($("#tpDeResults").length) deRenderResults();
             },
@@ -16075,7 +21745,12 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var upB=sig.length-upA;
         var h=[];
         h.push("<div class='tpDeResHead'>");
-        h.push("<span class='tpDeResSub'>"+sig.length+" significant &middot; "+upA+" up in A, "+upB+" up in B &middot; n="+deFmt(res.nA)+"/"+deFmt(res.nB)+"</span>");
+        h.push("<span class='tpDeResSub'>"+sig.length+" significant &middot; "+upA+" up in A, "+upB+" up in B &middot; n="+deFmt(res.nA)+"/"+deFmt(res.nB)+
+               " &middot; "+(res.test==="ttest" ? "t-test" : "Wilcoxon")+"</span>");
+        if (res.source==="totals" && res.requested==="auto")
+            h.push("<div class='tpDeResNote'>This dataset is large, so these results use a t-test from saved "+
+                   "per-group totals over all cells, which takes seconds. To get a Wilcoxon test instead, choose it under "+
+                   "Test settings and run the comparison again. That reads the whole matrix and takes a few minutes.</div>");
         h.push("</div>");
 
         if (sig.length===0) {
@@ -16091,7 +21766,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         // controls
         // row 1: search box + gene count
         h.push("<div class='tpDeCtrls'>");
-        h.push("<input class='tpDeGeneFilter' id='tpDeGeneFilter' placeholder='Filter genes' value='"+gDe.geneFilter+"'>");
+        h.push("<input class='tpDeGeneFilter' id='tpDeGeneFilter' placeholder='Filter genes' value='"+htmlEscape(gDe.geneFilter)+"'>");
         h.push("<span class='tpDeGeneCount' id='tpDeGeneCount'></span>");
         h.push("</div>");
         // row 2: All / Up in A / Up in B, below the search box
@@ -16182,8 +21857,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             var g=rows[i];
             var dirCol=g.log2FC>0 ? DE_A_COL : DE_B_COL;
             var sel=(g.symbol===gDe.selectedGene) ? " tpDeRowSel" : "";
-            h.push("<tr class='tpDeTrow"+sel+"' data-sym='"+g.symbol+"'>");
-            h.push("<td class='tpDeGene'><span class='tpDeDirDot' style='background:#"+dirCol+"'></span>"+g.symbol+"</td>");
+            h.push("<tr class='tpDeTrow"+sel+"' data-sym='"+htmlEscape(g.symbol)+"'>");
+            h.push("<td class='tpDeGene'><span class='tpDeDirDot' style='background:#"+dirCol+"'></span>"+htmlEscape(g.symbol)+"</td>");
             h.push("<td class='tpDeNum' style='color:"+(g.log2FC>0?'#a94c2c':'#3a4a8c')+"'>"+g.log2FC.toFixed(2)+"</td>");
             h.push("<td class='tpDeNum'>"+(g.auc!==undefined?g.auc.toFixed(2):'')+"</td>");
             h.push("<td class='tpDeNum'>"+deFmtP(g.pAdj)+"</td>");
@@ -16194,7 +21869,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             h.push("</tr>");
         }
         tb.innerHTML=h.join("");
-        $("#tpDeTbody tr").click(function(){ deSelectGene($(this).data("sym")); });
+        // attr, not data(): jQuery's data() turns a gene named "123" into a number
+        $("#tpDeTbody tr").click(function(){ deSelectGene($(this).attr("data-sym")); });
     }
 
     function deFmtP(p){
@@ -16233,7 +21909,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             var isSig=sigSet[g.symbol]; var isSel=(g.symbol===gDe.selectedGene);
             var col=isSel ? "#23262b" : (isSig ? "#"+(g.log2FC>0?DE_A_COL:DE_B_COL) : "#cfcec8");
             var op=isSel?1:(isSig?0.85:0.55); var rr=isSel?5:3;
-            s.push("<circle class='tpDeVolPt' data-sym='"+g.symbol+"' cx='"+sx(g.log2FC).toFixed(1)+"' cy='"+sy(nlg).toFixed(1)+"' r='"+rr+"' fill='"+col+"' fill-opacity='"+op+"' style='cursor:pointer'/>");
+            s.push("<circle class='tpDeVolPt' data-sym='"+htmlEscape(g.symbol)+"' cx='"+sx(g.log2FC).toFixed(1)+"' cy='"+sy(nlg).toFixed(1)+"' r='"+rr+"' fill='"+col+"' fill-opacity='"+op+"' style='cursor:pointer'/>");
         }
         // No labels by default — with long gene IDs they pile up unreadably.
         // Label only the gene the user has selected (clicked in the table or
@@ -16243,7 +21919,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
                 if (genes[t].symbol!==gDe.selectedGene) continue;
                 var g2=genes[t], nlg2=-Math.log10(Math.max(g2.pAdj,1e-300));
                 var anchor=g2.log2FC>0?"end":"start", dx=g2.log2FC>0?-7:7;
-                s.push("<text x='"+(sx(g2.log2FC)+dx).toFixed(1)+"' y='"+(sy(nlg2)-7).toFixed(1)+"' font-size='11' font-weight='600' font-family='monospace' fill='#23262b' text-anchor='"+anchor+"'>"+g2.symbol+"</text>");
+                s.push("<text x='"+(sx(g2.log2FC)+dx).toFixed(1)+"' y='"+(sy(nlg2)-7).toFixed(1)+"' font-size='11' font-weight='600' font-family='monospace' fill='#23262b' text-anchor='"+anchor+"'>"+htmlEscape(g2.symbol)+"</text>");
                 break;
             }
         }
@@ -16252,7 +21928,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         s.push("<text x='10' y='"+((by0+by1)/2)+"' font-size='9.5' fill='#8b8f96' text-anchor='middle' transform='rotate(-90 10 "+((by0+by1)/2)+")'>−log₁₀ p-adj</text>");
         s.push("</svg>");
         host.innerHTML=s.join("");
-        $("#tpDeVolcanoSvg .tpDeVolPt").click(function(){ deSelectGene($(this).data("sym")); });
+        $("#tpDeVolcanoSvg .tpDeVolPt").click(function(){ deSelectGene($(this).attr("data-sym")); });
     }
 
     function deRenderPlot(){ if (gDe.plotType==='ma') deRenderMA(); else deRenderVolcano(); }
@@ -16283,18 +21959,18 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             var g=genes[p]; var isSig=sigSet[g.symbol]; var isSel=(g.symbol===gDe.selectedGene);
             var col=isSel ? "#23262b" : (isSig ? "#"+(g.log2FC>0?DE_A_COL:DE_B_COL) : "#cfcec8");
             var op=isSel?1:(isSig?0.85:0.5); var rr=isSel?5:3;
-            s.push("<circle class='tpDeVolPt' data-sym='"+g.symbol+"' cx='"+sx(avgExpr(g)).toFixed(1)+"' cy='"+sy(g.log2FC).toFixed(1)+"' r='"+rr+"' fill='"+col+"' fill-opacity='"+op+"' style='cursor:pointer'/>");
+            s.push("<circle class='tpDeVolPt' data-sym='"+htmlEscape(g.symbol)+"' cx='"+sx(avgExpr(g)).toFixed(1)+"' cy='"+sy(g.log2FC).toFixed(1)+"' r='"+rr+"' fill='"+col+"' fill-opacity='"+op+"' style='cursor:pointer'/>");
         }
         if (gDe.selectedGene) {
             for (var t=0;t<genes.length;t++){ if (genes[t].symbol!==gDe.selectedGene) continue;
                 var g2=genes[t];
-                s.push("<text x='"+(sx(avgExpr(g2))-7).toFixed(1)+"' y='"+(sy(g2.log2FC)-7).toFixed(1)+"' font-size='11' font-weight='600' font-family='monospace' fill='#23262b' text-anchor='end'>"+g2.symbol+"</text>"); break; }
+                s.push("<text x='"+(sx(avgExpr(g2))-7).toFixed(1)+"' y='"+(sy(g2.log2FC)-7).toFixed(1)+"' font-size='11' font-weight='600' font-family='monospace' fill='#23262b' text-anchor='end'>"+htmlEscape(g2.symbol)+"</text>"); break; }
         }
         s.push("<text x='"+((bx0+bx1)/2)+"' y='262' font-size='9.5' fill='#8b8f96' text-anchor='middle'>average expression (log₂)</text>");
         s.push("<text x='10' y='"+((by0+by1)/2)+"' font-size='9.5' fill='#8b8f96' text-anchor='middle' transform='rotate(-90 10 "+((by0+by1)/2)+")'>log₂ fold change (A / B)</text>");
         s.push("</svg>");
         host.innerHTML=s.join("");
-        $("#tpDeVolcanoSvg .tpDeVolPt").click(function(){ deSelectGene($(this).data("sym")); });
+        $("#tpDeVolcanoSvg .tpDeVolPt").click(function(){ deSelectGene($(this).attr("data-sym")); });
     }
 
     // Per-gene A-vs-B expression distribution (violin). Uses the browser's real
@@ -16305,7 +21981,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (!sym) { host.innerHTML="<div class='tpDeVolHint' style='padding:8px 2px'>Click a gene above to see its expression in Group A vs Group B.</div>"; return; }
         var mi=gDe.metaInfo;
         if (!mi || !mi.arr) { host.innerHTML="<div class='tpDeVolHint' style='padding:8px 2px'>(distribution unavailable)</div>"; return; }
-        host.innerHTML="<div class='tpDeVolHint' style='padding:8px 2px'>Loading "+sym+"&hellip;</div>";
+        host.innerHTML="<div class='tpDeVolHint' style='padding:8px 2px'>Loading "+htmlEscape(sym)+"&hellip;</div>";
         var geneId=sym;
         if (db.geneSyns){ var ids=db.findGenesExact(sym); if (ids && ids.length) geneId=ids[0]; }
         db.loadExprAndDiscretize(geneId, function(exprArr){
@@ -16380,7 +22056,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         s.push("</svg>");
         // footer: gene + n + median
         s.push("<div style='font-size:11px;color:#6b6f76;font-family:monospace;padding:2px 2px 0'>"+
-            sym+" &middot; A n="+deFmt(sa.n)+" med="+sa.median.toFixed(2)+" &middot; B n="+deFmt(sb.n)+" med="+sb.median.toFixed(2)+"</div>");
+            htmlEscape(sym)+" &middot; A n="+deFmt(sa.n)+" med="+sa.median.toFixed(2)+" &middot; B n="+deFmt(sb.n)+" med="+sb.median.toFixed(2)+"</div>");
         host.innerHTML=s.join("");
     }
 
@@ -16388,7 +22064,10 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var res=gDe.results; if(!res) return;
         var rows=res.genes.slice().sort(function(a,b){return a.pAdj-b.pAdj;});
         var aName=res.aLabel, bName=res.bLabel, f=res.filters||{};
-        function q(s){ return '"'+String(s).replace(/"/g,'""')+'"'; }
+        // every text cell quoted, on one line, and never a formula (sheetText)
+        function q(s){ return '"'+sheetText(s).replace(/"/g,'""')+'"'; }
+        // header lines are comments: a line break in a label would start a row
+        function oneLine(s){ return sheetText(s); }
         function sig(g){ return (Math.abs(g.log2FC)>=res.lfcCut && g.pAdj<res.padjCut
                                  && Math.max(g.pctA,g.pctB)>=res.minPct) ? 1 : 0; }
         var excl=[];
@@ -16399,9 +22078,9 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         // what it contains — same gene set the FDR is computed over
         var lines=[
             "# UCSC Cell Browser differential expression",
-            "# dataset: "+(db.name||""),
-            "# group A: "+aName+" (n="+deFmt(res.nA)+")",
-            "# group B: "+bName+" (n="+deFmt(res.nB)+")",
+            "# dataset: "+oneLine(db.name||""),
+            "# group A: "+oneLine(aName)+" (n="+deFmt(res.nA)+")",
+            "# group B: "+oneLine(bName)+" (n="+deFmt(res.nB)+")",
             "# test: Wilcoxon rank-sum",
             "# gene filters (define the tested set = the FDR denominator = the rows below):",
             "#   detected in >= "+(f.min_gene_cells!=null?f.min_gene_cells:3)+" cells in a group",
@@ -16414,8 +22093,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         lines.push("gene,log2FC,auc,p_adj,mean_A,mean_B,pct_A,pct_B,significant,group_A,group_B,test");
         for (var i=0;i<rows.length;i++){
             var g=rows[i];
-            lines.push([g.symbol, g.log2FC, g.auc, g.pAdj, g.meanA, g.meanB, g.pctA, g.pctB, sig(g),
-                q(aName), q(bName), res.test].join(","));
+            lines.push([q(g.symbol), g.log2FC, g.auc, g.pAdj, g.meanA, g.meanB, g.pctA, g.pctB, sig(g),
+                q(aName), q(bName), q(res.test)].join(","));
         }
         var blob=new Blob([lines.join("\n")], {type:"text/csv"});
         var a=document.createElement("a"); a.href=URL.createObjectURL(blob);
@@ -16430,11 +22109,11 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         var h=[];
         h.push("<div class='tpDeEmpty'>");
         h.push("<h3>No genes passed the thresholds</h3>");
-        h.push("<p>The rank-sum test found no gene with |log₂FC| ≥ "+res.lfcCut+" and adjusted p < "+res.padjCut+
+        h.push("<p>The rank-sum test found no gene with |log₂FC| ≥ "+htmlEscape(res.lfcCut)+" and adjusted p < "+htmlEscape(res.padjCut)+
                ". These two populations may be transcriptionally similar, or the groups may be too small to reach significance.</p>");
         h.push("<div class='tpDeEmptyBtns'>");
         if (canLoosen)
-            h.push("<button class='tpDeLoosen' id='tpDeLoosen'>Loosen to |log₂FC| ≥ 0.25, p-adj < "+res.padjCut+"</button>");
+            h.push("<button class='tpDeLoosen' id='tpDeLoosen'>Loosen to |log₂FC| ≥ 0.25, p-adj < "+htmlEscape(res.padjCut)+"</button>");
         h.push("<button class='tpDeEditGroups' id='tpDeEditGroups'>Edit groups</button>");
         h.push("</div></div>");
         return h.join("");
@@ -16456,7 +22135,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (sym===gDe.selectedGene) { deClearGene(); return; }
         gDe.selectedGene=sym;
         $("#tpDeTbody tr").removeClass("tpDeRowSel");
-        $("#tpDeTbody tr[data-sym='"+sym+"']").addClass("tpDeRowSel");
+        $("#tpDeTbody tr").filter(function(){ return this.getAttribute("data-sym")===sym; }).addClass("tpDeRowSel");
         deRenderPlot();       // highlight the point in the volcano/MA
         deRenderViolin(sym);  // show the gene's A-vs-B distribution in the pop-up
         // We deliberately do NOT recolor the map by the gene: the results pop-up

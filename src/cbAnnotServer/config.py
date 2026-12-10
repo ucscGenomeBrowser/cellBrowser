@@ -1,6 +1,8 @@
 import os
 import secrets
 
+from de import dbconn
+
 basedir = os.path.abspath(os.path.dirname(__file__))
 
 
@@ -8,13 +10,23 @@ class Config:
     # Sessions
     SECRET_KEY = os.environ.get("CBANNOT_SECRET_KEY") or secrets.token_hex(32)
 
-    # Database. Default lives under the cells project area on /hive, which is
-    # GPFS — unlike NFS (/cluster/home), GPFS honors POSIX fcntl locking, so
-    # SQLite works reliably there and the dev DB persists across reboots.
-    # Override with CBANNOT_DATABASE_URI (e.g. postgresql://...) in production.
-    SQLALCHEMY_DATABASE_URI = os.environ.get("CBANNOT_DATABASE_URI") \
-        or "sqlite:////hive/data/inside/cells/cbAnnotServer/cbAnnot.db"
+    # Database. Production uses hgcentral on MySQL/MariaDB, named either by
+    #   CBANNOT_HGCONF=/usr/local/apache/cgi-bin/hg.conf   (its central.* settings)
+    # or by
+    #   CBANNOT_DATABASE_URI=mysql+pymysql://USER:PASSWORD@HOST/hgcentral?charset=utf8mb4
+    # (URL-encode any special characters in the password). See de/dbconn.py.
+    # The tables must already exist there (deploy/schema-mysql.sql); the service
+    # never creates tables on MySQL. With an sqlite:/// URI it creates them
+    # itself, which is handy for local development.
+    SQLALCHEMY_DATABASE_URI, SQLALCHEMY_ENGINE_OPTIONS = dbconn.engineSettings()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+
+    # Largest request body accepted, in bytes. A saved annotation or comparison
+    # has to fit in one MEDIUMTEXT column (16 MB) and one MySQL packet
+    # (max_allowed_packet, 16 MB on hgcentral), with room for JSON escaping and
+    # the rest of the row. Larger requests get a 413. The largest item saved on
+    # cells-test so far is 0.5 MB.
+    MAX_CONTENT_LENGTH = int(os.environ.get("CBANNOT_MAX_CONTENT_LENGTH", 12 * 1024 * 1024))
 
     # Token TTLs
     RESET_TOKEN_TTL_SECONDS = 3600          # 1 hour for password reset
@@ -23,8 +35,13 @@ class Config:
     # Password policy
     PASSWORD_MIN_LENGTH = 8
 
-    # Email — stubbed by default; flip CBANNOT_MAIL_BACKEND=smtp to enable Flask-Mail
+    # Email — stubbed by default. CBANNOT_MAIL_BACKEND=sendmail hands mail to the
+    # local sendmail program, as the Genome Browser does on the RR; =smtp sends
+    # through MAIL_SERVER/MAIL_PORT with Flask-Mail.
     MAIL_BACKEND = os.environ.get("CBANNOT_MAIL_BACKEND", "console")
+    SENDMAIL_PATH = os.environ.get("CBANNOT_SENDMAIL", "/usr/sbin/sendmail")
+    # envelope sender for sendmail (-f), where bounces go; default: the From address
+    MAIL_BOUNCE = os.environ.get("CBANNOT_MAIL_BOUNCE", "")
     MAIL_SERVER = os.environ.get("CBANNOT_MAIL_SERVER", "localhost")
     MAIL_PORT = int(os.environ.get("CBANNOT_MAIL_PORT", "25"))
     MAIL_USE_TLS = os.environ.get("CBANNOT_MAIL_USE_TLS", "false").lower() == "true"
@@ -36,7 +53,7 @@ class Config:
 
     # ---- OAuth / OpenID Connect sign-in -----------------------------------
     # Providers are NOT configured here. They live in a server-side conf file
-    # (default /hive/data/inside/cells/cbAnnotServer/providers.conf, override
+    # (default /cluster/home/otto/cellsServer/etc/providers.conf, override
     # with CBANNOT_PROVIDERS_CONF), one [provider:slug] stanza each, so adding
     # Microsoft / CILogon / any other OIDC issuer is a config change plus a
     # restart -- no code, no release. See providers.py for the format and the

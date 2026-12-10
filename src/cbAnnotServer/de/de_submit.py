@@ -1,43 +1,103 @@
 """
-Differential-expression submit/poll API (Redmine #24912).
+Differential-expression submit / status / cancel API (Redmine #24912, #38664).
 
-One Flask blueprint, two modes (chosen by config), so there is a single codebase
-for both tiers of the firewall-split deployment:
-
-  direct  — the instance has /hive: it writes spec.json into the DE job queue and
-            reads status.json/result.json back. (dev-side service, runs as otto.)
-  proxy   — the instance has no /hive (production): it forwards submit/poll to the
-            direct instance over HTTPS.
+The job queue is a table, cbDeJobs (models.DeJob). This service, which also
+handles sign-in, adds a row for each comparison and reads it back when the
+browser asks for status. The worker (deWorker.py), on whichever machine has the
+datasets, takes queued rows in order, runs them, and writes progress and the
+gzipped result into the row. The two only share the database, so every web
+node can take jobs and one machine runs them.
 
 The frontend (cellBrowser.js deSubmitJobHttp) speaks one URL:
-    POST  <deUrl>            body = the builder spec  -> {jobId, status}
-    GET   <deUrl>?jobId=...                            -> {status, stage, ...,
-                                                           result:{genes,n_pop1,n_pop2}}
+    POST   <deUrl>            body = the builder spec  -> {jobId, status}
+    GET    <deUrl>?jobId=...                            -> {status, stage, ...,
+                                                            result:{genes,n_pop1,n_pop2,filters}}
+    DELETE <deUrl>?jobId=...                            -> cancel
 
-Config keys (app.config or env, env wins for the standalone dev server):
-    DE_QUEUE_DIR    job queue root (enables *direct* mode)
-    DE_RELAY_URL    direct-instance URL (enables *proxy* mode)
-    DE_RELAY_KEY    shared secret sent as X-DE-Key on the relayed call (optional)
+Settings (app.config or environment):
+    DE_DATA_HOSTS              hosts a job's dataUrl may point at (see deCache.checkDataUrl)
+    DE_MAX_JOBS_PER_REQUESTER  queued+running jobs one person may have (2)
+    DE_MAX_JOBS_TOTAL          queued+running jobs across everyone (20)
+    DE_QUEUE_STALE_SEC         unfinished jobs older than this stop counting
+                               toward those limits (3600)
+    DE_DATA_DIR                this web node's copy of the datasets, to read
+                               the file stamps and totals index for reuse and
+                               lanes (/usr/local/apache/htdocs-cells). Without
+                               it there, nothing is reused and every job is slow.
+    DE_REUSE                   0 turns result reuse off (on)
+    DE_RETENTION_DAYS          how old a result may be and still be reused (7),
+                               the same setting the worker deletes rows by
 
-The builder spec (from deBuildSpec) is translated to the worker's spec.json shape
-(pop1/pop2 selectors + method + parameters). de_jobs DB tracking / account tie-in
-is added by the production (proxy) instance later; direct mode is pure filesystem.
+Reuse: a new comparison gets a finished job's result, as a new done row, only
+when the worker spec is the same (dePlan.specHash), the dataset files are the
+same as when that job read them (dePlan.dataStamp), and the result came from the
+current DE code (dePlan.RESULT_VERSION). Anything else runs.
+
+Lanes: each job is "fast" or "slow" (dePlan.lane). A worker started with
+DE_LANES=fast only takes fast jobs, so quick comparisons don't wait behind a
+long one.
+
+The builder spec (from deBuildSpec) is translated to the worker's spec shape
+(pop1/pop2 selectors + method + parameters) before it is stored.
 """
-import os
+import gzip
 import json
-import time
+import os
+import re
 import secrets
+from datetime import datetime, timedelta
 
 from flask import Blueprint, request, jsonify, current_app
 
+from extensions import db
+from models import DeJob
+
+try:
+    from . import deCache, dePlan, jobLog
+except ImportError:          # run standalone
+    import deCache
+    import dePlan
+    import jobLog
+
 bp = Blueprint("de", __name__)
 
-# only the Wilcoxon kernel exists in Phase 1
-_TEST_TO_METHOD = {"wilcox": "wilcoxon", "wilcoxon": "wilcoxon"}
+# the browser's test names -> runDeJob methods. "auto" lets the worker use the
+# precomputed group totals (a t-test) when the comparison and dataset allow it.
+_TEST_TO_METHOD = {"wilcox": "wilcoxon", "wilcoxon": "wilcoxon",
+                   "ttest": "ttest", "t-test": "ttest", "auto": "auto"}
+
+_FINISHED = ("done", "failed", "canceled")
 
 
 def _cfg(key, default=None):
     return current_app.config.get(key) or os.environ.get(key) or default
+
+
+def _cfgInt(key, default):
+    try:
+        return int(_cfg(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# A dataset name is a docroot-relative path, possibly collection-nested (a/b).
+# Anything else (absolute paths, "..") could walk the worker's local-docroot
+# read out of the docroot.
+_DATASET_RE = re.compile(r"^[A-Za-z0-9_.+-]+(/[A-Za-z0-9_.+-]+)*$")
+
+
+def _checkSpec(fe):
+    """Return None if a builder spec is safe to queue, else a reason it isn't."""
+    ds = fe.get("dataset")
+    if not isinstance(ds, str) or not _DATASET_RE.match(ds) \
+            or any(p in (".", "..") for p in ds.split("/")):
+        return "bad dataset name"
+    dataUrl = fe.get("dataUrl")
+    if dataUrl is not None:
+        if not isinstance(dataUrl, str):
+            return "bad dataUrl"
+        return deCache.checkDataUrl(dataUrl, deCache.dataHosts(_cfg("DE_DATA_HOSTS")))
+    return None
 
 
 def translateSpec(fe):
@@ -108,15 +168,11 @@ def translateSpec(fe):
     return out
 
 
-# ---- direct mode (has /hive) ---------------------------------------------
-
-def _jobDir(queue, jobId):
-    return os.path.join(queue, jobId)
-
-
-def _requesterMeta():
-    """Who submitted this job, for the DE job log: the logged-in email if there is
-    a session, else the client IP (honoring X-Forwarded-For behind the proxy)."""
+def _localRequester():
+    """Who is asking, as seen by this instance: the logged-in email if there is a
+    session, else the client IP. Behind Apache the client IP is the LAST
+    X-Forwarded-For entry, the one our own proxy appended; earlier entries come
+    from the client and can say anything."""
     user = None
     try:
         from flask_login import current_user
@@ -125,144 +181,198 @@ def _requesterMeta():
     except Exception:
         user = None
     xff = request.headers.get("X-Forwarded-For", "")
-    remote = (xff.split(",")[0].strip() if xff else request.remote_addr) or ""
-    return {"requester": user, "remote": remote,
-            "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    remote = (xff.split(",")[-1].strip() if xff else request.remote_addr) or ""
+    return {"requester": user, "remote": remote}
 
 
-def _submitDirect(queue, feSpec, meta=None):
+def _requesterKey(who):
+    """The identity the per-person limit counts: the account if signed in,
+    else the IP address."""
+    return who.get("requester") or who.get("remote") or "unknown"
+
+
+def _queueBusy(key):
+    """Return a message if the queue is too full to take another job from `key`,
+    else None. Counts queued and running jobs younger than DE_QUEUE_STALE_SEC,
+    so a job stuck by a crash can't block anyone for long. Two submits at the
+    same instant can both get in; the limits only exist to stop one person
+    from filling the queue, so that's fine."""
+    perUser = _cfgInt("DE_MAX_JOBS_PER_REQUESTER", 2)
+    total = _cfgInt("DE_MAX_JOBS_TOTAL", 20)
+    since = datetime.utcnow() - timedelta(seconds=_cfgInt("DE_QUEUE_STALE_SEC", 3600))
+    live = db.session.query(DeJob).filter(DeJob.state.in_(("queued", "running")),
+                                          DeJob.created_at >= since)
+    nMine = live.filter(DeJob.requester == key).count() if perUser > 0 else 0
+    if perUser > 0 and nMine >= perUser:
+        return ("You already have %d comparisons running or waiting. "
+                "Please wait for one to finish." % nMine)
+    if total > 0 and live.count() >= total:
+        return "The server is busy with other comparisons right now. Please try again in a few minutes."
+    return None
+
+
+def _dataDir(dataset):
+    return dePlan.datasetDir(dataset, _cfg("DE_DATA_DIR", "/usr/local/apache/htdocs-cells"))
+
+
+def _reusable(specHash, stamp):
+    """The newest finished job that asked exactly this, of the same dataset
+    files, with the current DE code, within the retention period; else None."""
+    if stamp is None or str(_cfg("DE_REUSE", "1")).strip().lower() in ("0", "no", "off", "false"):
+        return None
+    since = datetime.utcnow() - timedelta(days=_cfgInt("DE_RETENTION_DAYS", 7))
+    return (db.session.query(DeJob)
+            .filter(DeJob.spec_hash == specHash, DeJob.state == "done",
+                    DeJob.data_stamp == stamp, DeJob.result_version == dePlan.RESULT_VERSION,
+                    DeJob.result.isnot(None), DeJob.created_at >= since)
+            .order_by(DeJob.id.desc()).first())
+
+
+def _logRow(jobId, spec, res, status, lane, reusedFrom=""):
+    """The job log (jobLog.py) gets a row here for the jobs no worker sees: a
+    reused result, and a job canceled before it started. Only when DE_JOB_LOG
+    is set. Best-effort."""
+    path = _cfg("DE_JOB_LOG")
+    if not path:
+        return
+    try:
+        if isinstance(spec, str):
+            spec = json.loads(spec or "{}")
+        jobLog.append(path, jobLog.row(jobId, spec, res, status, lane=lane or "slow",
+                                       reusedFrom=reusedFrom))
+    except (OSError, ValueError) as e:
+        current_app.logger.warning("could not append to job log %s: %s", path, e)
+
+
+def _logReused(jobId, stored, old):
+    if not _cfg("DE_JOB_LOG"):
+        return
+    try:
+        res = json.loads(gzip.decompress(old.result))      # for the test and source
+    except Exception:
+        res = {}
+    res = {"method": res.get("method"), "source": res.get("source"),
+           "n_pop1": old.n_pop1, "n_pop2": old.n_pop2, "n_genes": old.n_genes}
+    _logRow(jobId, stored, res, "done", old.lane, reusedFrom=old.job_id)
+
+
+def _submit(feSpec):
     spec = translateSpec(feSpec)
-    if meta:
-        spec["_meta"] = meta            # requester/remote/time, for the worker's job log
-    jobId = "de_" + secrets.token_hex(6)
-    d = _jobDir(queue, jobId)
-    os.makedirs(d, exist_ok=True)
-    tmp = os.path.join(d, "spec.json.tmp")
-    with open(tmp, "w") as fh:
-        json.dump(spec, fh)
-    os.replace(tmp, os.path.join(d, "spec.json"))   # atomic; the worker watches for this
-    return {"jobId": jobId, "status": "submitted"}
+    who = _localRequester()
+    key = _requesterKey(who)
+    d = _dataDir(spec["dataset"])
+    specHash = dePlan.specHash(spec)
+    stamp = dePlan.dataStamp(d) if d else None
+    newId = "de_" + secrets.token_hex(6)
+    now = datetime.utcnow()
+    who["submitted_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    stored = dict(spec, _meta=who)      # _meta is for the worker's job log
+
+    # the same question about the same files was answered recently: hand back
+    # a copy of that answer as this job's own (its own id, its own requester;
+    # nothing of the earlier requester's is copied)
+    old = _reusable(specHash, stamp)
+    if old is not None:
+        job = DeJob(job_id=newId, state="done", requester=key[:255],
+                    remote=(who.get("remote") or "")[:100], dataset=spec["dataset"],
+                    spec=json.dumps(stored), result=old.result, n_pop1=old.n_pop1, n_pop2=old.n_pop2,
+                    n_genes=old.n_genes, elapsed=old.elapsed, worker="reused",
+                    created_at=now, started_at=now, finished_at=now,
+                    spec_hash=specHash, data_stamp=stamp, result_version=old.result_version,
+                    reused_from=old.job_id, lane=old.lane)
+        db.session.add(job)
+        db.session.commit()
+        _logReused(job.job_id, stored, old)
+        return {"jobId": job.job_id, "status": "submitted"}, 200
+
+    busy = _queueBusy(key)
+    if busy:
+        return {"status": "failed", "error": busy}, 429
+    job = DeJob(job_id=newId, state="queued",
+                requester=key[:255], remote=(who.get("remote") or "")[:100],
+                dataset=spec["dataset"], spec=json.dumps(stored),
+                spec_hash=specHash, lane=dePlan.lane(spec, d))
+    db.session.add(job)
+    db.session.commit()
+    return {"jobId": job.job_id, "status": "submitted"}, 200
 
 
-def _statusDirect(queue, jobId):
-    if not jobId or "/" in jobId or ".." in jobId:
-        return {"status": "failed", "error": "bad jobId"}
-    d = _jobDir(queue, jobId)
-    if not os.path.isdir(d):
+def _job(jobId):
+    if not jobId or not isinstance(jobId, str) or len(jobId) > 32:
+        return None
+    return db.session.query(DeJob).filter_by(job_id=jobId).first()
+
+
+def _status(jobId):
+    job = _job(jobId)
+    if job is None:
         return {"status": "failed", "error": "unknown jobId"}
-    st = _readJson(os.path.join(d, "status.json")) or {"state": "submitted"}
     out = {
-        "jobId": jobId,
-        "status": st.get("state", "running"),
-        "stage": st.get("stage"),
-        "step": st.get("step"),
-        "nSteps": st.get("nSteps"),
-        "progress": st.get("progress"),
-        "elapsed": st.get("elapsed"),
-        "error": st.get("error"),
+        "jobId": job.job_id,
+        "status": job.state,
+        "stage": job.stage,
+        "step": job.step,
+        "nSteps": job.n_steps,
+        "progress": job.progress,
+        "elapsed": job.elapsed,
+        "error": job.error,
     }
-    if out["status"] == "done":
-        res = _readJson(os.path.join(d, "result.json")) or {}
+    if job.state == "queued":
+        # a fast job only waits for fast ones (the fast-lane worker takes them);
+        # a slow one waits for everything ahead of it
+        q = db.session.query(DeJob).filter(DeJob.state.in_(("queued", "running")),
+                                           DeJob.id < job.id)
+        if job.lane == "fast":
+            q = q.filter(DeJob.lane == "fast")
+        ahead = q.count()
+        out["stage"] = ("Waiting for %d other comparison%s to finish" % (ahead, "" if ahead == 1 else "s")
+                        if ahead else "Starting")
+    if job.state == "done":
+        res = json.loads(gzip.decompress(job.result)) if job.result else {}
         out["result"] = {
             "genes": res.get("genes", []),
             "n_pop1": res.get("n_pop1"),
             "n_pop2": res.get("n_pop2"),
             "filters": res.get("filters"),
+            "method": res.get("method"),
+            "requested": res.get("requested"),
+            "source": res.get("source"),
+            "subsampled": res.get("subsampled"),
         }
     return out
 
 
-def _readJson(path):
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except Exception:
-        return None
-
-
-# ---- proxy mode (no /hive) -----------------------------------------------
-
-def _submitProxy(relay, key, feSpec):
-    import requests
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["X-DE-Key"] = key
-    r = requests.post(relay, json=feSpec, headers=headers, timeout=15)
-    return r.json()
-
-
-def _statusProxy(relay, key, jobId):
-    import requests
-    headers = {"X-DE-Key": key} if key else {}
-    r = requests.get(relay, params={"jobId": jobId}, headers=headers, timeout=15)
-    return r.json()
-
-
-# ---- cancel ---------------------------------------------------------------
-
-def _cancelDirect(queue, jobId):
-    if not jobId or "/" in jobId or ".." in jobId:
-        return {"status": "failed", "error": "bad jobId"}
-    d = _jobDir(queue, jobId)
-    if not os.path.isdir(d):
+def _cancel(jobId):
+    job = _job(jobId)
+    if job is None:
         return {"status": "failed", "error": "unknown jobId"}
-    # drop a marker the worker polls for: it kills a running job or skips one that
-    # hasn't started yet (see deWorker.runJob).
-    try:
-        open(os.path.join(d, "cancel.flag"), "w").close()
-    except OSError as e:
-        return {"status": "failed", "error": "could not request cancel: %s" % e}
-    return {"jobId": jobId, "status": "canceling"}
+    now = datetime.utcnow()
+    # a queued job is canceled here; the conditional update loses cleanly if the
+    # worker took it in the meantime, and then the worker stops it instead
+    n = db.session.query(DeJob).filter_by(id=job.id, state="queued").update(
+        {"state": "canceled", "error": "canceled before it started", "finished_at": now},
+        synchronize_session=False)
+    if not n:
+        db.session.query(DeJob).filter_by(id=job.id, state="running").update(
+            {"cancel_requested": True}, synchronize_session=False)
+    db.session.commit()
+    if n:                   # a running job is logged by the worker that stops it
+        _logRow(job.job_id, job.spec, {}, "canceled", job.lane)
+    return {"jobId": job.job_id, "status": "canceling"}
 
-
-def _cancelProxy(relay, key, jobId):
-    import requests
-    headers = {"X-DE-Key": key} if key else {}
-    r = requests.delete(relay, params={"jobId": jobId}, headers=headers, timeout=15)
-    return r.json()
-
-
-# ---- routes ---------------------------------------------------------------
 
 @bp.route("", methods=["GET", "POST", "DELETE"], strict_slashes=False)
 def de():
-    relay = _cfg("DE_RELAY_URL")
-    queue = _cfg("DE_QUEUE_DIR")
-    key = _cfg("DE_RELAY_KEY")
-
     if request.method == "POST":
         feSpec = request.get_json(force=True, silent=True) or {}
+        why = _checkSpec(feSpec)
+        if why:
+            return jsonify({"status": "failed", "error": why}), 400
         try:
-            if relay:
-                return jsonify(_submitProxy(relay, key, feSpec))
-            if queue:
-                return jsonify(_submitDirect(queue, feSpec, _requesterMeta()))
-        except KeyError as e:
-            return jsonify({"status": "failed", "error": "missing field %s" % e}), 400
-        return jsonify({"status": "failed", "error": "DE backend not configured"}), 503
-
-    if request.method == "DELETE":     # cancel a running/queued job
-        jobId = request.args.get("jobId")
-        if relay:
-            return jsonify(_cancelProxy(relay, key, jobId))
-        if queue:
-            return jsonify(_cancelDirect(queue, jobId))
-        return jsonify({"status": "failed", "error": "DE backend not configured"}), 503
-
-    jobId = request.args.get("jobId")
-    if relay:
-        return jsonify(_statusProxy(relay, key, jobId))
-    if queue:
-        return jsonify(_statusDirect(queue, jobId))
-    return jsonify({"status": "failed", "error": "DE backend not configured"}), 503
-
-
-# ---- standalone dev server (direct mode) for testing ----------------------
-
-if __name__ == "__main__":
-    from flask import Flask
-    app = Flask(__name__)
-    app.config["DE_QUEUE_DIR"] = os.environ.get("DE_QUEUE_DIR", "/tmp/deJobs")
-    os.makedirs(app.config["DE_QUEUE_DIR"], exist_ok=True)
-    app.register_blueprint(bp, url_prefix="/api/de")
-    app.run(host="127.0.0.1", port=int(os.environ.get("DE_DEV_PORT", "8899")))
+            body, code = _submit(feSpec)
+        except (KeyError, TypeError, AttributeError) as e:
+            return jsonify({"status": "failed", "error": "bad request (%s)" % e}), 400
+        return jsonify(body), code
+    if request.method == "DELETE":
+        return jsonify(_cancel(request.args.get("jobId")))
+    return jsonify(_status(request.args.get("jobId")))

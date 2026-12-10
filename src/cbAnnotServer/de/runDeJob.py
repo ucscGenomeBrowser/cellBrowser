@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Run one differential-expression job on the worker (hgcompute-08).
+Run one differential-expression job on the worker.
 
 Reads a job spec, reads the dataset's expression from the cbBuild web output
 (exprMatrix.bin + meta.tsv, via cbExprReader), resolves the two populations to
@@ -51,8 +51,11 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wilcoxon_np
+import ttest
+import deTotals
+import dePlan
 
-DE_JOBS_DIR = os.environ.get("DE_JOBS_DIR", "/hive/data/inside/cells/deJobs")
+DE_JOBS_DIR = os.environ.get("DE_JOBS_DIR", "/cluster/home/otto/cellsServer/deJobs")
 # Root of the cbBuild web output (dataset dirs with exprMatrix.bin + meta.tsv).
 # This is the uniform format the frontend serves, so DE can run on any dataset a
 # user can open, reading exactly what the browser shows (see cbExprReader.py).
@@ -70,34 +73,52 @@ MAX_CELLS_PER_GROUP = int(os.environ.get("DE_MAX_CELLS_PER_GROUP", "50000"))
 DE_CACHE_DIR = os.environ.get(
     "DE_CACHE_DIR", "/hive/data/inside/cells/cbAnnotServer/exprCache")
 DE_CACHE_MAX_GB = float(os.environ.get("DE_CACHE_MAX_GB", "100"))
+# DE_READ_LOCAL=1: the worker runs on a web host whose docroot (DE_CBBUILD_DIR)
+# holds the datasets, e.g. hgw0 or hgwdev. Every job then reads the dataset
+# from there and the job's dataUrl is ignored, so nothing is downloaded and no
+# cache is needed. A dataset that isn't in the docroot is an error, not a
+# download. Unset: jobs with a dataUrl are fetched over HTTP (hgcompute-08).
+DE_READ_LOCAL = os.environ.get("DE_READ_LOCAL", "").strip().lower() in ("1", "true", "yes", "on")
 
 METHODS = {
     "wilcoxon": wilcoxon_np.wilcoxon_np,   # numpy/scipy kernel (no scanpy/anndata)
+    "ttest": ttest.ttest_matrix,           # Welch's t-test from the matrix
 }
+# "auto" is the browser's default: t-test from totals when it can (see
+# dePlan.usesTotals and DE_TOTALS_MIN_CELLS), Wilcoxon otherwise.
+REQUESTABLE = set(METHODS) | {"auto"}
+
+
+def _runFromTotals(spec, totals, plan):
+    f, idxA, idxB = plan
+    cnt, s, sq = totals.arrays(f)
+    statsA = ttest.group_stats(cnt, s, sq, f["cells"], idxA)
+    statsB = (ttest.rest_stats(cnt, s, sq, f["cells"], idxA) if idxB is None
+              else ttest.group_stats(cnt, s, sq, f["cells"], idxB))
+    return statsA, statsB
 
 
 def datasetCbBuildDir(dataset, cbbuild_dir):
-    """Return the cbBuild output dir for a dataset if it has the binary matrix
-    files we can read (dataset.json + exprMatrix.bin + exprMatrix.json + meta.tsv),
-    else None. Dataset names may be collection-nested (a/b); the frontend uses
-    that same path under the doc root."""
-    if not cbbuild_dir:
-        return None
-    d = os.path.join(cbbuild_dir, dataset)
-    need = ["dataset.json", "exprMatrix.bin", "exprMatrix.json", "meta.tsv"]
-    if all(os.path.isfile(os.path.join(d, f)) for f in need):
-        return d
-    return None
+    """Return the cbBuild output dir for a dataset if it has the files we can
+    read (dataset.json, exprMatrix.bin, exprMatrix.json, meta.tsv), else None.
+    See dePlan.datasetDir."""
+    return dePlan.datasetDir(dataset, cbbuild_dir)
 
 
 def resolveDatasetDir(spec, cbbuild_dir, status=None):
     """Return a local directory holding the dataset's four cbBuild files.
 
-    Preferred path: the job carries spec['dataUrl'] (the absolute dataset URL the
-    browser loaded from), so we fetch the served files over HTTP into the /hive
-    cache and return that dir -- this is what lets the worker run on a compute
-    host with no view of the web docroot. Fallback: no dataUrl, so read a local
-    docroot (DE_CBBUILD_DIR), for a worker co-located with the web host."""
+    With DE_READ_LOCAL set, always the local docroot (DE_CBBUILD_DIR). Otherwise,
+    if the job carries spec['dataUrl'] (the absolute dataset URL the browser
+    loaded from), fetch the served files over HTTP into the cache and return
+    that dir -- this is what lets the worker run on a compute host with no view
+    of the web docroot. Fallback: no dataUrl, so read the local docroot."""
+    if DE_READ_LOCAL:
+        cbdir = datasetCbBuildDir(spec["dataset"], cbbuild_dir)
+        if not cbdir:
+            # the message reaches the browser, so it names no server paths
+            raise ValueError("dataset %r is not on this server" % spec["dataset"])
+        return cbdir
     dataUrl = spec.get("dataUrl")
     if dataUrl:
         import deCache
@@ -186,6 +207,28 @@ def resolvePopulation(obs, sel, label):
     return mask
 
 
+def _writeResult(outdir, spec, genes, method, requested, source, n1, n2, t1, t2, stamp):
+    result = {
+        "resultVersion": dePlan.RESULT_VERSION,   # the code that made it
+        "dataStamp": stamp,         # the dataset files it was made from
+        "dataset": spec["dataset"],
+        "method": method,           # the test that ran: wilcoxon | ttest
+        "requested": requested,     # what was asked for: auto | wilcoxon | ttest
+        "source": source,           # totals (precomputed group sums) | matrix
+        "n_pop1": int(n1),          # cells selected
+        "n_pop2": int(n2),
+        "n_tested1": int(t1),       # cells actually tested (after any thinning)
+        "n_tested2": int(t2),
+        "subsampled": bool(n1 > t1 or n2 > t2),
+        "filters": wilcoxon_np.resolve_filters(spec.get("parameters")),
+        "genes": genes,
+    }
+    tmp = os.path.join(outdir, "result.json.tmp")
+    with open(tmp, "w") as fh:
+        json.dump(result, fh)
+    os.replace(tmp, os.path.join(outdir, "result.json"))
+
+
 def writeStatus(outdir, **kw):
     tmp = os.path.join(outdir, "status.json.tmp")
     with open(tmp, "w") as fh:
@@ -236,9 +279,9 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
 
     try:
         status("running", "Loading dataset", 1)
-        method = spec.get("method", "wilcoxon")
-        if method not in METHODS:
-            raise ValueError("unknown method %r" % method)
+        requested = spec.get("method", "wilcoxon")
+        if requested not in REQUESTABLE:
+            raise ValueError("unknown method %r" % requested)
 
         # Read the uniform cbBuild binary matrix — the same files (and numbers)
         # the frontend serves, so DE runs on any dataset a user can open. Fetch
@@ -247,6 +290,26 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
         cbdir = resolveDatasetDir(
             spec, cbbuild_dir,
             status=lambda msg: status("running", msg, 1))
+
+        # Precomputed totals: a t-test without reading meta.tsv or the matrix
+        stamp = dePlan.dataStamp(cbdir)       # recorded with the result, for reuse
+        if requested in ("auto", "ttest"):
+            totals = deTotals.Totals.load(cbdir)
+            if totals is not None and dePlan.usesTotals(spec, totals.index):
+                plan = dePlan.totalsPlan(spec, totals.index)
+                status("running", "Testing genes (precomputed group totals)", 4)
+                statsA, statsB = _runFromTotals(spec, totals, plan)
+                import cbExprReader as cer
+                r = cer.CbExprReader(cbdir)
+                var_names = list(r.geneSyms)
+                r.close()
+                genes = ttest.welch(statsA, statsB, var_names, spec.get("parameters"))
+                _writeResult(outdir, spec, genes, method="ttest", requested=requested,
+                             source="totals", n1=statsA[0], n2=statsB[0],
+                             t1=statsA[0], t2=statsB[0], stamp=stamp)
+                status("done")
+                return 0
+        method = "wilcoxon" if requested == "auto" else requested
 
         import cbExprReader as cer
         reader = cer.CbExprReader(cbdir)
@@ -284,23 +347,10 @@ def runJob(spec, outdir, cbbuild_dir=CBBUILD_DIR,
         genes = METHODS[method](X, m1, m2, var_names, spec.get("parameters"),
                                 progress=onGeneProgress)
         n1, n2 = full1, full2
-        subsampled = (full1 > int(m1.sum())) or (full2 > int(m2.sum()))
 
-        result = {
-            "dataset": spec["dataset"],
-            "method": method,
-            "n_pop1": n1,             # cells selected
-            "n_pop2": n2,
-            "n_tested1": int(m1.sum()),   # cells actually tested (after any thinning)
-            "n_tested2": int(m2.sum()),
-            "subsampled": bool(subsampled),
-            "filters": wilcoxon_np.resolve_filters(spec.get("parameters")),
-            "genes": genes,
-        }
-        tmp = os.path.join(outdir, "result.json.tmp")
-        with open(tmp, "w") as fh:
-            json.dump(result, fh)
-        os.replace(tmp, os.path.join(outdir, "result.json"))
+        _writeResult(outdir, spec, genes, method=method, requested=requested,
+                     source="matrix", n1=n1, n2=n2,
+                     t1=int(m1.sum()), t2=int(m2.sum()), stamp=stamp)
 
         status("done")
         return 0

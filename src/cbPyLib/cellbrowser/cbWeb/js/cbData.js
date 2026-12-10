@@ -13,6 +13,170 @@ var cbUtil = (function () {
     // the byte range warning message will be shown only once, so we need a global flag
     my.byteRangeWarningShown = false;
 
+    // ---- checking every reply from the web server ----
+    // All requests for data go through one of: jQuery.ajax (checked once for all calls by my.installAjaxCheck),
+    // my.loadFile, my.loadTsvUrl or my.fetch. Each of them calls my.checkReply. A wifi login page, a captcha or a
+    // proxy block page sends back HTML instead of the data. Without this check the HTML is parsed as JSON, TSV or
+    // binary numbers, and the page hangs or shows wrong plots without an error. With it, the user sees a hard
+    // error and all further requests are stopped.
+
+    my.badReplyStopped = false;  // true after a bad reply: no more requests are sent
+
+    var cCaptchaRe = /captcha|challenge-platform|cf-chl|turnstile|are you a robot|verify (that )?you are (a )?human|unusual traffic/i;
+
+    function textHead(body) {
+        /* the first 2000 characters of a reply, as text. body: string, ArrayBuffer, typed array, object or null */
+        if (body===null || body===undefined)
+            return "";
+        if (typeof body==="string")
+            return body.slice(0, 2000);
+        let bytes = null;
+        if (body instanceof ArrayBuffer)
+            bytes = new Uint8Array(body, 0, Math.min(2000, body.byteLength));
+        else if (ArrayBuffer.isView(body))
+            bytes = new Uint8Array(body.buffer, body.byteOffset, Math.min(2000, body.byteLength));
+        if (bytes===null)
+            return ""; // already parsed JSON: it was not HTML
+        let s = "";
+        for (let i=0; i < bytes.length; i++)
+            s += String.fromCharCode(bytes[i]);
+        return s;
+    }
+
+    function urlHost(url) {
+        try { return new URL(url, window.location.href).host; } catch (e) { return null; }
+    }
+
+    my.badReplyReason = function(url, status, finalUrl, body) {
+        /* return why a reply is not the data we asked for, or null if it looks fine.
+         * url: what was requested, status: HTTP status, finalUrl: the URL after redirects (or null),
+         * body: the reply or its start (string or ArrayBuffer) */
+        if (status===511)
+            return "the network requires you to sign in first (HTTP 511)";
+        if (status===429)
+            return "the server received too many requests from this network (HTTP 429)";
+        let path = String(url).split(/[?#]/)[0].toLowerCase();
+        if (/\.html?$/.test(path))
+            return null; // a web page was requested
+        if (finalUrl) {
+            // our own files must not come from another server. Other servers (e.g. track hubs) may redirect.
+            let reqHost = urlHost(url), gotHost = urlHost(finalUrl);
+            if (reqHost && gotHost && reqHost===window.location.host && reqHost!==gotHost)
+                return "the request was redirected to another server, "+gotHost;
+        }
+        let head = textHead(body).replace(/^﻿/, "").trimStart();
+        if (head.charAt(0)!=="<")
+            return null;
+        let isHtml = /^<(!doctype html|html|head|body|meta|title|script|!--)/i.test(head);
+        if (!isHtml)
+            return null;
+        let ok = (status>=200 && status<300) || status===304;
+        if (ok)
+            return "the server sent a web page instead of the data";
+        // error pages of the web server itself (e.g. 404 Not Found) are normal, only captchas are not
+        if (cCaptchaRe.test(head))
+            return "the server sent a check that you are a human (captcha) instead of the data";
+        return null;
+    };
+
+    my.showBadReply = function(url, reason) {
+        /* a hard error over the whole page, without a close button. Stops all further requests. */
+        let first = !my.badReplyStopped;
+        my.badReplyStopped = true;
+        // the error handlers of the requests would show more alerts behind this one, about files that "do not exist"
+        window.alert = function(msg) { console.log("alert suppressed after a bad reply: "+msg); };
+        console.error("Bad reply for "+url+": "+reason);
+        if (!first || typeof document==="undefined" || !document.body)
+            return;
+        let host = urlHost(url) || window.location.host;
+        let origin = window.location.protocol+"//"+host+"/";
+        let esc = function(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;"); };
+        let div = document.createElement("div");
+        div.id = "tpBadReply";
+        div.setAttribute("style", "position:fixed; inset:0; z-index:2147483647; background:rgba(0,0,0,0.55); "+
+            "display:flex; align-items:center; justify-content:center; font-family:sans-serif");
+        div.innerHTML = "<div style='background:#fff; color:#222; max-width:620px; margin:16px; padding:20px 24px; "+
+            "border-radius:6px; border-top:6px solid #c00; font-size:14px; line-height:1.45'>"+
+            "<div style='font-size:18px; font-weight:bold; margin-bottom:8px'>The data could not be loaded</div>"+
+            "<p>The Cell Browser asked for a data file, but "+esc(reason)+". Usually this is one of these:</p>"+
+            "<ul style='margin:6px 0 10px 0'><li>a Wi-Fi network (hotel, airport, conference) that wants you to log in or accept its terms</li>"+
+            "<li>a check that you are a human (captcha)</li>"+
+            "<li>a proxy or firewall of your institution that blocks the download</li></ul>"+
+            "<p>Open <a href='"+esc(origin)+"' target='_blank' rel='noopener'>"+esc(origin)+"</a> in a new tab, "+
+            "log in or complete the check there, then reload this page. "+
+            "If this keeps happening, please send the details below to cells@ucsc.edu.</p>"+
+            "<p style='font-size:12px; color:#666; word-break:break-all'>File: "+esc(url)+"</p>"+
+            "<button id='tpBadReplyReload' style='font-size:14px; padding:4px 14px'>Reload page</button></div>";
+        document.body.appendChild(div);
+        document.getElementById("tpBadReplyReload").addEventListener("click", function() { window.location.reload(); });
+    };
+
+    my.checkReply = function(url, status, finalUrl, body) {
+        /* true if the reply is fine. If not, show the hard error and return false */
+        let reason = my.badReplyReason(url, status, finalUrl, body);
+        if (reason===null)
+            return true;
+        my.showBadReply(url, reason);
+        return false;
+    };
+
+    my.checkXhr = function(xhr, url) {
+        /* check a finished XMLHttpRequest, see checkReply */
+        let body = null;
+        try {
+            body = (xhr.responseType==="" || xhr.responseType==="text") ? xhr.responseText : xhr.response;
+        } catch (e) { /* no body */ }
+        return my.checkReply(url, xhr.status, xhr.responseURL || null, body);
+    };
+
+    my.fetch = function(url, opts) {
+        /* window.fetch, with the reply checked. A bad reply shows the hard error and rejects the promise. */
+        if (my.badReplyStopped)
+            return Promise.reject(new Error("stopped after an earlier bad reply from the server"));
+        return window.fetch(url, opts).then(function(resp) {
+            if (resp.type==="opaque" || resp.type==="opaqueredirect")
+                return resp; // no-cors: nothing can be checked
+            return resp.clone().arrayBuffer().then(function(buf) {
+                if (!my.checkReply(url, resp.status, resp.url || null, buf))
+                    throw new Error("bad reply from the server for "+url);
+                return resp;
+            });
+        });
+    };
+
+    my.installAjaxCheck = function() {
+        /* check every jQuery.ajax reply. jQuery is the central function for those calls, so this covers all of them,
+         * also $.getJSON and $.get. Successful replies go through dataFilter, failed ones through ajaxError. */
+        if (my.ajaxCheckInstalled || typeof jQuery==="undefined")
+            return;
+        my.ajaxCheckInstalled = true;
+        jQuery.ajaxPrefilter(function(options, origOptions, jqXHR) {
+            if (my.badReplyStopped) {
+                jqXHR.abort();
+                return;
+            }
+            // keep the XHR, to see where redirects went
+            let makeXhr = options.xhr;
+            options.xhr = function() {
+                let x = makeXhr.call(this);
+                options._cbXhr = x;
+                return x;
+            };
+            let origFilter = options.dataFilter;
+            options.dataFilter = function(data, type) {
+                let x = options._cbXhr;
+                if (!my.checkReply(options.url, x ? x.status : 200, x ? x.responseURL : null, data))
+                    throw new Error("bad reply from the server for "+options.url); // stops the success callbacks
+                return origFilter ? origFilter.call(this, data, type) : data;
+            };
+            // added here, before the caller's own error handlers, so they see badReplyStopped
+            jqXHR.fail(function() {
+                if (jqXHR.status!==0) // 0: network error or abort, the caller handles it
+                    my.checkReply(options.url, jqXHR.status, null, jqXHR.responseText || "");
+            });
+        });
+    };
+
     my.absPath = function absPaths(base, rel) {
         /* https://www.geeksforgeeks.org/convert-relative-path-url-to-absolute-path-url-using-javascript/ */
         var st = base.split("/");
@@ -169,6 +333,8 @@ var cbUtil = (function () {
                 onSuccess(data);
             },
             error : function() {
+                if (my.badReplyStopped)
+                    return; // the hard error is already shown, do not continue with no data
                 if (!silent) {
                     if (url.search("dataset.json")>-1)
                         alert("Could not find a dataset at "+url+". If you are sure that the link is correct, please "+
@@ -193,6 +359,8 @@ var cbUtil = (function () {
          * optional: onError(message) is called if the file could not be loaded, e.g. when the
          * network connection dropped. Without it, an alert is shown.
          * */
+        if (my.badReplyStopped)
+            return;
         var oReq = new XMLHttpRequest();
         oReq.open("GET", url, true);
 
@@ -228,26 +396,71 @@ var cbUtil = (function () {
         oReq.send(null);
     };
 
+    my.parseTsvBuffer = function(buf, onDone, onError, papaOpts) {
+        /* parse a tab-separated file from an ArrayBuffer, gzipped or not, with Papa. onDone(results), results.data
+         * is an array of rows. A .gz can arrive already uncompressed, so look at the bytes, not the file name. */
+        let bytes = new Uint8Array(buf);
+        try {
+            if (bytes.length > 1 && bytes[0]===0x1f && bytes[1]===0x8b)
+                bytes = pako.ungzip(bytes);
+        } catch (e) {
+            if (onError) onError("could not uncompress: "+e);
+            return;
+        }
+        let text = new TextDecoder("utf-8").decode(bytes);
+        let opts = {
+            delimiter: "\t",
+            complete: function(results) { onDone(results); },
+            error: function(err) { if (onError) onError(String(err)); }
+        };
+        for (let k in (papaOpts || {}))
+            opts[k] = papaOpts[k];
+        Papa.parse(text, opts);
+    };
+
+    my.loadTsvUrl = function(fullUrl, onDone, onError, papaOpts) {
+        /* load a .tsv or .tsv.gz file and parse it. onDone(results), onError(message, httpStatus). */
+        if (my.badReplyStopped)
+            return;
+        let req = new XMLHttpRequest();
+        req.addEventListener("load", function() {
+            if (!my.checkXhr(req, fullUrl))
+                return;
+            if (req.status===404 || req.status===0 || req.status>=400) {
+                if (onError) onError("HTTP status "+req.status, req.status);
+                return;
+            }
+            try {
+                my.parseTsvBuffer(req.response, onDone, function(msg) { if (onError) onError(msg, req.status); }, papaOpts);
+            } catch (e) {
+                if (onError) onError("could not parse: "+e, req.status);
+                else throw e;
+            }
+        });
+        req.addEventListener("error", function() { if (onError) onError("network error", 0); });
+        req.addEventListener("abort", function() { if (onError) onError("request aborted", 0); });
+        req.addEventListener("timeout", function() { if (onError) onError("timeout", 0); });
+        req.open('GET', fullUrl, true);
+        req.timeout = 120000;
+        req.responseType = "arraybuffer";
+        req.send();
+    };
+
     my.loadTsvFile = function(url, onDone, addInfo) {
     /* load a tsv file relative to baseUrl and call a function when done */
-        Papa.parse(url, {
-                delimiter : "\t",
-                skipEmptyLines : true,
-                fastMode : true,
-                download: true,
-                complete: function(results, localFile) {
-                            onDone(results, localFile, addInfo);
-                        },
-                error: function(err, file) {
-                            if (addInfo!==undefined)
-                                alert("could not load "+url);
-                        }
-                });
+        my.loadTsvUrl(url, function(results) {
+            onDone(results, url, addInfo);
+        }, function(msg) {
+            if (addInfo!==undefined)
+                alert("could not load "+url+": "+msg);
+        }, {skipEmptyLines: true, fastMode: true});
     };
 
     my.onDoneBinaryData = function(oEvent) {
         /* called when binary file has been loaded. */
         var url = this._url;
+        if (!my.checkXhr(this, url))
+            return;
         // 200 = OK, 206 = Partial Content OK
         if (this.status !== 200 && this.status !== 206) {
             if (this._onError)
@@ -1060,6 +1273,24 @@ function CbDbFile(url) {
         return cbUtil.rangesToChunks(ranges);
     }
 
+    function exprRecordToArr(buf, start, ArrType, sampleCount) {
+        /* return the expression values of a matrix record (buf from start on) as an ArrType array.
+         * Values use 4 bytes, but matrices of integers that were built with a Python without numpy
+         * before 2026-12 use 8 bytes per value (array.array "L"), while dataset.json says Uint32.
+         * Reading them as 4-byte values gave every odd cell 0 and the wrong cells the values.
+         * The values are small, so keep the low 4 bytes of each 8-byte value. */
+        var byteCount = buf.length - start;
+        if (byteCount === 8*sampleCount && ArrType === Uint32Array) {
+            var arr64 = new Uint32Array(buf.slice(start, start+8*sampleCount).buffer);
+            var exprArr = new Uint32Array(sampleCount);
+            for (var i = 0; i < sampleCount; i++)
+                exprArr[i] = arr64[2*i]; // little-endian: the low word comes first
+            return exprArr;
+        }
+        var arrData = buf.slice(start, start+(4*sampleCount));
+        return new ArrType(arrData.buffer);
+    }
+
     function gunzipAndConvert(comprData, ArrType, sampleCount) {
         /* gunzip and convert the array type, return object with arr and desc */
         var buf = pako.inflate(comprData);
@@ -1074,9 +1305,7 @@ function CbDbFile(url) {
         var arr = buf.slice(2, 2+descLen);
         var geneDesc = String.fromCharCode.apply(null, arr);
 
-        // arrays always use 4 bytes per value.
-        var arrData = buf.slice(2+descLen, 2+descLen+(4*sampleCount));
-        var exprArr = new ArrType(arrData.buffer);
+        var exprArr = exprRecordToArr(buf, 2+descLen, ArrType, sampleCount);
         return {"arr":exprArr, "desc":geneDesc};
     }
 
@@ -1273,9 +1502,8 @@ function CbDbFile(url) {
             if (matrixType===undefined)
                 alert("dataset JSON config file: missing matrixArrType attribute");
             var ArrType = cbUtil.makeType(matrixType);
-            // currently, all arrays use 4 bytes per value. Compression takes care of the size.
-            var arrData = buf.slice(2+descLen, 2+descLen+(4*sampleCount));
-            var exprArr = new ArrType(arrData.buffer);
+            // 4 bytes per value, except some old integer matrices, see exprRecordToArr()
+            var exprArr = exprRecordToArr(buf, 2+descLen, ArrType, sampleCount);
 
             onDone(exprArr, geneSym, geneDesc, otherInfo);
         }

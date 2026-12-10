@@ -59,6 +59,31 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         padding-bottom: 6px;
 }
 
+/* the "Annotate selected cells" dialog, see onSelectNameClick() */
+.tpAnnDlg { font-size: 14px; padding-top: 4px; }
+.tpAnnDlgCount { background: #f3f6fa; border: 1px solid #e1e8f0; border-radius: 4px; padding: 6px 10px; margin-bottom: 16px; color: #333; }
+.tpAnnDlgSection { margin-bottom: 18px; }
+.tpAnnDlg label.tpAnnDlgHead { display: block; font-weight: bold; font-size: 14px; margin: 0 0 2px 0; }
+.tpAnnDlgHelp { color: #666; font-size: 12px; line-height: 1.35; margin-bottom: 6px; }
+.tpAnnDlgInput { display: block; width: 100%; max-width: 360px; height: 30px; padding: 3px 8px; font-size: 14px; color: #333;
+    border: 1px solid #ccc; border-radius: 3px; box-sizing: border-box; background: white; }
+.tpAnnDlgInput:focus { border-color: #337ab7; outline: none; box-shadow: 0 0 0 2px rgba(51,122,183,0.15); }
+.tpAnnDlgSub { margin-top: 10px; padding-left: 12px; border-left: 2px solid #e1e8f0; }
+.tpAnnDlg label.tpAnnDlgSubLabel { display: block; font-size: 12px; font-weight: normal; color: #555; margin: 0 0 3px 0; }
+
+/* loading status of the gene expression plots, see exprStatusStart() */
+#tpExprViewPlot { position: relative; }
+#tpExprViewPlot.tpExprStale > :not(#tpExprStatus) { opacity: 0.3; pointer-events: none; transition: opacity 0.2s; }
+.tpExprStatus { width: 420px; padding: 10px 12px; margin: 8px 0 0 6px; font-size: 13px; color: #555; }
+.tpExprStatusOver { position: absolute; top: 0; left: 0; z-index: 5; background: rgba(255,255,255,0.92); border: 1px solid #e3e3e3; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+.tpExprStatusText { margin-bottom: 6px; white-space: nowrap; }
+#tpExprStatusMain { color: #333; }
+.tpExprStatusTrack { position: relative; height: 6px; border-radius: 3px; background: #e6e9ee; overflow: hidden; }
+.tpExprStatusFill { height: 100%; width: 0; border-radius: 3px; background: #337ab7; transition: width 0.3s ease-out; }
+/* before the first progress event: a soft highlight that moves across the track */
+.tpExprStatusIndet .tpExprStatusFill { width: 35% !important; background: linear-gradient(90deg, rgba(51,122,183,0), rgba(51,122,183,0.6), rgba(51,122,183,0)); animation: tpExprStatusSlide 1.2s ease-in-out infinite; transition: none; }
+@keyframes tpExprStatusSlide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+
 /* dot plot controls while a load is running, see exprSetBusy() */
 #tpExprViewHeader.tpExprBusy {
         opacity: 0.5;
@@ -143,7 +168,10 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
 /* sits immediately left of the "All" button on the split/subsplit rows, so the
  * button reads as a filter rather than an unlabelled dropdown */
 .tpExprFilterLabel { margin-bottom: 0; margin-left: 6px; }
-.tpExprFilterBtn { height: 25px; font-size: 13px; border: 1px solid #ccc; background: white; cursor: pointer; padding: 0 8px; border-radius: 3px; }
+/* all buttons in the gene expression plots window: same height, font, border and padding as the "All" filter button */
+.tpExprBtn { height: 25px; font-size: 14px; border: 1px solid #ccc; background: #f6f6f6; color: #333; cursor: pointer; padding: 0 10px; border-radius: 3px; white-space: nowrap; }
+.tpExprBtn:hover { background: #e9e9e9; border-color: #adadad; }
+.tpExprFilterBtn { height: 25px; font-size: 14px; border: 1px solid #ccc; background: white; cursor: pointer; padding: 0 8px; border-radius: 3px; }
 .tpExprFilterPanel { position: absolute; top: 27px; left: 0; background: white; border: 1px solid #ccc; border-radius: 3px; z-index: 10001; padding: 4px 8px; max-height: 220px; overflow-y: auto; min-width: 150px; box-shadow: 0 2px 6px rgba(0,0,0,0.15); }
 .tpExprFilterItem label { display: block; padding: 1px 0; cursor: pointer; white-space: nowrap; font-size: 13px; }
 .tpExprFilterAll { border-bottom: 1px solid #eee; margin-bottom: 4px; padding-bottom: 3px; font-size: 13px; }
@@ -484,6 +512,13 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         font-weight: bold;
 }
 
+/* long name of an abbreviated cell type, after the name, in the marker gene lists */
+.tpMarkerCtLabel {
+        color: #666;
+        font-size: 11px;
+        font-weight: normal;
+}
+
 #tpPeakListTitle { 
         padding-top: 8px;
         padding-bottom: 6px;
@@ -675,8 +710,11 @@ button { line-height: 12px }
 #tpToolBar { margin-left: 5px; margin-top: 1px; display: flex; align-items: center; z-index: 500; overflow: visible; }
 #tpToolBar button, #tpToolBar a.ui-button { margin-right: 0; vertical-align: middle; }
 #tpSelBar { position: fixed; display: flex; gap: 6px; padding: 5px 8px; background: rgba(255,255,255,0.92); border: 1px solid #ccc; border-radius: 6px; box-shadow: 0 2px 6px rgba(0,0,0,0.15); z-index: 600; }
-#tpClusterMarkersBtn { padding-left: 8px; padding-right: 22px; position: relative; }
-#tpClusterMarkersBtn::after { content: "\25BE"; position: absolute; right: 7px; top: 50%; transform: translateY(-50%); line-height: 1; }
+/* buttons keep their width and do not wrap their label, fitToolBar() moves the ones that do not fit into 'More' */
+#tpToolBar > * { flex-shrink: 0; }
+#tpToolBar button, #tpToolBar a.ui-button { white-space: nowrap; }
+#tpClusterMarkersBtn, #tpToolBarMore { padding-left: 8px; padding-right: 22px; position: relative; }
+#tpClusterMarkersBtn::after, #tpToolBarMore::after { content: "\25BE"; position: absolute; right: 7px; top: 50%; transform: translateY(-50%); line-height: 1; }
 
 #tpCanvas { }
 
@@ -1084,9 +1122,10 @@ th[role=columnheader]:not(.no-sort):hover:after {
 /* jQuery UI forces Verdana on .ui-widget content; keep the DE dialog on the
    default UI font (its title bar is part of the widget chrome) */
 .ui-dialog:has(#tpDeResults), .ui-dialog:has(#tpDeResults) .ui-dialog-title { font-family:Arial,Helvetica,sans-serif; }
-#tpDeResults .tpDeResHead { display:flex; align-items:baseline; gap:12px; padding:6px 2px 10px; border-bottom:1px solid var(--tpDeHair); }
+#tpDeResults .tpDeResHead { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 12px; padding:6px 2px 10px; border-bottom:1px solid var(--tpDeHair); }
 #tpDeResults .tpDeResTitle { font-size:14px; font-weight:600; letter-spacing:-0.01em; }
 #tpDeResults .tpDeResSub { font-size:13px; font-family:monospace; color:var(--tpDeMuted); }
+#tpDeResults .tpDeResNote { flex-basis:100%; font-size:12px; color:var(--tpDeMuted); }
 #tpDeResBody { display:flex; height:100%; }
 #tpDeResTableWrap { flex:1; display:flex; flex-direction:column; border-right:1px solid var(--tpDeHair); min-width:0; overflow-y:auto; }
 #tpDeResVolcano { width:360px; flex:none; padding:8px 12px 10px; overflow-y:auto; }

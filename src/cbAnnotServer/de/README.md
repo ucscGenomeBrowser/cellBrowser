@@ -1,15 +1,29 @@
 # Cell Browser differential-expression worker (#24912)
 
-The compute half of on-the-fly differential expression. Runs on **hgcompute-08**
-under the **otto** service account, driven by a filesystem job queue on `/hive`
-(hgwdev and hgcompute-08 share `/hive`; no parasol, no scheduler).
+The compute half of on-the-fly differential expression. Two programs, which
+share only the database:
+
+- the **web service** (cbAnnotServer, which also does sign-in) takes a comparison
+  from the browser, adds it to the `cbDeJobs` table, and answers status requests
+  from that table. It can run on any number of web machines.
+- the **worker** (`deWorker.py`) runs on the one machine that has the datasets.
+  It takes queued jobs from the table, oldest first, one at a time, and writes
+  progress and the result back into the job's row.
+
+For cells-test both run on **hgwdev** as **otto**, with hgcentraltest as the
+database, and the worker reads the datasets from the local docroot
+(`DE_READ_LOCAL=1`). On the RR the web service runs on every web node and the
+worker on hgw0, with hgcentral as the database. No parasol, no scheduler, no
+shared filesystem, and no connection between the web nodes and hgw0 other than
+the database.
 
 ## Pieces
 
-- `deWorker.py` — long-running daemon. Watches the job queue, atomically claims
-  pending jobs (`worker.lock`, restart-safe), and runs each in its own subprocess
-  so a crash/OOM can't take down the daemon. Handles per-job timeout and
-  retention cleanup.
+- `de_submit.py` — the web side: the `/api/de` submit, status and cancel
+  endpoints, which add and read `cbDeJobs` rows (see "Web side" below).
+- `deWorker.py` — the worker daemon. Takes queued jobs from `cbDeJobs` and runs
+  each in its own subprocess so a crash or out-of-memory can't take down the
+  daemon. Handles cancel, the per-job timeout, and retention cleanup.
 - `runDeJob.py` — runs one job: reads `spec.json`, reads the dataset's expression
   from the cbBuild output (via `cbExprReader`), resolves the two populations to
   cell masks, dispatches to the method, writes `result.json` + `status.json`
@@ -36,10 +50,65 @@ under the **otto** service account, driven by a filesystem job queue on `/hive`
   those stay client-side significance thresholds. The result carries a `filters`
   summary so the downloaded CSV is self-documenting.
 
+- `ttest.py`: Welch's t-test (scanpy's `method="t-test"`) from per-group counts,
+  sums and sums of squares. Those come either from the matrix (any two groups of
+  cells) or from the precomputed totals below. Same gene filters, fold change,
+  means and detection rates as the Wilcoxon kernel. There is no AUC, since that
+  needs every cell's rank.
+- `deTotals.py`: builds and reads the precomputed per-group totals (see below).
+
+## Precomputed group totals (fast t-test)
+
+Most comparisons are one metadata value against another, or against all other
+cells. For those, a t-test only needs each group's per-gene cell count, sum and
+sum of squares, and those can be added up once per dataset:
+
+    deenv/bin/python deTotals.py /usr/local/apache/htdocs-cells-beta/<dataset>
+
+writes `deTotals.bin` and `deTotals.json` next to `exprMatrix.bin`. It covers
+every `enum` field in dataset.json with 2 to 1000 values (`--max-values`), and
+splits the genes over 16 processes (`--procs`). Integer matrices are
+normalize_total + log1p'd first, as the worker does. whole-brain-perturb (6.3M
+cells, 19k genes, 11 fields) takes about 8 minutes and 140 MB. It skips a
+dataset whose totals are up to date; `--force` rebuilds. To build every dataset
+big enough for "auto" to use them (1,000,000 cells, `--min-cells`), biggest
+first, carrying on past a dataset that fails:
+
+    deenv/bin/python deTotals.py --root /usr/local/apache/htdocs-cells-beta --list
+    deenv/bin/python deTotals.py --root /usr/local/apache/htdocs-cells-beta
+
+On 2026-11-24 that was 46 datasets, 115M cells in all.
+
+`deTotals.json` records the size and mtime of `exprMatrix.bin`,
+`exprMatrix.json` and `meta.tsv`. The worker ignores totals that don't match the
+dataset's current files, so a rebuilt dataset falls back to the matrix until its
+totals are made again.
+
+The test a job runs depends on the method it asks for:
+
+| method | runs |
+|---|---|
+| `auto` (the browser's default) | t-test from the totals if they exist, the comparison qualifies, and the dataset has at least `DE_TOTALS_MIN_CELLS` cells (1,000,000); otherwise Wilcoxon |
+| `ttest` | t-test from the totals if the comparison qualifies, otherwise from the matrix |
+| `wilcoxon` | Wilcoxon, always from the matrix |
+
+A comparison qualifies when both groups are values of the same field, neither
+has a cross-field filter, no value is in both groups, and every value is in the
+totals. Hand-picked cells and custom annotations always use the matrix. A
+t-test from the totals uses all the cells in each group, not a subsample, and
+whole-brain-perturb's two largest clusters take under a second instead of 1.5
+minutes. The result says which test ran (`method`), what was asked for
+(`requested`) and where the numbers came from (`source`: `totals` or `matrix`),
+and the browser tells the user when it switched to the t-test on its own.
+
 ## Where the expression comes from
 
 `runDeJob.py` reads the **cbBuild web output** — the same files the frontend
-serves, so DE runs on any dataset a user can open, with no source `.h5ad`. If
+serves, so DE runs on any dataset a user can open, with no source `.h5ad`. Where
+the worker runs on a web host with the datasets in its docroot (hgw0, hgwdev),
+set `DE_READ_LOCAL=1` and every job reads `DE_CBBUILD_DIR/<dataset>/` directly,
+ignoring the job's `dataUrl`: no downloads, no cache. Without it, a job's
+`dataUrl` is fetched over HTTP into a cache (hgcompute-08, which has no docroot). If
 `DE_CBBUILD_DIR/<dataset>/` has `dataset.json` + `exprMatrix.bin` +
 `exprMatrix.json` + `meta.tsv`, `cbExprReader` decodes it; a dataset missing those
 is a clear job error. `DE_CBBUILD_DIR` defaults to `/usr/local/apache/htdocs-cells`.
@@ -65,54 +134,126 @@ A few old datasets on disk are mis-built (their `exprMatrix.bin` is 8-byte but
 `matrixArrType` says `Uint32`); the reader raises a clear error rather than
 returning garbage — the browser misrenders those datasets too.
 
-## Job queue protocol
+## Job queue
 
-Each job is a directory `DE_JOBS_DIR/<jobId>/`:
+One row per comparison in `cbDeJobs` (`models.DeJob`, `deploy/schema-mysql.sql`):
 
-| file | written by | meaning |
+| state | set by | meaning |
 |---|---|---|
-| `spec.json` | the enqueuer (CB backend) | the request (dataset, pop1, pop2, method, parameters) |
-| `worker.lock` | the worker | claim marker (PID) |
-| `cancel.flag` | the API (`DELETE /api/de?jobId=`) | cancel request; the worker kills a running job or skips an unstarted one |
-| `status.json` | the worker/kernel | `{state: running\|done\|failed\|canceled, stage, elapsed, error}` |
-| `result.json` | the kernel | `{genes: [...], n_pop1, n_pop2, filters}` on success |
+| `queued` | web service (POST) | waiting; the status reply says how many jobs are ahead |
+| `running` | worker | taken by a conditional UPDATE (queued -> running), so it can't be taken twice |
+| `done` | worker | `result` holds the gzipped result JSON (~6 MB of JSON is ~1.4 MB stored) |
+| `failed` | worker | `error` says why, in words the browser can show |
+| `canceled` | web service or worker | DELETE cancels a queued job directly, or sets `cancel_requested` on a running one, which the worker then kills |
 
-A job runs in its own process session, so on cancel or timeout the worker kills it
-and any children (`DE_CANCEL_POLL` sets how often a running job is checked for a
-cancel request). BLAS/OpenMP threads are capped per job by `DE_CPU_LIMIT`
-(default 20) so one job can't saturate the host.
+While a job runs, the worker copies its stage and progress into the row once a
+second, and checks `cancel_requested`. The job itself runs in a scratch dir,
+`DE_JOBS_DIR/<jobId>/` (spec.json in, status.json and result.json out), in its
+own process session, so on cancel or timeout the worker kills it and any
+children. The scratch dir is removed when the row is updated. BLAS/OpenMP
+threads are capped per job by `DE_CPU_LIMIT` (default 20).
+
+Where a big job's time goes: each gene in exprMatrix.bin is one compressed
+record holding every cell of the dataset, so the reader has to inflate every
+cell of every gene even when the two groups are small. It inflates up to 16
+genes at once (`DE_READ_THREADS`, else `DE_CPU_LIMIT`), with ISA-L's zlib
+decoder (python package `isal`) when it is installed, which is about twice as
+fast as zlib. The Wilcoxon step ranks only each gene's nonzero values (the zeros
+are one tie block) and, from 20,000 cells, runs up to 16 genes at once
+(`DE_STAT_THREADS`, else `DE_CPU_LIMIT`). Both give the same numbers as the
+single-threaded zlib code.
+
+Housekeeping, all done by the worker:
+
+- at startup, jobs left `running` by a worker on this host whose process is
+  gone are marked failed ("the server restarted"), so the browser stops
+  waiting. A job of another worker on the same host that is still running is
+  left alone, and so is its scratch dir;
+- queued jobs older than `DE_QUEUE_STALE_SEC` (3600, the browser's own limit)
+  are marked failed instead of run, since nobody is waiting for them;
+- finished jobs older than `DE_RETENTION_DAYS` (7) are deleted.
+
+If the database is unreachable the worker logs it and keeps retrying; a running
+job carries on and its result is written once the database is back.
+
+### Lanes
+
+The web service puts each job in a lane (`dePlan.lane`):
+
+- `fast`: answered from the precomputed totals, or on a dataset of at most
+  `DE_FAST_MAX_CELLS` cells (200,000). These take seconds.
+- `slow`: everything else, and any job whose dataset this web node can't see.
+
+A worker takes the lanes in `DE_LANES` (default `fast,slow`), fast jobs first.
+Run two workers on the DE machine, one with `DE_LANES=fast`, so a quick
+comparison never waits behind a long one. They can share `DE_JOBS_DIR`. A queued
+fast job's status counts only the fast jobs ahead of it.
+
+### Result reuse
+
+When a comparison comes in, the web service looks for a finished job that asked
+exactly the same thing. It hands back a copy of that result, as a new row that
+is already `done`, only when all of these hold:
+
+- the worker spec is identical (`dePlan.specHash`: every group value in the same
+  order, every parameter, the dataUrl; only who asked and when are left out);
+- the dataset files are what that job read (`dePlan.dataStamp`: size and mtime
+  of exprMatrix.bin, exprMatrix.json, meta.tsv and deTotals.json). The worker
+  stores the stamp it read, the web service stamps its own copy under
+  `DE_DATA_DIR` (/usr/local/apache/htdocs-cells). A web node without the
+  dataset reuses nothing;
+- the result came from the current DE code (`dePlan.RESULT_VERSION`, which must
+  be bumped whenever a code change alters results);
+- the job finished within `DE_RETENTION_DAYS`.
+
+The copy gets its own job id and the new requester. Nothing of the earlier
+requester is copied, and reuse doesn't count toward the per-person limit.
+`DE_REUSE=0` turns it off.
 
 ## Job log
 
-The worker appends one TSV row per finished job to `DE_JOB_LOG` (default
-`deJobs.tsv` next to the queue) — for seeing who uses the feature and how it
-performs. Columns: `timestamp, jobId, requester, remote, dataset, field, groupA,
-groupB, method, n_pop1, n_pop2, n_genes, runtime_s, status`. The requester
-(logged-in email, else client IP) is captured by the submit API into the spec's
-`_meta` and read back here; `status` is `done`/`failed`/`canceled`/`timeout`.
-
-A job is *pending* when it has `spec.json`, no result, and is unclaimed (or the
-lock is stale). The enqueuer just drops a `spec.json`; the worker does the rest.
+One TSV row per finished comparison goes to `DE_JOB_LOG`, for seeing who uses
+the feature and how (`jobLog.py` documents every column). The worker writes a
+row for each job it runs, expires or finds left behind by a dead worker; the web
+service, when `DE_JOB_LOG` is set in its settings too, writes the rows no worker
+sees: reused results and jobs canceled before they started. On a machine running
+both they share the file, under a lock. Columns: `timestamp, jobId, requester,
+remote, dataset, field, groupA, groupB, requested, n_pop1, n_pop2, n_genes,
+runtime_s, status, test, source, lane, reused_from`. `requested` is the test
+asked for (often `auto`), `test` the one that ran, `source` `matrix` or `totals`.
+`status` is `done`, `failed`, `timeout`, `canceled`, `expired` (waited too long
+in the queue) or `interrupted` (its worker died). A file with older columns is
+renamed `deJobs-oldcolumns-<time>.tsv` by the first new write, not mixed in. The
+file is meant to be rotated with logrotate's `copytruncate`; the header comes
+back in each emptied file. The table rows are deleted after `DE_RETENTION_DAYS`;
+this file is the long-term record.
 
 `spec.json` shape and the population selector types (`field`/`cluster`,
 `cellIds`, `cellIdx`) are documented in `runDeJob.py`'s header.
 
 ## Running it
 
-Needs a Python with **numpy, scipy, and pandas** — that's it. The runtime path
+Needs a Python with **numpy, scipy and pandas** for the computation, and
+SQLAlchemy + PyMySQL to reach the job table (`requirements.txt` here). The runtime path
 (`runDeJob` → `cbExprReader.readExpr` → `wilcoxon_np`) imports neither scanpy nor
 anndata; normalization and the Wilcoxon test are done in numpy/scipy. (scanpy is
 only needed to run the `methods/wilcoxon.py` validation oracle.) For a one-off run:
 
 ```
-DE_WORKER_PYTHON=/path/to/env/bin/python \
-  python3 deWorker.py
+CBANNOT_DATABASE_URI='mysql+pymysql://USER:PW@HOST/hgcentraltest?charset=utf8mb4' \
+DE_READ_LOCAL=1 DE_WORKER_PYTHON=/path/to/env/bin/python \
+  /path/to/env/bin/python deWorker.py
 ```
 
-Config via env (all optional; see `deWorker.py` header for the full list):
-`DE_JOBS_DIR` (default `/hive/data/inside/cells/deJobs`), `DE_CBBUILD_DIR`,
-`DE_WORKER_PYTHON`, `DE_POLL_SEC`, `DE_JOB_TIMEOUT`, `DE_MAX_CELLS_PER_GROUP`,
-`DE_RETENTION_DAYS`.
+`CBANNOT_DATABASE_URI` is the same database the web service uses (an
+`sqlite:///` file works for local development). Instead of it, set
+`CBANNOT_HGCONF=/usr/local/apache/cgi-bin/hg.conf` to use the Genome Browser's
+`central.*` settings; the file is read again for each new connection, so a
+changed password needs no restart (`dbconn.py`). One of the two is required. Everything else is
+optional; see the `deWorker.py` header for the list: `DE_JOBS_DIR` (scratch,
+default `/cluster/home/otto/cellsServer/deJobs`), `DE_READ_LOCAL`,
+`DE_CBBUILD_DIR`, `DE_WORKER_PYTHON`, `DE_POLL_SEC`, `DE_JOB_TIMEOUT`,
+`DE_MAX_CELLS_PER_GROUP`, `DE_RETENTION_DAYS`.
 
 ## Durability (deploy)
 
@@ -120,7 +261,7 @@ Everything the worker needs to run unattended under otto is in `deploy/`:
 
 | file | role |
 |---|---|
-| `de.env.sample` | copy to a private `de.env`; queue dir, scanpy python, pidfile/heartbeat/log paths |
+| `de.env.sample` | copy to a private `de.env` (it holds the database password): database, python, docroot, pidfile/heartbeat/log paths |
 | `runDeWorker.sh` | sources `DE_ENV_FILE` and `exec`s `deWorker.py` (so the tracked PID is the daemon) |
 | `deWorkerWatchdog.sh` | cron keep-alive: restarts the worker if its PID is gone **or** its heartbeat is stale |
 | `restart-worker.sh` | stop the worker and respawn it (to pick up new code / de.env); run as its owner (otto) |
@@ -135,25 +276,20 @@ a *hung* worker, not just a dead one. A running job blocks the loop for up to
 **cron (otto crontab), the fallback where systemd can't be installed:**
 
 ```
-* * * * *  DE_ENV_FILE=/hive/data/inside/cells/cbAnnotServer/de.env  ~mspeir/cellBrowser/src/cbAnnotServer/de/deploy/deWorkerWatchdog.sh >> /hive/data/inside/cells/cbAnnotServer/logs/deWorker-watchdog.log 2>&1
-@reboot    DE_ENV_FILE=/hive/data/inside/cells/cbAnnotServer/de.env  ~mspeir/cellBrowser/src/cbAnnotServer/de/deploy/deWorkerWatchdog.sh >> /hive/data/inside/cells/cbAnnotServer/logs/deWorker-watchdog.log 2>&1
+* * * * *  DE_ENV_FILE=/cluster/home/otto/cellsServer/etc/de.env  /cluster/home/otto/cellsServer/cbAnnotServer/de/deploy/deWorkerWatchdog.sh >> /cluster/home/otto/cellsServer/logs/deWorker-watchdog.log 2>&1
+@reboot    DE_ENV_FILE=/cluster/home/otto/cellsServer/etc/de.env  /cluster/home/otto/cellsServer/cbAnnotServer/de/deploy/deWorkerWatchdog.sh >> /cluster/home/otto/cellsServer/logs/deWorker-watchdog.log 2>&1
 ```
 
 (mirrors the existing `cbAnnotServer` watchdog lines in `otto.crontab`.)
 
-**Relocating the scanpy env off a personal home** (otto must be able to read it):
+**The worker's python** is pinned in `requirements.txt` here. At UCSC,
+`make setup-annot` in `ucsc/` builds it as /cluster/home/otto/cellsServer/deenv
+from /usr/bin/python3.13 (the RHEL 9 python3.13 package), and `de.env` points
+`DE_WORKER_PYTHON` at it. Elsewhere:
 
 ```
-# one-time: pack the working dev env and unpack it under /hive
-conda install -n base -c conda-forge conda-pack        # if not present
-conda pack -n scanpyenv -o /tmp/scanpyenv.tar.gz
-mkdir -p /hive/data/inside/cells/cbAnnotServer/scanpyenv
-tar -xzf /tmp/scanpyenv.tar.gz -C /hive/data/inside/cells/cbAnnotServer/scanpyenv
-/hive/data/inside/cells/cbAnnotServer/scanpyenv/bin/conda-unpack   # fixes hardcoded paths
+python3 -m venv deenv && deenv/bin/pip install -r requirements.txt
 ```
-
-then set `DE_WORKER_PYTHON=/hive/data/inside/cells/cbAnnotServer/scanpyenv/bin/python`
-in `de.env`.
 
 ## Verified
 
@@ -161,32 +297,31 @@ in `de.env`.
 Wilcoxon DE on `adipose-tissue` (Diabetic vs NonDiabetic, 11,979 vs 14,371) in
 ~4 s, writing status=done + a ranked result.json (CST3, LUM, APOE, …).
 
-## Enqueuer
+## Web side
 
-`de_submit.py` is the Flask blueprint the frontend talks to (one URL: POST the
-builder spec, GET `?jobId=` for status/result). One codebase, two modes:
+`de_submit.py` is the Flask blueprint the frontend talks to, one URL: POST the
+builder spec, GET `?jobId=` for status and result, DELETE `?jobId=` to cancel.
+It translates the builder spec (groupA/groupB/field) into the worker spec,
+including one-vs-rest and the per-group metadata filter, and stores it in the
+job's row.
 
-- **direct** (`DE_QUEUE_DIR` set; instance has `/hive`): writes `spec.json` here,
-  reads status/result back. This is the dev-side service, run as otto.
-- **proxy** (`DE_RELAY_URL` set; production, no `/hive`): forwards to the direct
-  instance over HTTPS. Production has no `/hive` (Matt, 2026-08-12), so this tier
-  is required.
+Every submit is checked before it is queued:
 
-It translates the builder spec (groupA/groupB/field) into the worker `spec.json`
-shape, including one-vs-rest and the per-group metadata filter. Run the standalone
-dev server (direct mode) with `python de_submit.py` (needs Flask).
-
-Verified 2026-08-12: full loop on hgwdev — POST spec → direct Flask → queue →
-worker → poll done, real Wilcoxon on adipose-tissue (Diabetic vs rest, 11,979 vs
-14,371, 2006 genes).
+- **Dataset and dataUrl.** The dataset name must be a plain docroot-relative path
+  (no `..`, not absolute). The dataUrl must be http(s), on the default port, with
+  no user name, on a host matching `DE_DATA_HOSTS` (comma-separated wildcards;
+  default in `deCache.DEFAULT_DATA_HOSTS`: cells.ucsc.edu, cells-*.gi.ucsc.edu and
+  their project subdomains). With `DE_READ_LOCAL` the worker ignores dataUrl;
+  without it, it repeats the check in `deCache.ensureDataset` and refuses
+  redirects to hosts off the list.
+- **Queue limits**: `DE_MAX_JOBS_PER_REQUESTER` (2) queued+running jobs per
+  person, `DE_MAX_JOBS_TOTAL` (20) overall. Over either, the POST returns 429
+  with a message the UI shows. A person is the signed-in account, or the client
+  IP if anonymous: behind Apache, the *last* X-Forwarded-For entry. Unfinished
+  jobs older than `DE_QUEUE_STALE_SEC` (3600) stop counting, so a dead job can't
+  jam the queue.
 
 ## Still to wire
 
-- Install the durability setup on the `/hive` host: relocate the scanpy env
-  (above), write `de.env`, add the cron watchdog lines (or the systemd unit).
-- Production cbAnnotServer registers the blueprint in proxy mode (`DE_RELAY_URL`)
-  and sets `deUrl` in cb.conf; the dev-side `de_submit.py` runs in direct mode.
-- `de_jobs` table + account tie-in on the production (proxy) tier (per plan).
-- Auth on the proxy→direct call (`X-DE-Key` shared secret is stubbed in).
 - Statistics: pseudoreplication caveat in the UI; Memento / pseudobulk as the
-  Phase-2 sounder method. Other scanpy tests (t-test, logreg) are easy adds.
+  Phase-2 sounder method. Other tests (t-test, logreg) are easy adds.

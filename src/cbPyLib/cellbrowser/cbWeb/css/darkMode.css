@@ -1420,6 +1420,33 @@ button.list-group-item:hover {
   background-color: black;
 }
 
+/* the "Annotate selected cells" dialog */
+.tpAnnDlgCount { background: #1b1f24; border-color: #33393f; color: #ddd; }
+.tpAnnDlgHelp, .tpAnnDlg label.tpAnnDlgSubLabel { color: #aaa; }
+.tpAnnDlgInput { background: #111; color: #ddd; border-color: #444; }
+.tpAnnDlgSub { border-left-color: #33393f; }
+
+/* gene expression plots: buttons and the loading status, see tpExprBtn and exprStatusStart() */
+.tpExprBtn, .tpExprFilterBtn {
+  background: #1b1b1b;
+  border-color: #3a3a3a;
+  color: #ccc;
+}
+.tpExprBtn:hover {
+  background: #2a2a2a;
+  border-color: #555;
+}
+.tpExprStatus { color: #aaa; }
+#tpExprStatusMain { color: #ddd; }
+.tpExprStatusOver {
+  background: rgba(17,17,17,0.94);
+  border-color: #3a3a3a;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+}
+.tpExprStatusTrack { background: #2e2e2e; }
+.tpExprStatusFill { background: #5b9bd5; }
+.tpExprStatusIndet .tpExprStatusFill { background: linear-gradient(90deg, rgba(91,155,213,0), rgba(91,155,213,0.7), rgba(91,155,213,0)); }
+
 #tpLegendBar { 
   border-left: 1px solid #282828; 
 }
