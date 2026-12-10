@@ -530,9 +530,12 @@
   ],
   "_collection_ignore_hub_stanzas_doc": "Collections whose source hub stanzas are unusable, so every track in them is built as if the collection had no curated hub at all: the Cell type comes from the manifest original_track_name (the source FILENAME) and the stanza is generated (bigWigInfo data range + autoScale on) instead of copied. Normally the wrangler-written stanza is better and is preferred everywhere -- corpus-wide its shortLabel classifies 1245 tracks the filename cannot. These two are the exception, and they fail in TWO independent ways. (1) Labels: SEA-AD files are 'ADNC0L2-3IT.bw' but its hub stanzas are named 'L2/3IT_ADNC:0' -- the ADNC neuropathology token moves from the front to the back and the layer name loses its hyphen, so label_sub (^ADNC(\\d+)), celltype_leading_strip_regex (which strips a LEADING ADNC token) and the keys of sea-ad-celltype-crosswalk.tsv ('L2-3IT', 'L5-6NP', 'Lamp5-Lhx6', 'Sst-Chodl') all miss; 72 hg38 cortical-layer tracks and 89 mm10 allen-basal-ganglia tracks lose their broad cell class and their shared-palette colour. (2) Scaling: both hubs declare a bare 'type bigWig' with no data range, so 184 hg38 + 89 mm10 tracks lose the default viewLimits that bigWigInfo would supply. Ignoring the stanzas outright fixes both and reproduces the output that was visually QA'd on 2026-08-03. Add a collection here only when its hub stanzas are genuinely a different naming scheme from its curation -- the fix for a merely MISSING crosswalk row is to add the row.",
   "collection_cells_dataset": {
-    "sea-ad-brain-atac": "sea-ad+regions+mtg"
+    "sea-ad-brain-atac": "sea-ad+regions+mtg",
+    "catlas-mouse-brain": "catlas+mouse-brain",
+    "catlas-mouse-aging": "catlas+mouse-aging",
+    "catlas-paired-tag": "catlas+paired-tag"
   },
-  "_collection_cells_dataset_doc": "Override the Cell Browser dataset slug used for a collection's Dataset facet link (subtrackUrls turns it into https://cells.ucsc.edu/?ds=<slug>). Only needed where the collection name is not itself a served slug: sea-ad-brain-atac (MTG and PFC ATAC tracks) has no Cell Browser dataset of its own, so it links to the MTG snRNA-seq dataset of the sea-ad collection (sea-ad/regions/mtg; was sea-ad-mtg/cohort before the 2026-12 move into sea-ad). Verify a slug with curl -sI https://cells.ucsc.edu/<slug>/dataset.json (the ?ds= page always returns 200 -- it is the single-page-app shell -- so it cannot be used to test).",
+  "_collection_cells_dataset_doc": "Override the Cell Browser dataset slug used for a collection's Dataset facet link (subtrackUrls turns it into https://cells.ucsc.edu/?ds=<slug>). Only needed where the collection name is not itself a served slug: sea-ad-brain-atac (MTG and PFC ATAC tracks) has no Cell Browser dataset of its own, so it links to the MTG snRNA-seq dataset of the sea-ad collection (sea-ad/regions/mtg; was sea-ad-mtg/cohort before the 2026-12 move into sea-ad). The three catlas-* collections keep their old ids (track names depend on them) but their Cell Browser datasets moved into the catlas collection in 2026-12 (catlas-mouse-brain -> catlas/mouse-brain, etc.). Verify a slug with curl -sI https://cells.ucsc.edu/<slug>/dataset.json (the ?ds= page always returns 200 -- it is the single-page-app shell -- so it cannot be used to test).",
   "track_type_short": {
     "": "Signal & Peaks",
     "Histone": "Histone Marks",
@@ -699,7 +702,7 @@
       "assembly": "mm10",
       "roots": [
         {
-          "path": "catlas-decoder/catlas_mousebrain/bw",
+          "path": "catlas/mouse-brain/tracks/bw",
           "type": "bigWig"
         }
       ]
@@ -709,11 +712,11 @@
       "assembly": "mm10",
       "roots": [
         {
-          "path": "catlas-decoder/catlas_mouseaging/bigwig",
+          "path": "catlas/mouse-aging/tracks/bigwig",
           "type": "bigWig"
         },
         {
-          "path": "catlas-decoder/catlas_mouseaging/peaks",
+          "path": "catlas/mouse-aging/tracks/peaks",
           "type": "bigBed",
           "datatype": "cCRE"
         }
@@ -728,16 +731,16 @@
       ],
       "roots": [
         {
-          "path": "catlas-decoder/catlas_pairedTag/bw",
+          "path": "catlas/paired-tag/tracks/bw",
           "type": "bigWig"
         },
         {
-          "path": "catlas-decoder/catlas_pairedTag/peaks",
+          "path": "catlas/paired-tag/tracks/peaks",
           "type": "bigBed",
           "datatype": "cCRE"
         },
         {
-          "path": "catlas-decoder/catlas_pairedTag/conns-bb",
+          "path": "catlas/paired-tag/tracks/conns-bb",
           "type": "bigInteract"
         }
       ]
@@ -795,11 +798,11 @@
       ],
       "roots": [
         {
-          "path": "catlas-decoder/geo/flybrain_GSE163697/bigwigs",
+          "path": "catlas/fly-brain/tracks/geo-GSE163697/bigwigs",
           "type": "bigWig"
         },
         {
-          "path": "catlas-decoder/geo/flybrain_GSE163697/peaks",
+          "path": "catlas/fly-brain/tracks/geo-GSE163697/peaks",
           "type": "bigBed"
         }
       ]
@@ -809,12 +812,12 @@
       "assembly": "hg38",
       "roots": [
         {
-          "path": "catlas-decoder/_converted/hg38",
+          "path": "catlas/human-tissues/tracks/cCREs-bb",
           "type": "bigBed",
           "datatype": "cCRE"
         },
         {
-          "path": "catlas-decoder/humanenhancer-extras/ABC_bb",
+          "path": "catlas/human-tissues/tracks/ABC_bb",
           "type": "bigInteract"
         }
       ]

@@ -1360,6 +1360,12 @@ def tissue_of(collection):
         return _tissue_cache[collection]
     val = "unknown"
     root = os.path.join(bm.DATASETS, collection)
+    # A collection whose Cell Browser dataset moved (collection_cells_dataset, e.g.
+    # catlas-mouse-aging -> catlas+mouse-aging) keeps its id; read the moved dir's conf.
+    if not os.path.isdir(root) and collection in CELLS_DATASET:
+        moved = os.path.join(bm.DATASETS, CELLS_DATASET[collection].replace("+", "/"))
+        if os.path.isdir(moved):
+            root = moved
     confs = [os.path.join(root, "cellbrowser.conf")] + \
         sorted(_glob.glob(os.path.join(root, "*", "cellbrowser.conf")))
     for conf in confs:
@@ -2191,7 +2197,7 @@ def main():
         # Sidecar describing each top-level track, for build_hub's per-track description
         # pages. Written here because this is where the collection behind every child is
         # known; deriving it in build_hub from the served URLs got it wrong, since one
-        # source directory (catlas-decoder) holds several unrelated datasets.
+        # source directory (formerly catlas-decoder, now catlas/) holds several unrelated datasets.
         tracks_meta = []
         for b in blocks:
             first = b.split("\n", 1)[0]
