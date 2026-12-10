@@ -4924,6 +4924,9 @@ function MaxPlot(div, top, left, width, height, args) {
         plot2.plotPxLabels  = self.plotPxLabels;
         plot2.plotLabelBbox = self.plotLabelBbox;
         plot2.activeLabelField = self.activeLabelField;
+        // labels turned off by the layout (showLabels in coords): the new panel shows the same layout,
+        // so it starts the same way, and switching it to a layout with labels turns them back on
+        plot2.labelsHiddenByLayout = self.labelsHiddenByLayout;
 
         plot2.col = {};
         plot2.col.arr = self.col.arr;
