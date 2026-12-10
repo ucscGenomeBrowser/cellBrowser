@@ -1655,6 +1655,8 @@ var cellbrowser = function() {
                 topByName[ds.name] = ds;
             for (var doc of docs) {
                 var top = topByName[doc.parent || doc.name] || {};
+                if (Array.isArray(doc.shortLabel))  // shortLabel=['x'] in cellbrowser.conf
+                    doc.shortLabel = doc.shortLabel.join(" ");
                 // search.json can have some of these already (cbBuild adds "spatial" to assays), keep both
                 for (var facet of cSearchFacets)
                     doc[facet] = ((doc[facet] || "") + " " + (top[facet] || []).join(" ")).trim();
@@ -1700,6 +1702,7 @@ var cellbrowser = function() {
 
     function highlightTerms(html, terms) {
         /* wrap each term in <mark> tags, skipping matches inside HTML tag attributes */
+        html = String(html); // a shortLabel written as a list in cellbrowser.conf arrives as an array
         if (!terms || terms.length === 0) return html;
         var escaped = terms.map(function(t) {
             return t.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');

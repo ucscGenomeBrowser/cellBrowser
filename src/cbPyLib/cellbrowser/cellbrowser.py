@@ -470,6 +470,11 @@ def loadConfig(fname, ignoreName=False, reqTags=[], addTo=None, addName=False):
 
     conf["inDir"] = dirname(fname)
 
+    # shortLabel=['x'] (or a stray trailing comma, which makes a tuple) shows up as "['x']" in lists
+    if isinstance(conf.get("shortLabel"), (list, tuple)):
+        logging.warning("%s: shortLabel should be text, not a list: %s. Using the text." % (fname, repr(conf["shortLabel"])))
+        conf["shortLabel"] = " ".join(str(x) for x in conf["shortLabel"])
+
     if "name" in conf and ignoreName:
         logging.debug("%s: 'name' entry in cellbrowser.conf is ignored" % fname)
 
