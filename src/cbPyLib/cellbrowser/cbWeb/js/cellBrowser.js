@@ -3156,20 +3156,51 @@ var cellbrowser = function() {
         return metaInfo;
     }
 
+    function customFieldRecount(metaInfo) {
+        /* set the cell counts of a custom field from its values, and remove the values that no cell has
+         * any more, except "No annotation", which is always the first value */
+        let counts = metaInfo.valCounts.map(function() { return 0; });
+        let arr = metaInfo.arr;
+        for (let i=0; i<arr.length; i++)
+            counts[arr[i]]++;
+        let keep = counts.map(function(n, i) { return i===0 || n > 0; });
+        if (keep.indexOf(false)!==-1) {
+            let newIdx = [];
+            let k = 0;
+            for (let i=0; i<keep.length; i++)
+                newIdx.push(keep[i] ? k++ : -1);
+            for (let i=0; i<arr.length; i++)
+                arr[i] = newIdx[arr[i]];
+            let dropEmpty = function(list) { return list.filter(function(x, i) { return keep[i]; }); };
+            counts = dropEmpty(counts);
+            metaInfo.valCounts = dropEmpty(metaInfo.valCounts);
+            // the lists in .ui have one entry per value, too
+            for (let key of ["shortLabels", "longLabels", "colors"])
+                if (Array.isArray(metaInfo.ui[key]))
+                    metaInfo.ui[key] = dropEmpty(metaInfo.ui[key]);
+        }
+        for (let i=0; i<counts.length; i++)
+            metaInfo.valCounts[i][1] = counts[i];
+    }
+
     function addNewAnnotation(fieldLabel, newMetaValue, cellIds) {
         var metaInfo = findCustomFieldByLabel(fieldLabel);
         if (!metaInfo)
             metaInfo = addEmptyAnnotField(fieldLabel);
 
-        metaInfo.ui.shortLabels.push( newMetaValue );
-        let newValIdx = metaInfo.valCounts.length;
-        metaInfo.valCounts.push( [newMetaValue, cellIds.length]);
-        let noAnnotCount = metaInfo.valCounts[0][1];
-        metaInfo.valCounts[0][1] = noAnnotCount - cellIds.length;
+        // a value that the field already has gets the cells: it is not added a second time
+        let valIdx = metaInfo.valCounts.findIndex(function(vc) { return vc[0]===newMetaValue; });
+        if (valIdx===-1) {
+            valIdx = metaInfo.valCounts.length;
+            metaInfo.ui.shortLabels.push( newMetaValue );
+            metaInfo.valCounts.push( [newMetaValue, 0] );
+        }
 
         let arr = metaInfo.arr;
         for (let i=0; i<cellIds.length; i++)
-            arr[cellIds[i]] = newValIdx;
+            arr[cellIds[i]] = valIdx;
+        // the cells may have had another value before, so count all values again
+        customFieldRecount(metaInfo);
         db.metaHist[metaInfo.name] = makeFieldHistogram(metaInfo, cellIds, arr);
         updateMetaBarManyCells(cellIds);
         saveCustomFieldsToStorage();
