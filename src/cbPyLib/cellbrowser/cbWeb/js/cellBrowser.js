@@ -5649,6 +5649,10 @@ var cellbrowser = function() {
 
         function onMetaArrLoaded(metaArr, metaInfo) {
             gLegend = buildLegendForMeta(metaInfo);
+            // the dropdown shows the field the cells are colored by, also when the coloring was started
+            // elsewhere, e.g. by Rename or Annotate selected
+            if ($("#tpMetaCombo").length!==0)
+                setColorByDropdown(metaInfo.name);
             buildLegendBar();
             var renderColors = legendGetColors(gLegend.rows);
             renderer.setColors(renderColors);
@@ -16333,6 +16337,34 @@ var cellbrowser = function() {
         buildMetaPanel(htmls);
         $("#tpMetaPanel").html(htmls.join(""));
         connectMetaPanel();
+        rebuildMetaCombos();
+    }
+
+    function rebuildMetaCombos() {
+        /* The 'Color by' and 'Label by' dropdowns refer to fields by their position in the field list.
+         * Custom annotation fields are added at the top of that list, so after adding or removing one,
+         * the old dropdowns lack the new field and point at the wrong fields: rebuild them. */
+        if ($("#tpMetaComboBox").length===0 || $("#tpLabelComboBox").length===0)
+            return;
+        var colorField = (gLegend && gLegend.type==="meta" && gLegend.metaInfo) ?
+            gLegend.metaInfo.name : getActiveColorField();
+        var labelField = renderer.getLabelField();
+
+        var htmls = [];
+        buildMetaFieldCombo(htmls, "tpMetaComboBox", "tpMetaCombo", 0);
+        $("#tpMetaComboBox").replaceWith(htmls.join(""));
+        activateCombobox("tpMetaCombo", metaBarWidth-10);
+        $("#tpMetaCombo").change( onMetaComboChange );
+
+        htmls = [];
+        buildMetaFieldCombo(htmls, "tpLabelComboBox", "tpLabelCombo", 0, undefined, "doLabels");
+        $("#tpLabelComboBox").replaceWith(htmls.join(""));
+        activateCombobox("tpLabelCombo", metaBarWidth-10);
+        $("#tpLabelCombo").change( onLabelComboChange );
+
+        if (colorField && db.findMetaInfo(colorField))
+            setColorByDropdown(colorField);
+        setLabelDropdown((labelField && db.findMetaInfo(labelField)) ? labelField : null);
     }
 
     function connectMetaPanel() {
