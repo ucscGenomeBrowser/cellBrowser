@@ -3184,6 +3184,9 @@ var cellbrowser = function() {
     }
 
     function addNewAnnotation(fieldLabel, newMetaValue, cellIds) {
+        // typed by the user: shown as HTML in the legend and the annotation panel
+        fieldLabel = cleanCustomText(fieldLabel);
+        newMetaValue = cleanCustomText(newMetaValue);
         var metaInfo = findCustomFieldByLabel(fieldLabel);
         if (!metaInfo)
             metaInfo = addEmptyAnnotField(fieldLabel);
@@ -3880,7 +3883,7 @@ var cellbrowser = function() {
         var buttons = [
             {text: "Cancel", click: function() { $(this).dialog("close"); }},
             {text: "OK", click: function() {
-                var targetLabel = isCustom ? metaInfo.label : $('#tpRenameField').val().trim();
+                var targetLabel = isCustom ? metaInfo.label : cleanCustomText($('#tpRenameField').val().trim());
                 if (targetLabel==="") {
                     alert("Please enter a name for the new field.");
                     return;
@@ -3889,7 +3892,7 @@ var cellbrowser = function() {
                 var newNames = metaInfo.ui.shortLabels.slice();
                 var changed = false;
                 $('.tpRenameVal').each(function() {
-                    var val = this.value.trim();
+                    var val = cleanCustomText(this.value.trim());
                     if (val!=="") {
                         newNames[parseInt(this.getAttribute("data-int-key"))] = val;
                         changed = true;
@@ -3961,6 +3964,9 @@ var cellbrowser = function() {
     function buildAnnotMgrTable() {
         var fields = getCustomFields();
         var container = $('#tpAnnotMgrTable');
+        // the table is rebuilt after every change: fields that were open stay open
+        var openFields = container.find('.tpAnnotToggle.tpAnnotOpen').map(function() {
+            return $(this).closest('tr').attr('data-field-name'); }).get();
         container.empty();
         if (fields.length === 0) {
             container.html('<p style="color:#888;margin:8px 0">No custom annotation fields. Select cells and click <b>Annotate selected</b>, or use <b>Add annotation field</b> above.</p>');
@@ -3977,11 +3983,13 @@ var cellbrowser = function() {
             var activeVals = f.valCounts.filter(function(v) { return v[1] > 0 && v[0] !== "No annotation"; });
             var valCount = activeVals.length;
             // field header row
-            htmls.push('<tr class="tpAnnotFieldRow" data-field-name="'+f.name+'" style="border-top:1px solid #ddd">');
+            var isOpen = openFields.indexOf(f.name)!==-1;
+            htmls.push('<tr class="tpAnnotFieldRow" data-field-name="'+htmlEscape(f.name)+'" style="border-top:1px solid #ddd">');
             htmls.push('<td style="padding:6px 8px">');
-            htmls.push('<span class="tpAnnotToggle" style="cursor:pointer;margin-right:6px;display:inline-block;width:1em">&#9658;</span>');
-            htmls.push('<span class="tpAnnotFieldLabel">'+f.label+'</span>');
-            htmls.push('<input class="tpAnnotFieldInput tpDialogInput" style="display:none;width:160px" value="'+f.label+'">');
+            htmls.push('<span class="tpAnnotToggle'+(isOpen ? ' tpAnnotOpen' : '')+'" style="cursor:pointer;margin-right:6px;display:inline-block;width:1em">'+
+                (isOpen ? '&#9660;' : '&#9658;')+'</span>');
+            htmls.push('<span class="tpAnnotFieldLabel">'+htmlEscape(f.label)+'</span>');
+            htmls.push('<input class="tpAnnotFieldInput tpDialogInput" style="display:none;width:160px" value="'+htmlEscape(f.label)+'">');
             htmls.push('</td>');
             htmls.push('<td style="padding:6px 8px;color:#888;font-size:0.9em">'+valCount+' value'+(valCount===1?'':'s')+'</td>');
             htmls.push('<td style="padding:6px 8px;white-space:nowrap">');
@@ -3994,10 +4002,10 @@ var cellbrowser = function() {
             // value rows (hidden by default)
             f.valCounts.forEach(function(vc, intKey) {
                 if (intKey === 0 || vc[1] === 0) return; // skip "No annotation" and empty
-                htmls.push('<tr class="tpAnnotValRow" data-field-name="'+f.name+'" data-int-key="'+intKey+'" style="display:none;background:#f9f9f9">');
+                htmls.push('<tr class="tpAnnotValRow" data-field-name="'+htmlEscape(f.name)+'" data-int-key="'+intKey+'" style="'+(isOpen ? '' : 'display:none;')+'background:#f9f9f9">');
                 htmls.push('<td style="padding:4px 8px 4px 32px">');
-                htmls.push('<span class="tpAnnotValLabel">'+vc[0]+'</span>');
-                htmls.push('<input class="tpAnnotValInput tpDialogInput" style="display:none;width:150px" value="'+vc[0]+'">');
+                htmls.push('<span class="tpAnnotValLabel">'+htmlEscape(vc[0])+'</span>');
+                htmls.push('<input class="tpAnnotValInput tpDialogInput" style="display:none;width:150px" value="'+htmlEscape(vc[0])+'">');
                 htmls.push('</td>');
                 htmls.push('<td style="padding:4px 8px;color:#aaa;font-size:0.85em">'+vc[1]+' cell'+(vc[1]===1?'':'s')+'</td>');
                 htmls.push('<td style="padding:4px 8px;white-space:nowrap">');
@@ -4015,9 +4023,9 @@ var cellbrowser = function() {
         container.find('.tpAnnotToggle').click(function() {
             var fieldName = $(this).closest('tr').data('field-name');
             var valRows = container.find('.tpAnnotValRow[data-field-name="'+fieldName+'"]');
-            var isOpen = valRows.first().is(':visible');
+            var isOpen = $(this).hasClass('tpAnnotOpen');
             valRows.toggle(!isOpen);
-            $(this).html(isOpen ? '&#9658;' : '&#9660;');
+            $(this).toggleClass('tpAnnotOpen', !isOpen).html(isOpen ? '&#9658;' : '&#9660;');
         });
 
         container.find('.tpAnnotRenameBtn').click(function() {
@@ -4033,7 +4041,7 @@ var cellbrowser = function() {
         container.find('.tpAnnotSaveBtn').click(function() {
             var row = $(this).closest('tr');
             var fieldName = row.data('field-name');
-            var newLabel = row.find('.tpAnnotFieldInput').val().trim();
+            var newLabel = cleanCustomText(row.find('.tpAnnotFieldInput').val().trim());
             if (!newLabel) return;
             var metaInfo = db.getMetaFields().find(function(f) { return f.name === fieldName; });
             if (metaInfo) {
@@ -4076,7 +4084,7 @@ var cellbrowser = function() {
             var row = $(this).closest('tr');
             var fieldName = row.data('field-name');
             var intKey = parseInt(row.data('int-key'));
-            var newName = row.find('.tpAnnotValInput').val().trim();
+            var newName = cleanCustomText(row.find('.tpAnnotValInput').val().trim());
             if (!newName) return;
             var metaInfo = db.getMetaFields().find(function(f) { return f.name === fieldName; });
             if (metaInfo) {
@@ -4185,7 +4193,7 @@ var cellbrowser = function() {
             $('#tpAnnotAddName').focus();
         });
         function addFieldFromBox() {
-            var label = $('#tpAnnotAddName').val().trim();
+            var label = cleanCustomText($('#tpAnnotAddName').val().trim());
             if (label==="")
                 return;
             if (findCustomFieldByLabel(label)) {
@@ -7549,8 +7557,13 @@ var cellbrowser = function() {
                     $("#tpDialog").dialog("close");
                 });
             $("#tpDialog").on("keydown", "input", function(e) {
-                if (e.which === 13)
+                if (e.which === 13) {
+                    // stop the key here: OK closes the dialog and the focus goes back to the button that
+                    // opened it (e.g. "Annotate selected"), so the same Enter would open the dialog again
+                    e.preventDefault();
+                    e.stopPropagation();
                     $("#tpDialog").closest(".ui-dialog").find(".ui-dialog-buttonpane button:contains('OK')").click();
+                }
             });
         };
         $( "#tpDialog" ).dialog(dialogOpts);
@@ -18419,10 +18432,10 @@ var cellbrowser = function() {
         var oldName = metaInfo.ui.shortLabels[intKey];
         var htmls = [];
         htmls.push('<p><b>New name:</b><br>');
-        htmls.push('<input class="tpDialogInput" id="tpRenameVal" type="text" value="'+oldName+'">');
+        htmls.push('<input class="tpDialogInput" id="tpRenameVal" type="text" value="'+htmlEscape(oldName)+'">');
         htmls.push('</p>');
         var buttons = [{text:"OK", click: function() {
-            var newName = $('#tpRenameVal').val().trim();
+            var newName = cleanCustomText($('#tpRenameVal').val().trim());
             if (!newName) return;
             metaInfo.ui.shortLabels[intKey] = newName;
             metaInfo.valCounts[intKey][0] = newName;
@@ -18444,8 +18457,7 @@ var cellbrowser = function() {
                 deletedCount++;
             }
         }
-        metaInfo.valCounts[0][1] += deletedCount;
-        metaInfo.valCounts[intKey][1] = 0;
+        customFieldRecount(metaInfo); // removes the value, it has no cells any more
         saveCustomFieldsToStorage();
         db.metaHist[metaInfo.name] = null;
         colorByMetaField(metaInfo.name);
@@ -18461,8 +18473,7 @@ var cellbrowser = function() {
                 movedCount++;
             }
         }
-        metaInfo.valCounts[toIntKey][1] += movedCount;
-        metaInfo.valCounts[fromIntKey][1] = 0;
+        customFieldRecount(metaInfo); // removes the value that was moved, it has no cells any more
         saveCustomFieldsToStorage();
         db.metaHist[metaInfo.name] = null;
         colorByMetaField(metaInfo.name);
