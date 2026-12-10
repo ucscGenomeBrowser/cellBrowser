@@ -3218,28 +3218,41 @@ var cellbrowser = function() {
         }
         let title = "Annotate selected "+gSampleDesc+"s";
         let htmls = [];
-        htmls.push('<p>There are '+renderer.getSelection().length+' '+gSampleDesc+' in the current selection.</p>');
+        let selCount = renderer.getSelection().length;
+        htmls.push("<div class='tpAnnDlg'>");
+        htmls.push("<div class='tpAnnDlgCount'><b>"+selCount.toLocaleString("en-US")+"</b> "+gSampleDesc+
+            (selCount===1 ? "" : "s")+" selected</div>");
 
         // the field: one of the existing custom fields, or a new one. Without any custom fields yet, a new one.
         var existingLabels = getCustomFields().map(function(f) { return f.label; });
         var isNew = (preselectNew===true || existingLabels.length===0);
-        htmls.push('<p><b>Annotation field</b>:<br>');
-        htmls.push('<select class="tpDialogInput" id="tpFieldSel">');
+        htmls.push("<div class='tpAnnDlgSection'>");
+        htmls.push("<label class='tpAnnDlgHead' for='tpFieldSel'>Add to annotation</label>");
+        htmls.push("<div class='tpAnnDlgHelp'>An annotation groups cells, like <i>cluster</i>. Add to one of yours, or start a new one.</div>");
+        htmls.push('<select class="tpAnnDlgInput" id="tpFieldSel">');
         existingLabels.forEach(function(lbl, i) {
             var selStr = (!isNew && i===0) ? " selected" : "";
             htmls.push('<option value="'+htmlEscape(lbl)+'"'+selStr+'>'+htmlEscape(lbl)+'</option>');
         });
-        htmls.push('<option value="" id="tpFieldSelNew"'+(isNew ? " selected" : "")+'>New field...</option>');
+        htmls.push('<option value="" id="tpFieldSelNew"'+(isNew ? " selected" : "")+'>New annotation&hellip;</option>');
         htmls.push('</select>');
         var newName = (existingLabels.indexOf("My custom annotations")===-1) ? "My custom annotations" : "";
-        htmls.push('<span id="tpFieldNewBox"'+(isNew ? '' : ' style="display:none"')+'>');
-        htmls.push(' Name of the new field: <input class="tpDialogInput" id="tpFieldLabel" type="text" value="'+newName+'">');
-        htmls.push('</span></p>');
-        htmls.push('<p><b>Annotate selected cells as:</b><br>');
-        htmls.push('<input class="tpDialogInput" id="tpMetaVal" type="text"></p>');
+        htmls.push('<div id="tpFieldNewBox" class="tpAnnDlgSub"'+(isNew ? '' : ' style="display:none"')+'>');
+        htmls.push('<label class="tpAnnDlgSubLabel" for="tpFieldLabel">Name of the new annotation</label>');
+        htmls.push('<input class="tpAnnDlgInput" id="tpFieldLabel" type="text" placeholder="e.g. Tissue state" value="'+htmlEscape(newName)+'">');
+        htmls.push('</div>');
+        htmls.push("</div>");
 
-        var dlgHeight = 400;
-        var dlgWidth = 800;
+        htmls.push("<div class='tpAnnDlgSection'>");
+        htmls.push("<label class='tpAnnDlgHead' for='tpMetaVal'>Label for the selected "+gSampleDesc+"s</label>");
+        htmls.push("<div class='tpAnnDlgHelp'>Type a label that exists to add the "+gSampleDesc+"s to it. "+
+            gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+"s that already have a label in this annotation get the new one.</div>");
+        htmls.push('<input class="tpAnnDlgInput" id="tpMetaVal" type="text" placeholder="e.g. Tumor" list="tpMetaValList" autocomplete="off">');
+        htmls.push('<datalist id="tpMetaValList"></datalist>');
+        htmls.push("</div>");
+        htmls.push("</div>"); // tpAnnDlg
+
+        var dlgWidth = 520;
         var buttons = [
         {text:"Manage Custom Annotations...", click: function() {
                 $( this ).dialog( "close" );
@@ -3251,7 +3264,7 @@ var cellbrowser = function() {
                 if (fieldLabel==="") { // "New field..."
                     fieldLabel = $('#tpFieldLabel').val().trim();
                     if (fieldLabel==="") {
-                        alert("Please enter a name for the new annotation field.");
+                        alert("Please enter a name for the new annotation.");
                         $('#tpFieldLabel').focus();
                         return;
                     }
@@ -3264,10 +3277,19 @@ var cellbrowser = function() {
                 colorByMetaField(fieldName);
             }
         }];
-        showDialogBox(htmls, title, {showClose:true, height:dlgHeight, width:dlgWidth, buttons:buttons});
+        showDialogBox(htmls, title, {showClose:true, width:dlgWidth, buttons:buttons});
+        function fillValueList() {
+            /* the labels of the chosen annotation, suggested while typing */
+            var f = findCustomFieldByLabel($('#tpFieldSel').val());
+            var opts = (f ? f.valCounts.slice(1) : []).filter(function(vc) { return vc[1] > 0; }).map(function(vc) {
+                return '<option value="'+htmlEscape(vc[0])+'">'; });
+            $('#tpMetaValList').html(opts.join(""));
+        }
+        fillValueList();
         $('#tpFieldSel').on("change", function() {
             var isNewField = ($(this).val()==="");
             $('#tpFieldNewBox').toggle(isNewField);
+            fillValueList();
             if (isNewField)
                 $('#tpFieldLabel').focus().select();
         });

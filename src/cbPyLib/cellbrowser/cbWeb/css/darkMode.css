@@ -1420,6 +1420,12 @@ button.list-group-item:hover {
   background-color: black;
 }
 
+/* the "Annotate selected cells" dialog */
+.tpAnnDlgCount { background: #1b1f24; border-color: #33393f; color: #ddd; }
+.tpAnnDlgHelp, .tpAnnDlg label.tpAnnDlgSubLabel { color: #aaa; }
+.tpAnnDlgInput { background: #111; color: #ddd; border-color: #444; }
+.tpAnnDlgSub { border-left-color: #33393f; }
+
 /* gene expression plots: buttons and the loading status, see tpExprBtn and exprStatusStart() */
 .tpExprBtn, .tpExprFilterBtn {
   background: #1b1b1b;

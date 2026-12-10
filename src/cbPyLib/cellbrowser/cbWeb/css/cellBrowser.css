@@ -59,6 +59,18 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         padding-bottom: 6px;
 }
 
+/* the "Annotate selected cells" dialog, see onSelectNameClick() */
+.tpAnnDlg { font-size: 14px; padding-top: 4px; }
+.tpAnnDlgCount { background: #f3f6fa; border: 1px solid #e1e8f0; border-radius: 4px; padding: 6px 10px; margin-bottom: 16px; color: #333; }
+.tpAnnDlgSection { margin-bottom: 18px; }
+.tpAnnDlg label.tpAnnDlgHead { display: block; font-weight: bold; font-size: 14px; margin: 0 0 2px 0; }
+.tpAnnDlgHelp { color: #666; font-size: 12px; line-height: 1.35; margin-bottom: 6px; }
+.tpAnnDlgInput { display: block; width: 100%; max-width: 360px; height: 30px; padding: 3px 8px; font-size: 14px; color: #333;
+    border: 1px solid #ccc; border-radius: 3px; box-sizing: border-box; background: white; }
+.tpAnnDlgInput:focus { border-color: #337ab7; outline: none; box-shadow: 0 0 0 2px rgba(51,122,183,0.15); }
+.tpAnnDlgSub { margin-top: 10px; padding-left: 12px; border-left: 2px solid #e1e8f0; }
+.tpAnnDlg label.tpAnnDlgSubLabel { display: block; font-size: 12px; font-weight: normal; color: #555; margin: 0 0 3px 0; }
+
 /* loading status of the gene expression plots, see exprStatusStart() */
 #tpExprViewPlot { position: relative; }
 #tpExprViewPlot.tpExprStale > :not(#tpExprStatus) { opacity: 0.3; pointer-events: none; transition: opacity 0.2s; }
