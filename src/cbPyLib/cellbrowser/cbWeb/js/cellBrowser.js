@@ -11213,7 +11213,7 @@ var cellbrowser = function() {
             for (let qg of db.conf.quickGenes) {
                 let parts = String(qg[0]).split("|");
                 if (qg[1] && parts.some(matches)) {
-                    lines.push(qg[1]);
+                    lines.push("Description: "+qg[1]);
                     break;
                 }
             }
@@ -11456,10 +11456,12 @@ var cellbrowser = function() {
                     let cellCount = cellCounts[rowI];
                     let nonZeroCount = dotRows[rowI][colI][0];
                     let pct = (cellCount===0) ? 0 : Math.round(100*nonZeroCount/cellCount);
-                    let lines = [syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
-                        [stringEmptyLabel(rowLabels[rowI]),
-                        "Expressed in "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
-                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)]);
+                    // gene, then the row it crosses, then the numbers for that spot. The gene's own notes
+                    // are in the gene name's hover box, as they are the same in every row.
+                    let lines = ["Gene: "+syms[colI],
+                        (headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                        "Expressed in: "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
+                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
                     if (exprData.perturbLabel)
                         lines.push("Perturbation: "+exprData.perturbLabel);
                     exprTipShow(lines, this);
@@ -11484,7 +11486,7 @@ var cellbrowser = function() {
         $(".tpExprColLabel").on("mouseover", function(ev) {
                     if (dragState) return;
                     let colI = parseInt(this.getAttribute("data-col"));
-                    exprTipShow([syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                    exprTipShow(["Gene: "+syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
                         ["Click to remove this gene from the plot", "Drag left or right to move it"]), this);
                 } );
         $(".tpExprRowLabel, .tpExprColLabel, .tpExprRowHide, .tpExprColGrip, .tpExprRowGrip").on("mouseout", exprTipHide);
