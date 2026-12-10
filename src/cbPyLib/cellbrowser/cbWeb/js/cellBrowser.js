@@ -3245,8 +3245,8 @@ var cellbrowser = function() {
 
         htmls.push("<div class='tpAnnDlgSection'>");
         htmls.push("<label class='tpAnnDlgHead' for='tpMetaVal'>Label for the selected "+gSampleDesc+"s</label>");
-        htmls.push("<div class='tpAnnDlgHelp'>Type a label for the selected "+gSampleDesc+"s. (Note: "+gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+
-            "s that already have a label in this custom annotation get the new one.)</div>");
+        htmls.push("<div class='tpAnnDlgHelp'>Type a label for the selected "+gSampleDesc+"s. Note: "+gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+
+            "s that already have a label in this custom annotation get the new one.</div>");
         htmls.push('<input class="tpAnnDlgInput" id="tpMetaVal" type="text" placeholder="e.g. Tumor" list="tpMetaValList" autocomplete="off">');
         htmls.push('<datalist id="tpMetaValList"></datalist>');
         htmls.push("</div>");
