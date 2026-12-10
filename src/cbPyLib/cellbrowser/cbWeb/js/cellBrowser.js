@@ -3228,7 +3228,8 @@ var cellbrowser = function() {
         var isNew = (preselectNew===true || existingLabels.length===0);
         htmls.push("<div class='tpAnnDlgSection'>");
         htmls.push("<label class='tpAnnDlgHead' for='tpFieldSel'>Add to annotation</label>");
-        htmls.push("<div class='tpAnnDlgHelp'>An annotation groups cells, like <i>cluster</i>. Add to one of yours, or start a new one.</div>");
+        htmls.push("<div class='tpAnnDlgHelp'>An annotation groups cells, like <i>Cell Type</i> or <i>Cluster</i>. "+
+            "Add to an existing annotation you created, or start a new one.</div>");
         htmls.push('<select class="tpAnnDlgInput" id="tpFieldSel">');
         existingLabels.forEach(function(lbl, i) {
             var selStr = (!isNew && i===0) ? " selected" : "";
@@ -3236,17 +3237,16 @@ var cellbrowser = function() {
         });
         htmls.push('<option value="" id="tpFieldSelNew"'+(isNew ? " selected" : "")+'>New annotation&hellip;</option>');
         htmls.push('</select>');
-        var newName = (existingLabels.indexOf("My custom annotations")===-1) ? "My custom annotations" : "";
         htmls.push('<div id="tpFieldNewBox" class="tpAnnDlgSub"'+(isNew ? '' : ' style="display:none"')+'>');
         htmls.push('<label class="tpAnnDlgSubLabel" for="tpFieldLabel">Name of the new annotation</label>');
-        htmls.push('<input class="tpAnnDlgInput" id="tpFieldLabel" type="text" placeholder="e.g. Tissue state" value="'+htmlEscape(newName)+'">');
+        htmls.push('<input class="tpAnnDlgInput" id="tpFieldLabel" type="text" placeholder="e.g. Tissue state">');
         htmls.push('</div>');
         htmls.push("</div>");
 
         htmls.push("<div class='tpAnnDlgSection'>");
         htmls.push("<label class='tpAnnDlgHead' for='tpMetaVal'>Label for the selected "+gSampleDesc+"s</label>");
-        htmls.push("<div class='tpAnnDlgHelp'>Type a label that exists to add the "+gSampleDesc+"s to it. "+
-            gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+"s that already have a label in this annotation get the new one.</div>");
+        htmls.push("<div class='tpAnnDlgHelp'>Type a label for the selected "+gSampleDesc+"s. (Note: "+gSampleDesc.charAt(0).toUpperCase()+gSampleDesc.slice(1)+
+            "s that already have a label in this custom annotation get the new one.)</div>");
         htmls.push('<input class="tpAnnDlgInput" id="tpMetaVal" type="text" placeholder="e.g. Tumor" list="tpMetaValList" autocomplete="off">');
         htmls.push('<datalist id="tpMetaValList"></datalist>');
         htmls.push("</div>");
@@ -3293,7 +3293,7 @@ var cellbrowser = function() {
             if (isNewField)
                 $('#tpFieldLabel').focus().select();
         });
-        if (isNew && newName==="")
+        if (isNew)
             $("#tpFieldLabel").focus();
         else
             $("#tpMetaVal").focus();
