@@ -11479,8 +11479,8 @@ var cellbrowser = function() {
                     let pct = (totalCells===0) ? 0 : 100*cellCounts[rowI]/totalCells;
                     let ofWhat = exprData.perturbLabel ? "the "+exprData.perturbLabel+" cells" : "all cells";
                     if (dragState) return;
-                    exprTipShow([stringEmptyLabel(rowLabels[rowI]),
-                        fmt(cellCounts[rowI])+" cells ("+pct.toFixed(1)+"% of "+ofWhat+")",
+                    exprTipShow([(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                        "Cells: "+fmt(cellCounts[rowI])+" ("+pct.toFixed(1)+"% of "+ofWhat+")",
                         "Drag up or down to move this row"], this);
                 } );
         $(".tpExprColLabel").on("mouseover", function(ev) {
