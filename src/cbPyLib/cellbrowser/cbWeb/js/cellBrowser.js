@@ -11213,7 +11213,7 @@ var cellbrowser = function() {
             for (let qg of db.conf.quickGenes) {
                 let parts = String(qg[0]).split("|");
                 if (qg[1] && parts.some(matches)) {
-                    lines.push(qg[1]);
+                    lines.push("Description: "+qg[1]);
                     break;
                 }
             }
@@ -11410,19 +11410,20 @@ var cellbrowser = function() {
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
+        let violinRows = null; // violin mode: the stats of each row and gene, also for the hover box
+        let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
         if (plotType==="heat") {
             plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
             legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
         } else if (plotType==="violin") {
-            let violinRows = exprData._origRowIdx.map(function(origIdx) {
+            violinRows = exprData._origRowIdx.map(function(origIdx) {
                 return exprData.geneIds.map(function(g) {
                     let v = (exprData._master || exprData)._violins[g];
                     return v ? v[origIdx] : null;
                 });
             });
             plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
-            let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
             legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
                 "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
@@ -11456,10 +11457,16 @@ var cellbrowser = function() {
                     let cellCount = cellCounts[rowI];
                     let nonZeroCount = dotRows[rowI][colI][0];
                     let pct = (cellCount===0) ? 0 : Math.round(100*nonZeroCount/cellCount);
-                    let lines = [syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
-                        [stringEmptyLabel(rowLabels[rowI]),
-                        "Expressed in "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
-                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)]);
+                    // gene, then the row it crosses, then the numbers for that spot. The gene's own notes
+                    // are in the gene name's hover box, as they are the same in every row.
+                    let lines = ["Gene: "+syms[colI],
+                        (headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                        "Expressed in: "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
+                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
+                    // violin mode: the tick in the violin is the median, on the violin's scale
+                    let vStats = violinRows ? violinRows[rowI][colI] : null;
+                    if (vStats && vStats.n > 0)
+                        lines.push((doLog2 ? "Median, log2(value+1): " : "Median: ")+vStats.median.toFixed(2));
                     if (exprData.perturbLabel)
                         lines.push("Perturbation: "+exprData.perturbLabel);
                     exprTipShow(lines, this);
@@ -11477,14 +11484,14 @@ var cellbrowser = function() {
                     let pct = (totalCells===0) ? 0 : 100*cellCounts[rowI]/totalCells;
                     let ofWhat = exprData.perturbLabel ? "the "+exprData.perturbLabel+" cells" : "all cells";
                     if (dragState) return;
-                    exprTipShow([stringEmptyLabel(rowLabels[rowI]),
-                        fmt(cellCounts[rowI])+" cells ("+pct.toFixed(1)+"% of "+ofWhat+")",
+                    exprTipShow([(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                        "Cells: "+fmt(cellCounts[rowI])+" ("+pct.toFixed(1)+"% of "+ofWhat+")",
                         "Drag up or down to move this row"], this);
                 } );
         $(".tpExprColLabel").on("mouseover", function(ev) {
                     if (dragState) return;
                     let colI = parseInt(this.getAttribute("data-col"));
-                    exprTipShow([syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                    exprTipShow(["Gene: "+syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
                         ["Click to remove this gene from the plot", "Drag left or right to move it"]), this);
                 } );
         $(".tpExprRowLabel, .tpExprColLabel, .tpExprRowHide, .tpExprColGrip, .tpExprRowGrip").on("mouseout", exprTipHide);
