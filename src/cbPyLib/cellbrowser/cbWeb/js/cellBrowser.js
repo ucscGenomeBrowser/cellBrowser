@@ -15832,7 +15832,7 @@ var cellbrowser = function() {
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
         htmls.push("<button id='tpExprRename' class='tpExprBtn' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
-            "The new names are saved as a custom annotation field.'>Rename</button>");
+            "The new names are saved as a custom annotation field.'>Rename labels</button>");
         htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
         htmls.push("</div>"); // tpExprHeaderRow row2
 
