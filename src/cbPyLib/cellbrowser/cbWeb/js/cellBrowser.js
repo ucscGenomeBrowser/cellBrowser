@@ -10872,7 +10872,7 @@ var cellbrowser = function() {
             let x = minX+(i*xDist)+(fontSize);
             htmls.push("<text class='tpExprColLabel' data-gene='"+label+"' data-col='"+i+"' font-family='sans-serif' font-weight='bold' font-size='"+
                     fontSize+"' fill='"+fill+"' transform='translate("+x+", "+y+
-                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'><tspan class='tpExprUiOnly'>ⓧ&nbsp;</tspan>"+label+"</text>");
+                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'><tspan class='tpExprColRemove tpExprUiOnly' style='cursor:pointer'>ⓧ&nbsp;</tspan>"+label+"</text>");
         }
     }
 
@@ -11235,7 +11235,7 @@ var cellbrowser = function() {
         return lines;
     }
 
-    function exprTipShow(lines, anchorEl) {
+    function exprTipShow(lines, anchorEl, titleCount) {
         /* show the dot plot hover box: one line per string, the first one in bold. It goes above and
          * to the right of anchorEl, so the hovered dot's own row and column stay visible, and flips to
          * the left or below where there is no room. */
@@ -11249,7 +11249,7 @@ var cellbrowser = function() {
         for (let i=0; i < lines.length; i++) {
             let lineEl = document.createElement("div");
             lineEl.textContent = lines[i]; // labels come from the dataset, so never as HTML
-            if (i===0)
+            if (i < (titleCount || 1)) // the bold title: the first line, or the first titleCount lines
                 lineEl.className = "tpExprTipTitle";
             tip.appendChild(lineEl);
         }
@@ -11450,6 +11450,16 @@ var cellbrowser = function() {
         let totalCells = exprData.cellTotal || cellCounts.reduce(function(a, b) { return a+b; }, 0);
         let fmt = function(n) { return n.toLocaleString('en-US'); };
 
+        let rowDescLines = function(rowI) {
+            /* "field: value" for the row, one line per field: with a subsplit, the row is
+             * "155 MB Glut :: Neuron" and the header "predicted group :: cell type" */
+            let fields = (headerLabel || "Row").split(" :: ");
+            let vals = String(rowLabels[rowI]).split(" :: ");
+            if (fields.length > 1 && fields.length===vals.length)
+                return fields.map(function(f, i) { return f+": "+stringEmptyLabel(vals[i]); });
+            return [(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI])];
+        };
+
         $(".tpDotCircle").on("mouseover", function(ev) {
                     onDotCircleHover(ev, topPad+colLabelHeight-8, chartHeight, leftPad+rowLabelWidth, legendMinX-10);
                     let rowI = parseInt(this.getAttribute("data-row"));
@@ -11459,10 +11469,9 @@ var cellbrowser = function() {
                     let pct = (cellCount===0) ? 0 : Math.round(100*nonZeroCount/cellCount);
                     // gene, then the row it crosses, then the numbers for that spot. The gene's own notes
                     // are in the gene name's hover box, as they are the same in every row.
-                    let lines = ["Gene: "+syms[colI],
-                        (headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                    let lines = [syms[colI]].concat(rowDescLines(rowI), [
                         "Expressed in: "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
-                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
+                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)]);
                     // violin mode: the tick in the violin is the median, on the violin's scale
                     let vStats = violinRows ? violinRows[rowI][colI] : null;
                     if (vStats && vStats.n > 0)
@@ -11484,26 +11493,33 @@ var cellbrowser = function() {
                     let pct = (totalCells===0) ? 0 : 100*cellCounts[rowI]/totalCells;
                     let ofWhat = exprData.perturbLabel ? "the "+exprData.perturbLabel+" cells" : "all cells";
                     if (dragState) return;
-                    exprTipShow([(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                    let desc = rowDescLines(rowI);
+                    exprTipShow(desc.concat([
                         "Cells: "+fmt(cellCounts[rowI])+" ("+pct.toFixed(1)+"% of "+ofWhat+")",
-                        "Drag up or down to move this row"], this);
+                        "Drag up or down to move this row"]), this, desc.length);
                 } );
         $(".tpExprColLabel").on("mouseover", function(ev) {
                     if (dragState) return;
                     let colI = parseInt(this.getAttribute("data-col"));
-                    exprTipShow(["Gene: "+syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
-                        ["Click to remove this gene from the plot", "Drag left or right to move it"]), this);
+                    if (ev.target.classList && ev.target.classList.contains("tpExprColRemove"))
+                        exprTipShow([syms[colI], "Click to remove this gene from the plot"], this);
+                    else
+                        exprTipShow([syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                            ["Drag left or right to move this gene"]), this);
                 } );
         $(".tpExprRowLabel, .tpExprColLabel, .tpExprRowHide, .tpExprColGrip, .tpExprRowGrip").on("mouseout", exprTipHide);
         $(".tpExprColGrip").on("mouseover", function() {
                     if (!dragState) exprTipShow([syms[parseInt(this.getAttribute("data-col"))], "Drag left or right to move this gene"], this); });
         $(".tpExprRowGrip").on("mouseover", function() {
-                    if (!dragState) exprTipShow([stringEmptyLabel(rowLabels[parseInt(this.getAttribute("data-row"))]), "Drag up or down to move this row"], this); });
+                    if (dragState) return;
+                    let desc = rowDescLines(parseInt(this.getAttribute("data-row")));
+                    exprTipShow(desc.concat(["Drag up or down to move this row"]), this, desc.length); });
         $(".tpExprRowHide").on("mouseover", function(ev) {
                     if (dragState) return;
                     let rowI = parseInt(this.getAttribute("data-row"));
-                    exprTipShow([stringEmptyLabel(rowLabels[rowI]), "Click to hide this row",
-                        "'Show all' at the top shows it again"], this);
+                    let desc = rowDescLines(rowI);
+                    exprTipShow(desc.concat(["Click to hide this row",
+                        "'Show all' at the top shows it again"]), this, desc.length);
                 } );
         $(".tpExprRowHide").on("click", function(ev) {
                     exprTipHide(); // the plot is redrawn, so it never gets its mouseout
@@ -11597,7 +11613,7 @@ var cellbrowser = function() {
             // highlight the label, also when the arrow is dragged
             let labelEl = document.querySelector("#tpExprDotPlot "+(isCol ? ".tpExprColLabel[data-col='" : ".tpExprRowLabel[data-row='")+idx+"']") || this;
             dragState = {"el":labelEl, "isCol":isCol, "x0":ev.clientX, "y0":ev.clientY, "moved":false, "idx": idx,
-                "removeOnClick": this.classList.contains("tpExprColLabel")};
+                "removeOnClick": !!(ev.target.classList && ev.target.classList.contains("tpExprColRemove"))};
             document.addEventListener("pointermove", onDragMove);
             document.addEventListener("pointerup", onDragEnd);
             document.addEventListener("pointercancel", onDragEnd);
@@ -12850,6 +12866,7 @@ var cellbrowser = function() {
     var gExprPlotType = "dot";
     var gExprViolinWorker = null;
     var gExprViolinReq = 0;
+    var gExprViolinRun = null; // the violin computation that is running: {exprData, geneIds, done}
     var cViolinMaxCells = 20000; // per row and gene, more cells are subsampled: the shape stays the same
 
     function exprViolinWorker(onReady, onError) {
@@ -12867,14 +12884,50 @@ var cellbrowser = function() {
             .catch(onError);
     }
 
+    function exprViolinProgress(run) {
+        /* show how far the violin computation is. In violin view: the status bar over the plot. In
+         * another view: only a small note next to the plot type, so that plot stays usable. */
+        let n = run.geneIds.length;
+        let text = run.done+" of "+n+(n===1 ? " gene" : " genes");
+        if (gExprPlotType==="violin") {
+            exprViolinNote(null);
+            if (!gExprStatus)
+                exprStatusStart();
+            exprStatusSet("Computing violin plots", text, run.done/n);
+        } else
+            exprViolinNote("Computing violin plots: "+text, false);
+    }
+
+    function exprViolinNote(text, fadeOut) {
+        /* the small grey note next to the plot type dropdown. null hides it. fadeOut: hide it after a while */
+        let el = getById("tpExprViolinNote");
+        if (!el)
+            return;
+        clearTimeout(gExprViolinNoteTimer);
+        el.textContent = text || "";
+        el.style.display = text ? "inline" : "none";
+        if (text && fadeOut)
+            gExprViolinNoteTimer = setTimeout(function() { el.style.display = "none"; }, 8000);
+    }
+    var gExprViolinNoteTimer = null;
+
     function exprViolinCompute(exprData, geneIds, onDone) {
         /* load the expression vectors of geneIds, split them by the rows of the plot and compute the
          * violin shapes in the web worker. Stores them in exprData._violins[geneId], an array with one
          * entry per row of exprData. */
         let reqId = ++gExprViolinReq;
+        let run = {exprData: exprData, geneIds: geneIds, done: 0};
+        gExprViolinRun = run;
         let plotEl = getById("tpExprViewPlot");
         let showStatus = function(text) {
-            /* an error: replaces the plot */
+            /* an error: replaces the violin plot, but never another plot type */
+            if (gExprViolinRun===run)
+                gExprViolinRun = null;
+            if (gExprPlotType!=="violin") {
+                exprViolinNote(text, true);
+                return;
+            }
+            exprViolinNote(null);
             exprStatusEnd();
             if (plotEl)
                 plotEl.innerHTML = "<div style='padding:10px; color:#666'>"+text+"</div>";
@@ -12887,14 +12940,18 @@ var cellbrowser = function() {
         let doGene = function(i) {
             if (reqId!==gExprViolinReq)
                 return; // replaced by a newer request
+            run.done = i;
             if (i>=geneIds.length) {
+                gExprViolinRun = null;
+                if (gExprPlotType!=="violin")
+                    exprViolinNote("Violin plots are ready", true);
+                else
+                    exprViolinNote(null);
                 onDone();
                 return;
             }
             let geneId = geneIds[i];
-            if (!gExprStatus)
-                exprStatusStart();
-            exprStatusSet("Computing violin plots", i+" of "+geneIds.length+(geneIds.length===1 ? " gene" : " genes"), i/geneIds.length);
+            exprViolinProgress(run);
             db.loadExprAndDiscretize(geneId, function(exprArr) {
                 if (reqId!==gExprViolinReq)
                     return;
@@ -13177,10 +13234,23 @@ var cellbrowser = function() {
     function buildExprDotplotFiltered(parentDomId, exprData) {
         /* render the dot plot applying the current split/subsplit filter selections and the row order
          * of the user. Violin plots need the distribution of the values: get them first. */
+        if (gExprViolinRun && gExprViolinRun.exprData!==exprData) {
+            // other genes or another split were loaded: the violins that are computed are not needed anymore
+            gExprViolinReq++;
+            gExprViolinRun = null;
+            exprViolinNote(null);
+        }
         if (gExprPlotType==="violin") {
             if (!exprData._violins)
                 exprData._violins = {};
             let missing = exprData.geneIds.filter(function(g) { return !exprData._violins[g]; });
+            let run = gExprViolinRun;
+            if (missing.length > 0 && run && run.exprData===exprData &&
+                    missing.every(function(g) { return run.geneIds.indexOf(g)!==-1; })) {
+                // they are already being computed, in the background: show the progress, its end draws them
+                exprViolinProgress(run);
+                return;
+            }
             if (missing.length > 0) {
                 exprViolinCompute(exprData, missing, function() {
                     if (getById(parentDomId) && gExprPlotType==="violin" && !gExprLoading &&
@@ -15773,6 +15843,7 @@ var cellbrowser = function() {
         htmls.push("<label for='tpExprPlotType' style='margin-left:6px; margin-right:6px; margin-bottom:0'>Plot type</label>");
         buildComboBox(htmls, "tpExprPlotType", [["dot", "Dot plot"], ["violin", "Violin plot"], ["heat", "Heatmap"]],
             ["dot", "violin", "heat"].indexOf(gExprPlotType), "Plot type", 150);
+        htmls.push("<span id='tpExprViolinNote' style='display:none; margin-left:8px; color:#777; font-size:13px'></span>");
         htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
             "to each other: hierarchical clustering with optimal leaf ordering'>Order by similarity</button>");
         htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' style='margin-left:6px' title='Show the rows in their original order "+
@@ -15942,6 +16013,8 @@ var cellbrowser = function() {
             gExprPlotType = this.value;
             if (db.exprData && !gExprLoading)
                 buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
+            if (gExprViolinRun && gExprPlotType!=="violin")
+                exprViolinProgress(gExprViolinRun); // keeps going quietly
         });
 
         // toggle filter panels on button click; close on outside click
