@@ -137,7 +137,7 @@ Our website allows researchers to explore your single cell data,
 including scRNA-seq, ATAC, spatial and multiomic data.
 Here is an example link: https://cortex-dev.cells.ucsc.edu.
 
-{UCSC Genome Browser tracks note for ATAC-seq datasets}
+%ASSAY_NOTES%
 
 For your {DESCRIBE THE DATASET IN 2-5 WORDS} dataset, I suggest the dataset name "$DATASET_NAME".
 The URL from your manuscript will then be $DATASET_NAME.cells.ucsc.edu
@@ -156,6 +156,16 @@ Maximilian Haeussler, PhD
 UCSC Cell Browser Team
 """
 # ============================================================================
+
+# Optional paragraphs that replace %ASSAY_NOTES% in the template. Claude only says yes/no
+# for each, the text itself is fixed here, so Claude cannot write its own note, e.g. one that
+# explains that a note does not apply.
+CHROMATIN_NOTE = ("Since your paper seems to include ChIP-seq or ATAC-seq data, note that we have "
+    "support for this assay: You can send us your bigWig files and we convert them to UCSC "
+    "Genome Browser tracks, that can be loaded from the single cell browser or can be loaded "
+    "via the UCSC Genome Browser public hubs page.")
+LINEAGE_NOTE = ("Your paper seems to include lineage tracing data, our website has special "
+    "support for this, and can import from e.g. Monocle3 or URD.")
 
 BIO_RXIV_API = "https://api.biorxiv.org/details/biorxiv"
 MEDRXIV_API = "https://api.biorxiv.org/details/medrxiv"
@@ -888,13 +898,13 @@ Please rewrite this email to make it specific to this paper. Reference specific 
 
 {ds_instructions}
 
-If the abstract suggests that the paper contains ATAC-seq, Cut'n'Run or Chip-Seq or "chromatin accessibility" data or other cis-regulatory data, replace the placeholder "UCSC Genome Browser tracks note for ATAC-seq datasets" with a text like the following: "Since your paper seems to include Chip-Seq or ATAC-seq data, note that we have support for this assay: You can send us your bigWig files and we convert them to UCSC Genome Browser Tracks, that can be loaded from the single cell browser or can be loaded via the UCSC Genome Browser public hubs page."
-
-If the abstract suggests that the paper contains lineage tracing or clone tracking data, add a sentence like: "Your paper seems to include lineage tracing data, our website has special support for this, and can import from e.g. Monocle3 or URD."
+Copy the line %ASSAY_NOTES% into the body unchanged, on its own line. Do not replace it, and do not write anything about which assays the paper does or does not contain: that text is added later by a script.
 
 {extra_text_instructions}
 
 IMPORTANT: Your response must be in this exact format with no other text:
+CHROMATIN_DATA: <yes if the abstract suggests ATAC-seq, CUT&RUN, ChIP-seq, chromatin accessibility or other cis-regulatory data, otherwise no>
+LINEAGE_DATA: <yes if the abstract suggests lineage tracing or clone tracking data, otherwise no>
 DATASET_NAME: <the exact dataset shortname you used to replace $DATASET_NAME>
 SUBJECT: UCSC Cell browser for <summarize paper with 2-5 words> preprint
 BODY:
@@ -917,6 +927,20 @@ BODY:
     body_match = re.search(r'BODY:\s*\n(.*)', text, re.DOTALL)
     if body_match:
         result["body"] = body_match.group(1).strip()
+
+    # Fill %ASSAY_NOTES% with the fixed notes that apply, or remove it
+    notes = []
+    if re.search(r'^CHROMATIN_DATA:\s*yes', text, re.MULTILINE | re.IGNORECASE):
+        notes.append(CHROMATIN_NOTE)
+    if re.search(r'^LINEAGE_DATA:\s*yes', text, re.MULTILINE | re.IGNORECASE):
+        notes.append(LINEAGE_NOTE)
+    body = result["body"]
+    if "%ASSAY_NOTES%" in body:
+        body = body.replace("%ASSAY_NOTES%", "\n\n".join(notes))
+    elif notes:
+        print("Warning: Claude dropped the %ASSAY_NOTES% line, these notes were not added:\n"
+              + "\n".join(notes), file=sys.stderr)
+    result["body"] = re.sub(r'\n{3,}', '\n\n', body).strip()
 
     # Fallback: pull the name out of the body if Claude omitted the DATASET_NAME line
     if not result["dataset_name"] and result["body"]:
