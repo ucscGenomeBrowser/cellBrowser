@@ -3,7 +3,9 @@
 Extract author emails from bioRxiv/medRxiv preprints or PubMed articles.
 
 For bioRxiv/medRxiv DOIs: Gets metadata from bioRxiv API, then uses
-Claude API with web search to find email addresses for authors.
+Claude with web search to find email addresses for authors. Claude is called
+through the claude -p CLI, so the Claude subscription is used, not API
+credits. With --api, the Anthropic API is called directly instead.
 
 For PubMed IDs (PMIDs): Gets metadata directly from PubMed. Uses the
 corresponding author email if found in PubMed data, otherwise prompts
@@ -23,13 +25,101 @@ from datetime import date
 import requests
 from urllib.parse import quote
 
-import anthropic
+import tempfile
+import shutil
 import gspread
 from google.oauth2.service_account import Credentials
 
 # Retry settings for rate limits
 MAX_RETRIES = 3
 RETRY_DELAY = 65  # seconds to wait before retrying (rate limit is per minute)
+
+CLAUDE_SYSTEM = "You are a helpful assistant. Follow the output format in the user's request exactly."
+
+
+# False: call Claude through the claude CLI (claude -p), billed to the Claude subscription.
+# True (--api): call the Anthropic API directly, billed to ANTHROPIC_API_KEY.
+USE_API = False
+
+# model names for the API, keyed by the claude -p model alias
+API_MODELS = {"haiku": "claude-haiku-4-5-20251001", "sonnet": "claude-sonnet-5"}
+
+
+class ClaudeError(Exception):
+    """ Raised when the claude CLI or the Anthropic API fails """
+    pass
+
+
+def ask_claude_api(prompt, model="haiku", web=False):
+    """
+    Send one prompt to the Anthropic API and return the reply text. Needs the
+    anthropic Python package and ANTHROPIC_API_KEY. With web=True the server-side
+    web search tool is allowed.
+    """
+    import anthropic
+    client = anthropic.Anthropic()
+    kwargs = dict(model=API_MODELS.get(model, model), max_tokens=4096,
+                  messages=[{"role": "user", "content": prompt}])
+    if web:
+        kwargs["thinking"] = {"type": "disabled"}
+        kwargs["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 10}]
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = client.messages.create(**kwargs)
+            break
+        except anthropic.RateLimitError:
+            if attempt < MAX_RETRIES - 1:
+                print(f"Rate limited, waiting {RETRY_DELAY}s before retry {attempt + 2}/{MAX_RETRIES}...")
+                time.sleep(RETRY_DELAY)
+            else:
+                raise ClaudeError("rate limited")
+        except anthropic.APIError as e:
+            raise ClaudeError(str(e))
+
+    return "\n".join(block.text for block in response.content if block.type == "text").strip()
+
+
+def ask_claude(prompt, model="haiku", web=False, timeout=600):
+    """
+    Run one prompt through Claude and return the reply text. With --api
+    (USE_API) this goes to the Anthropic API, see ask_claude_api().
+    Otherwise it runs the Claude Code CLI in print mode (claude -p). This uses the logged-in Claude subscription, not
+    API credits. ANTHROPIC_API_KEY is removed from the environment, otherwise
+    claude -p would bill the API key. With web=True the WebSearch and WebFetch
+    tools are allowed, otherwise no tools at all.
+    """
+    if USE_API:
+        return ask_claude_api(prompt, model=model, web=web)
+
+    tools = "WebSearch,WebFetch" if web else ""
+    cmd = ["claude", "-p", "--model", model, "--output-format", "text",
+           "--system-prompt", CLAUDE_SYSTEM,
+           "--tools", tools,
+           "--strict-mcp-config", "--disable-slash-commands",
+           "--no-session-persistence"]
+    if web:
+        cmd += ["--allowedTools", tools]
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+
+    for attempt in range(MAX_RETRIES):
+        # run in an empty dir, so no CLAUDE.md or project settings are picked up
+        with tempfile.TemporaryDirectory() as tmpDir:
+            try:
+                proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                                      env=env, cwd=tmpDir, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc = None
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+        err = "timeout" if proc is None else (proc.stderr.strip() or proc.stdout.strip())[:500]
+        if attempt < MAX_RETRIES - 1:
+            print(f"claude -p failed ({err}), waiting {RETRY_DELAY}s before retry "
+                  f"{attempt + 2}/{MAX_RETRIES}...", file=sys.stderr)
+            time.sleep(RETRY_DELAY)
+        else:
+            raise ClaudeError(err)
 
 # ============================================================================
 # EDIT THESE VALUES
@@ -47,7 +137,7 @@ Our website allows researchers to explore your single cell data,
 including scRNA-seq, ATAC, spatial and multiomic data.
 Here is an example link: https://cortex-dev.cells.ucsc.edu.
 
-{UCSC Genome Browser tracks note for ATAC-seq datasets}
+%ASSAY_NOTES%
 
 For your {DESCRIBE THE DATASET IN 2-5 WORDS} dataset, I suggest the dataset name "$DATASET_NAME".
 The URL from your manuscript will then be $DATASET_NAME.cells.ucsc.edu
@@ -66,6 +156,16 @@ Maximilian Haeussler, PhD
 UCSC Cell Browser Team
 """
 # ============================================================================
+
+# Optional paragraphs that replace %ASSAY_NOTES% in the template. Claude only says yes/no
+# for each, the text itself is fixed here, so Claude cannot write its own note, e.g. one that
+# explains that a note does not apply.
+CHROMATIN_NOTE = ("Since your paper seems to include ChIP-seq or ATAC-seq data, note that we have "
+    "support for this assay: You can send us your bigWig files and we convert them to UCSC "
+    "Genome Browser tracks, that can be loaded from the single cell browser or can be loaded "
+    "via the UCSC Genome Browser public hubs page.")
+LINEAGE_NOTE = ("Your paper seems to include lineage tracing data, our website has special "
+    "support for this, and can import from e.g. Monocle3 or URD.")
 
 BIO_RXIV_API = "https://api.biorxiv.org/details/biorxiv"
 MEDRXIV_API = "https://api.biorxiv.org/details/medrxiv"
@@ -369,7 +469,6 @@ def classify_papers_with_claude(papers, batch_size=20):
     single-cell genomic data and what type.
     Returns a list of dicts: {doi, title, authors, data_types, has_new_data, summary}
     """
-    client = anthropic.Anthropic()
     results = []
 
     for i in range(0, len(papers), batch_size):
@@ -407,44 +506,23 @@ Example:
 
 Return ONLY the JSON array, no other text."""
 
-        for attempt in range(MAX_RETRIES):
-            try:
-                response = client.messages.create(
-                    model="claude-haiku-4-5-20251001",
-                    max_tokens=4096,
-                    messages=[{"role": "user", "content": prompt}]
-                )
-                break
-            except anthropic.RateLimitError:
-                if attempt < MAX_RETRIES - 1:
-                    print(f"Rate limited, waiting {RETRY_DELAY}s before retry {attempt + 2}/{MAX_RETRIES}...")
-                    time.sleep(RETRY_DELAY)
-                else:
-                    raise
-
-        # Parse response
-        for block in response.content:
-            if block.type == "text":
-                text = block.text.strip()
-                # Strip markdown code fences if present
-                if text.startswith("```"):
-                    text = re.sub(r'^```(?:json)?\s*\n?', '', text)
-                    text = re.sub(r'\n?```\s*$', '', text)
-                try:
-                    parsed = json.loads(text)
-                    # Attach original paper metadata
-                    doi_to_paper = {p["doi"]: p for p in batch}
-                    for item in parsed:
-                        paper = doi_to_paper.get(item["doi"], {})
-                        item["title"] = paper.get("title", "")
-                        item["authors"] = paper.get("authors", "")
-                        results.append(item)
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Could not parse Claude response: {e}", file=sys.stderr)
-                    print(f"Response was: {text[:200]}...", file=sys.stderr)
-
-        if i + batch_size < len(papers):
-            time.sleep(1)
+        text = ask_claude(prompt, model="haiku")
+        # Strip markdown code fences if present
+        if text.startswith("```"):
+            text = re.sub(r'^```(?:json)?\s*\n?', '', text)
+            text = re.sub(r'\n?```\s*$', '', text)
+        try:
+            parsed = json.loads(text)
+            # Attach original paper metadata
+            doi_to_paper = {p["doi"]: p for p in batch}
+            for item in parsed:
+                paper = doi_to_paper.get(item["doi"], {})
+                item["title"] = paper.get("title", "")
+                item["authors"] = paper.get("authors", "")
+                results.append(item)
+        except json.JSONDecodeError as e:
+            print(f"Warning: Could not parse Claude response: {e}", file=sys.stderr)
+            print(f"Response was: {text[:200]}...", file=sys.stderr)
 
     return results
 
@@ -696,11 +774,9 @@ def get_biorxiv_record(doi: str) -> dict:
 
 def find_emails_with_claude(authors: list, institution: str) -> dict:
     """
-    Use Claude API with web search to find email addresses for first and last authors.
+    Use Claude with web search to find email addresses for first and last authors.
     Returns a dict mapping author names to their email addresses.
-    Includes retry logic for rate limit errors.
     """
-    client = anthropic.Anthropic()
 
     # Only search for first and last author
     if len(authors) >= 2:
@@ -729,39 +805,20 @@ Jane Doe: NOT_FOUND
 Do not include any other text besides lines in the above format.
 """
 
-    # Retry loop for rate limits
-    for attempt in range(MAX_RETRIES):
-        try:
-            response = client.messages.create(
-                model="claude-sonnet-5",
-                max_tokens=4096,
-                thinking={"type": "disabled"},
-                tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 10}],
-                messages=[{"role": "user", "content": prompt}]
-            )
-            break  # Success, exit retry loop
-        except anthropic.RateLimitError as e:
-            if attempt < MAX_RETRIES - 1:
-                print(f"Rate limited, waiting {RETRY_DELAY}s before retry {attempt + 2}/{MAX_RETRIES}...")
-                time.sleep(RETRY_DELAY)
-            else:
-                raise  # Re-raise on final attempt
+    text = ask_claude(prompt, model="sonnet", web=True)
 
     # Parse the response to extract author-email pairs
     results = {}
-    for block in response.content:
-        if block.type == "text":
-            text = block.text
-            # Look for lines with "name: email" pattern
-            for line in text.split("\n"):
-                # Try to match "Name: email@domain.com" pattern
-                # Name should be just letters, dots, spaces, hyphens (typical author name format)
-                match = re.match(r'^[*-]?\s*([A-Za-z][A-Za-z.\-\s]{1,50}):\s*([\w.+-]+@[\w.-]+\.\w+|NOT_FOUND)\s*$', line.strip())
-                if match:
-                    name = match.group(1).strip()
-                    email = match.group(2)
-                    if email != "NOT_FOUND":
-                        results[name] = email
+    # Look for lines with "name: email" pattern
+    for line in text.split("\n"):
+        # Try to match "Name: email@domain.com" pattern
+        # Name should be just letters, dots, spaces, hyphens (typical author name format)
+        match = re.match(r'^[*-]?\s*([A-Za-z][A-Za-z.\-\s]{1,50}):\s*([\w.+-]+@[\w.-]+\.\w+|NOT_FOUND)\s*$', line.strip())
+        if match:
+            name = match.group(1).strip()
+            email = match.group(2)
+            if email != "NOT_FOUND":
+                results[name] = email
 
     return results
 
@@ -771,10 +828,8 @@ def personalize_email_with_claude(template: str, record: dict, recipient_name: s
     """
     Use Claude to personalize the email template based on paper metadata.
     Returns dict with 'subject' and 'body' keys.
-    Uses Haiku for speed and lower rate limits.
-    Includes retry logic for rate limit errors.
+    Uses Haiku for speed.
     """
-    client = anthropic.Anthropic()
 
     title = record.get("title", "")
     abstract = record.get("abstract", "")
@@ -843,52 +898,49 @@ Please rewrite this email to make it specific to this paper. Reference specific 
 
 {ds_instructions}
 
-If the abstract suggests that the paper contains ATAC-seq, Cut'n'Run or Chip-Seq or "chromatin accessibility" data or other cis-regulatory data, replace the placeholder "UCSC Genome Browser tracks note for ATAC-seq datasets" with a text like the following: "Since your paper seems to include Chip-Seq or ATAC-seq data, note that we have support for this assay: You can send us your bigWig files and we convert them to UCSC Genome Browser Tracks, that can be loaded from the single cell browser or can be loaded via the UCSC Genome Browser public hubs page."
-
-If the abstract suggests that the paper contains lineage tracing or clone tracking data, add a sentence like: "Your paper seems to include lineage tracing data, our website has special support for this, and can import from e.g. Monocle3 or URD."
+Copy the line %ASSAY_NOTES% into the body unchanged, on its own line. Do not replace it, and do not write anything about which assays the paper does or does not contain: that text is added later by a script.
 
 {extra_text_instructions}
 
 IMPORTANT: Your response must be in this exact format with no other text:
+CHROMATIN_DATA: <yes if the abstract suggests ATAC-seq, CUT&RUN, ChIP-seq, chromatin accessibility or other cis-regulatory data, otherwise no>
+LINEAGE_DATA: <yes if the abstract suggests lineage tracing or clone tracking data, otherwise no>
 DATASET_NAME: <the exact dataset shortname you used to replace $DATASET_NAME>
 SUBJECT: UCSC Cell browser for <summarize paper with 2-5 words> preprint
 BODY:
 [personalized email body here]
 """
 
-    # Retry loop for rate limits
-    for attempt in range(MAX_RETRIES):
-        try:
-            response = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=2048,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            break  # Success, exit retry loop
-        except anthropic.RateLimitError as e:
-            if attempt < MAX_RETRIES - 1:
-                print(f"Rate limited, waiting {RETRY_DELAY}s before retry {attempt + 2}/{MAX_RETRIES}...")
-                time.sleep(RETRY_DELAY)
-            else:
-                raise  # Re-raise on final attempt
+    text = ask_claude(prompt, model="haiku")
 
     # Parse the response
     result = {"subject": "", "body": "", "dataset_name": dataset_name or ""}
-    for block in response.content:
-        if block.type == "text":
-            text = block.text
-            # Extract dataset name
-            ds_match = re.search(r'^DATASET_NAME:\s*(.+?)(?:\n|$)', text, re.MULTILINE)
-            if ds_match:
-                result["dataset_name"] = ds_match.group(1).strip()
-            # Extract subject
-            subject_match = re.search(r'^SUBJECT:\s*(.+?)(?:\n|$)', text, re.MULTILINE)
-            if subject_match:
-                result["subject"] = subject_match.group(1).strip()
-            # Extract body
-            body_match = re.search(r'BODY:\s*\n(.*)', text, re.DOTALL)
-            if body_match:
-                result["body"] = body_match.group(1).strip()
+    # Extract dataset name
+    ds_match = re.search(r'^DATASET_NAME:\s*(.+?)(?:\n|$)', text, re.MULTILINE)
+    if ds_match:
+        result["dataset_name"] = ds_match.group(1).strip()
+    # Extract subject
+    subject_match = re.search(r'^SUBJECT:\s*(.+?)(?:\n|$)', text, re.MULTILINE)
+    if subject_match:
+        result["subject"] = subject_match.group(1).strip()
+    # Extract body
+    body_match = re.search(r'BODY:\s*\n(.*)', text, re.DOTALL)
+    if body_match:
+        result["body"] = body_match.group(1).strip()
+
+    # Fill %ASSAY_NOTES% with the fixed notes that apply, or remove it
+    notes = []
+    if re.search(r'^CHROMATIN_DATA:\s*yes', text, re.MULTILINE | re.IGNORECASE):
+        notes.append(CHROMATIN_NOTE)
+    if re.search(r'^LINEAGE_DATA:\s*yes', text, re.MULTILINE | re.IGNORECASE):
+        notes.append(LINEAGE_NOTE)
+    body = result["body"]
+    if "%ASSAY_NOTES%" in body:
+        body = body.replace("%ASSAY_NOTES%", "\n\n".join(notes))
+    elif notes:
+        print("Warning: Claude dropped the %ASSAY_NOTES% line, these notes were not added:\n"
+              + "\n".join(notes), file=sys.stderr)
+    result["body"] = re.sub(r'\n{3,}', '\n\n', body).strip()
 
     # Fallback: pull the name out of the body if Claude omitted the DATASET_NAME line
     if not result["dataset_name"] and result["body"]:
@@ -1088,11 +1140,21 @@ def main():
                              "Same date syntax as --scanPre.")
     parser.add_argument("--query", default="single cell",
                         help="Pre-filter keyword for --scanPre/--scanPm (default: 'single cell')")
+    parser.add_argument("--api", action="store_true",
+                        help="Call the Anthropic API directly (needs ANTHROPIC_API_KEY and API credits) "
+                             "instead of the claude command, which uses the Claude subscription")
     args = parser.parse_args()
 
-    # Check for API key
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print("Error: ANTHROPIC_API_KEY environment variable not set", file=sys.stderr)
+    global USE_API
+    USE_API = args.api
+    if USE_API:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            print("Error: --api needs the ANTHROPIC_API_KEY environment variable", file=sys.stderr)
+            sys.exit(1)
+    # by default Claude is called through the claude CLI (claude -p), with the subscription login
+    elif shutil.which("claude") is None:
+        print("Error: the claude command (Claude Code) is not in PATH. Use --api to call the "
+              "Anthropic API instead.", file=sys.stderr)
         sys.exit(1)
 
     # Scan modes
@@ -1195,8 +1257,8 @@ def main():
                 print("\nCould not find any email addresses.")
                 sys.exit(2)
 
-        except anthropic.APIError as e:
-            print(f"Error calling Claude API: {e}", file=sys.stderr)
+        except ClaudeError as e:
+            print(f"Error calling Claude: {e}", file=sys.stderr)
             sys.exit(1)
 
     # Check if any recipient was already emailed
@@ -1228,7 +1290,7 @@ def main():
             print("\nError: Could not personalize email", file=sys.stderr)
             sys.exit(1)
 
-    except anthropic.APIError as e:
+    except ClaudeError as e:
         print(f"Error personalizing email: {e}", file=sys.stderr)
         sys.exit(1)
 
