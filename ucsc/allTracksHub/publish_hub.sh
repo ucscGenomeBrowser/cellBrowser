@@ -7,7 +7,14 @@ ln -sfn /hive/data/inside/cells/all-tracks-hub /usr/local/apache/htdocs-cells/al
 
 # extra_collections track sources (served at their datasets-relative path): one
 # directory symlink per top-level source dir publishes all of their track files.
-ln -sfn /hive/data/inside/cells/datasets/catlas-decoder /usr/local/apache/htdocs-cells/catlas-decoder
+# catlas/ is also a Cell Browser collection, so htdocs-cells/catlas is a real directory
+# (cbBuild output). Link <dataset>/tracks into it only for the catlas datasets the hub
+# uses (extra_collections roots): cbPush catlas copies whatever is linked here, and the
+# RR push follows the links, so unused downloads must not be linked.
+for ds in $(python3 -c 'import json; c=json.load(open("'"$(dirname "$0")"'/hub_config.json")); print("\n".join(sorted({r["path"].split("/")[1] for e in c["extra_collections"] for r in e["roots"] if r["path"].startswith("catlas/")})))'); do
+    mkdir -p "/usr/local/apache/htdocs-cells/catlas/$ds"
+    ln -sfn "/hive/data/inside/cells/datasets/catlas/$ds/tracks" "/usr/local/apache/htdocs-cells/catlas/$ds/tracks"
+done
 ln -sfn /hive/data/inside/cells/datasets/allen-brain-science /usr/local/apache/htdocs-cells/allen-brain-science
 
 mkdir -p "/usr/local/apache/htdocs-cells/neuro-degen-atac"
