@@ -9350,7 +9350,7 @@ var cellbrowser = function() {
          * define a label for the rows in the expression matrix */
         var geneLabel = "Gene";
         if (db.conf.atacSearch)
-            geneLabel = "peak";
+            geneLabel = "Peak"; // capitalized like "Gene": it is the tab name and starts titles
         if (db.conf.geneLabel)
             geneLabel = db.conf.geneLabel;
         return geneLabel;
