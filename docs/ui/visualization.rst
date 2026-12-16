@@ -134,7 +134,7 @@ Marker Gene Database
    :alt: Browsing curated marker gene databases for a cell type
    :width: 1000
 
-The **Marker Genes** section at the bottom of the **Gene** tab lets you look up
+The **Marker Databases** section at the bottom of the **Gene** tab lets you look up
 known marker genes for a cell type from curated public databases (such as
 CellMarker 2.0 and PanglaoDB) and color the plot by them — a quick way to see
 which clusters express the canonical markers of a given cell type.
