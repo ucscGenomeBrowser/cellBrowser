@@ -7946,13 +7946,13 @@ var cellbrowser = function() {
     }
 
     function buildMarkerSection(htmls) {
-    /* Build the HTML for the "Marker Genes" section in the gene tab */
+    /* Build the HTML for the "Marker Databases" section in the gene tab */
         var markerHelp = "Search curated marker gene databases to find known markers for a cell type. " +
             "Select a database, search for a cell type, then click it to show its marker genes. " +
             "Click any gene to color the plot by that gene.";
 
         htmls.push("<div style='margin-top:8px' id='tpMarkerSection_title'>");
-        htmls.push("<div style='display:inline; padding-left:3px; font-weight:bold'>Marker Genes</div>");
+        htmls.push("<div style='display:inline; padding-left:3px; font-weight:bold'>Marker Databases</div>");
         htmls = htmlAddInfoIcon(htmls, markerHelp);
         htmls.push("</div>"); // tpMarkerSection_title
 
