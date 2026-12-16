@@ -2463,8 +2463,8 @@ var cellbrowser = function() {
             htmls.push("<div id='tpOpenDialogDatasetDesc' style='width:"+tabsWidth+"px; float:right; left: " + (leftPaneWidth + 10) + "px; margin-top: 1em; border: 0'>");
         }
 
-        htmls.push("<div style='text-align:right; margin-bottom:-28px; position:relative; z-index:1'>"+
-            "<button id='tpFavDsBtn' class='btn btn-default btn-xs' style='display:none'></button></div>");
+        htmls.push("<div style='text-align:right; margin-bottom:-28px; position:relative; z-index:1; pointer-events:none'>"+
+            "<button id='tpFavDsBtn' class='btn btn-default btn-xs' style='display:none; pointer-events:auto'></button></div>");
         htmls.push("<div id='tpOpenDialogTabs' style='border: 0'>");
         htmls.push("<ul class='nav nav-tabs'>");
         htmls.push("<li class='active'><a class='tpDatasetTab' id='tabLink1' data-toggle='tab' href='#pane1'>Abstract</a></li>");
