@@ -14099,11 +14099,21 @@ var cellbrowser = function() {
                 guessed = (sampleField!==null);
             }
             let compCands = propEnumFields(2, 20).filter(function(f) { return f.name!==groupField && f.name!==sampleField; });
-            let compareField = propFirstMatch(compCands, cPropCompareRes) || (compCands.length ? compCands[0].name : null);
-            // a perturbation dataset: compare each perturbation with the controls
+            // QC fields (lowQC, doublet calls) are a poor default, use them only if there is nothing else
+            let nonQc = compCands.filter(function(f) { return !cPropQcRe.test(f.name) && !cPropQcRe.test(f.label || ""); });
+            let compareField = propFirstMatch(compCands, cPropCompareRes) ||
+                (nonQc.length ? nonQc[0].name : (compCands.length ? compCands[0].name : null));
+            // a perturbation dataset: compare each perturbation with the controls. The field is the one in
+            // the dataset config or, without one, the field with the fewest values that has guide controls
             let pertInfo = db.conf.perturbationField ? db.findMetaInfo(db.conf.perturbationField) : null;
-            if (pertInfo && pertInfo.type==="enum" && pertInfo.name!==groupField && pertInfo.name!==sampleField &&
-                    pertInfo.valCounts && pertInfo.valCounts.length >= 2 && pertInfo.valCounts.length <= cPropMaxCompare)
+            let pertOk = function(f) {
+                return f && f.type==="enum" && f.name!==groupField && f.name!==sampleField &&
+                    f.valCounts && f.valCounts.length >= 2 && f.valCounts.length <= cPropMaxCompare;
+            };
+            if (!pertOk(pertInfo))
+                pertInfo = propEnumFields(3, cPropMaxCompare).filter(function(f) { return pertOk(f) && propHasGuideControls(f); })
+                    .sort(function(a, b) { return a.valCounts.length - b.valCounts.length; })[0];
+            if (pertOk(pertInfo))
                 compareField = pertInfo.name;
             gProp = {"dataset": db.name, "groupField": groupField, "compareField": compareField, "sampleField": sampleField,
                 "guessed": guessed, "transform": "logit", "orient": "group", "onlySel": false,
@@ -14262,7 +14272,8 @@ var cellbrowser = function() {
             "<p><b>Without a replicate field</b>, or when the compared field changes within a donor (e.g. cell cycle phase), there are no p-values. ",
             "The table then shows the pooled proportions and the observed/expected ratio. A test on the cell counts would treat every cell as ",
             "independent, but cells of one donor are not, and the p-values would be far too small.</p>",
-            "<p><b>Fields with more than "+cPropFewValues+" values</b>, e.g. the targets of a CRISPR screen: every value is compared with a ",
+            "<p><b>Fields with more than "+cPropFewValues+" values, or a perturbation field</b> (one with control guides such as NonTarget or SafeTarget), ",
+            "e.g. the targets of a CRISPR screen: every value is compared with a ",
             "reference, the control values (guessed from names like Non_target or Safe_target) or all other cells. ",
             "If the values change within each sample (cells with different targets in the same animal), the test is paired: in every sample ",
             "with at least "+cPropMinPairCells+" cells on both sides, it takes the proportion of each group among the value's cells minus ",
@@ -14275,6 +14286,7 @@ var cellbrowser = function() {
             "one value, propeller compares the samples with the value against the reference samples. ",
             "The FDR is computed over all values and groups together. Values with fewer cells than the minimum are listed in the table, ",
             "but not tested.</p>",
+            "<p>In the replicated mode, groups with fewer than "+cPropMinGroupCells+" cells are shown but not tested.</p>",
             "<p>Things to check before trusting a result:</p>",
             "<ul><li>The plot uses only the cell annotations, not the expression matrix.</li>",
             "<li>The proportions mean something only if the cells were not subsampled per cluster, sorted or enriched for some populations, ",
@@ -14329,7 +14341,7 @@ var cellbrowser = function() {
         let runId = gProp.runId = (gProp.runId || 0) + 1;
         Promise.all(names.map(function(n) { return promiseMeta(n); })).then(function(infos) {
             if (runId!==gProp.runId) return; // the settings changed while loading
-            if (infos[1].valCounts.length <= cPropFewValues) {
+            if (!propUseRefMode(infos[1])) {
                 gProp.res = propCompute(infos[0], infos[1], infos.length > 2 ? infos[2] : null);
                 propDraw();
                 return;
@@ -14477,8 +14489,14 @@ var cellbrowser = function() {
         if (minN===2)
             res.warnings.push("Low power: some compared values have only 2 samples.");
         try {
-            // only the groups that have cells, e.g. with "only the selected cells", count for the statistics
-            let present = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0; });
+            // only the groups with enough cells are tested. With a few cells, the 0.5 pseudocount of the logit
+            // decides the result, and a group of 10 cells can come out as the top hit.
+            let present = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] >= cPropMinGroupCells; });
+            let small = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0 && res.groupTotals[g] < cPropMinGroupCells; });
+            res.untested = new Set(small);
+            if (small.length > 0)
+                res.warnings.push(small.length+(small.length===1 ? " group has" : " groups have")+" fewer than "+cPropMinGroupCells+
+                    " cells and "+(small.length===1 ? "was" : "were")+" not tested: "+small.map(function(g) { return res.groupLabels[g]; }).join(", "));
             let sub = res.counts.map(function(row) { return present.map(function(g) { return row[g]; }); });
             let st = cbStats.propeller(sub, res.levelOfSample, {"transform": gProp.transform, "pseudocount": 0.5});
             if (st && !st.error) {
@@ -14614,6 +14632,8 @@ var cellbrowser = function() {
     }
 
     var cPropTopGroups = 20; // with more groups, only the ones with the strongest effect are shown
+    var cPropMaxStack = 40;  // the composition view stacks up to this many groups before it merges the rest
+    var cPropMinGroupCells = 20; // replicated mode: groups with fewer cells are shown but not tested
 
     function propGroupEffect(res, g, levels) {
         /* how strongly the composition of group g differs, larger = stronger: the p-value if there is one,
@@ -14636,14 +14656,16 @@ var cellbrowser = function() {
     function propShownGroups(res, allGroups, levels) {
         /* all groups or, if there are many, the strongest ones plus the ones the user added. Fills the note above the chart. */
         let note = $("#tpPropTopNote");
-        if (allGroups.length <= cPropTopGroups) {
+        // the composition view stacks the groups, so leaving some out hides part of every bar: allow more there
+        let maxShown = (gProp.orient==="level") ? cPropMaxStack : cPropTopGroups;
+        if (allGroups.length <= maxShown) {
             note.empty().removeAttr("data-key");
             return allGroups;
         }
         let eff = {};
         for (let g of allGroups) eff[g] = propGroupEffect(res, g, levels);
         let sorted = allGroups.slice().sort(function(a, b) { return eff[b] - eff[a]; });
-        let shown = sorted.slice(0, cPropTopGroups);
+        let shown = sorted.slice(0, maxShown);
         let names = res.groupInfo.valCounts.map(function(v) { return String(v[0]); });
         let added = [];
         for (let name of (gProp.gAdd || [])) {
@@ -14653,10 +14675,10 @@ var cellbrowser = function() {
         }
         let groupName = res.groupInfo.label || res.groupInfo.name;
         let how = (res.mode==="A" && res.stats) ? "lowest p-value" : "largest observed/expected ratio";
-        let text = "Showing the "+cPropTopGroups+" of "+allGroups.length.toLocaleString("en-US")+" values of "+htmlEscape(groupName)+
+        let text = "Showing the "+maxShown+" of "+allGroups.length.toLocaleString("en-US")+" values of "+htmlEscape(groupName)+
             " with the strongest effect ("+how+")"+(added.length ? " and "+added.length+" that you added" : "")+". ";
         // the search box is built once for these settings, so it stays open while the user adds values
-        let key = [res.groupInfo.name, res.compInfo.name, res.sampleInfo ? res.sampleInfo.name : "", gProp.onlySel, gProp.transform].join("|");
+        let key = [res.groupInfo.name, res.compInfo.name, res.sampleInfo ? res.sampleInfo.name : "", gProp.onlySel, gProp.transform, maxShown].join("|");
         if (note.attr("data-key")===key) {
             $("#tpPropTopText").html(text);
             return shown.concat(added);
@@ -14666,7 +14688,7 @@ var cellbrowser = function() {
             "<button id='tpPropGroupSearchBtn'>Search other values...</button>"+
             "<div id='tpPropGroupSearchWrap' style='margin-top:4px; max-width:700px"+(added.length ? "" : "; display:none")+"'>"+
             "<select id='tpPropGroupAdd' multiple></select></div>");
-        let others = sorted.slice(cPropTopGroups);
+        let others = sorted.slice(maxShown);
         localSelectize($("#tpPropGroupAdd"), {
             plugins: ["remove_button"], maxOptions: 200, placeholder: "Type to search the other values of "+groupName,
             options: others.map(function(g) {
@@ -14712,7 +14734,8 @@ var cellbrowser = function() {
         let rows = [];
         for (let gi=0; gi < groups.length; gi++) {
             let g = groups[gi];
-            let row = {"g": g, "label": res.groupLabels[g], "n": res.groupTotals[g], "unstable": res.groupTotals[g] < 0.02*res.total};
+            let row = {"g": g, "label": res.groupLabels[g], "n": res.groupTotals[g], "unstable": res.groupTotals[g] < 0.02*res.total,
+                "untested": !!(res.untested && res.untested.has(g))};
             if (res.mode==="A") {
                 row.vals = levels.map(function(l, li) { return res.meanProps[li][g]; });
                 if (res.stats && res.stats.groups[g]) {
@@ -14766,11 +14789,15 @@ var cellbrowser = function() {
             h.push("<tr class='tpPropRow' data-g='"+r.g+"' style='cursor:pointer'>");
             for (let col of cols) {
                 let v = getVal(r, col), txt;
-                if (col.key==="label") txt = htmlEscape(v)+(r.unstable ? " <span style='color:#a60' title='Less than 2% of all cells: proportions of small groups are unreliable'>(unstable)</span>" : "");
+                if (col.key==="label") txt = htmlEscape(v)+
+                    (r.untested ? " <span style='color:#a60' title='Fewer than "+cPropMinGroupCells+" cells: not tested'>(not tested)</span>" :
+                    (r.unstable ? " <span style='color:#a60' title='Less than 2% of all cells: proportions of small groups are unreliable'>(unstable)</span>" : ""));
                 else if (col.key==="p" || col.key==="padj") txt = propFmtP(v);
                 else if (col.pct) txt = (100*v).toFixed(1);
                 else if (col.key==="n") txt = v.toLocaleString("en-US");
-                else txt = (v===undefined || isNaN(v)) ? "" : v.toFixed(2);
+                else if (col.key==="ratio" && v===Infinity)
+                    txt = "<span title='The group has no cells in the samples of one of the compared values, so the ratio has no finite value'>&infin;</span>";
+                else txt = (v===undefined || isNaN(v) || !isFinite(v)) ? "" : v.toFixed(2);
                 h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+txt+"</td>");
             }
             if (res.mode==="A") h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+res.nPerLevel.join(" / ")+"</td>");
@@ -14902,13 +14929,40 @@ var cellbrowser = function() {
     var cPropMaxPicks = 40;       // values in the bar chart, at most
     var cPropPageSize = 100;      // table rows per page
     var cPropEps = 0.001;         // added to both proportions of the log2 ratio, so 0 does not give -Infinity
-    var cPropControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|controls?$|ctrls?$|ntc?$|scrambl|wild[-_ ]?type|wt$|untreated$|vehicle$|dmso$|mock$)/i;
+    // control value names. A value that lists several guides ("NonTarget2|Tcf4_2") is a control only if every guide is one.
+    var cPropControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|neg[-_ ]?backbone|e?gfp$|controls?$|ctrls?$|ntc?$|scrambl|wild[-_ ]?type|wt$|untreated$|vehicle$|dmso$|mock$)/i;
+    // the subset that only occurs in CRISPR screens: a field with one of these is compared with its controls
+    var cPropGuideControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|neg[-_ ]?backbone|ntc?$|scrambl)/i;
+    var cPropGuideSepRe = /\s*[|,;+]\s*/;
+    var cPropQcRe = /qc|doublet|singlet|demux|^keep$|filter|^pass/i;
     var cPropIgnoreRe = /^(unassigned|multiple|multiplets?|doublets?|unknown|undetermined|ambiguous|none|na|n\/a|nan|null|)$/i;
 
+    function propIsControlName(name, re) {
+        /* true if name, or every guide of a name like "NonTarget1|NonTarget2", matches re */
+        let parts = String(name).split(cPropGuideSepRe);
+        return parts.every(function(p) { return re.test(p); });
+    }
+
+    function propHasGuideControls(info) {
+        /* true if a value of the field is a CRISPR control guide, e.g. NonTarget1 or SafeTarget */
+        return info.valCounts.some(function(v) { return propIsControlName(v[0], cPropGuideControlRe); });
+    }
+
+    function propUseRefMode(info) {
+        /* compare every value with a reference (the controls) instead of the normal bar chart: with many values,
+         * or with 3 or more values in a perturbation field. With 2 values the normal chart is the same comparison. */
+        let n = info.valCounts.length;
+        if (n > cPropFewValues)
+            return true;
+        if (n < 3)
+            return false;
+        return info.name===db.conf.perturbationField || propHasGuideControls(info);
+    }
+
     function propIsMany() {
-        /* true if the compared field has too many values for the normal bar chart */
+        /* true if the compared field is shown as comparisons with a reference, not as the normal bar chart */
         let info = gProp.compareField ? db.findMetaInfo(gProp.compareField) : null;
-        return !!info && info.valCounts.length > cPropFewValues;
+        return !!info && !!info.valCounts && propUseRefMode(info);
     }
 
     function propValueNames(info) {
@@ -14919,7 +14973,7 @@ var cellbrowser = function() {
         /* the indexes of the values with these names or, if names is null, of the values whose name matches re */
         let out = [];
         propValueNames(info).forEach(function(name, i) {
-            if (names ? names.indexOf(name)!==-1 : re.test(name))
+            if (names ? names.indexOf(name)!==-1 : propIsControlName(name, re))
                 out.push(i);
         });
         return out;
@@ -15404,6 +15458,7 @@ var cellbrowser = function() {
         let how = res.hasP ? "lowest p-value" : "largest ratio";
         $("#tpPropTopText").html(gProp.picksUser ?
             "Showing the "+(gProp.picks || []).length+" values of "+compName+" that you chose, of "+res.nTested.toLocaleString("en-US")+" tested." :
+            res.nTested <= cPropDefaultPicks ? "Showing all "+res.nTested.toLocaleString("en-US")+" tested values of "+compName+"." :
             "Showing the "+Math.min(cPropDefaultPicks, res.nTested)+" of "+res.nTested.toLocaleString("en-US")+" values of "+compName+
             " with the strongest effect ("+how+"). Type in the box below to add others.");
     }
