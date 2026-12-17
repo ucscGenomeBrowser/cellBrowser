@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""
+Build the gene tracks for the Cell Browser's genome tracks panel (igv.js,
+cb.conf showIgv=on): one transcript per gene, so the track stays thin.
+
+For each assembly below this finds the newest gene table on the public MySQL
+server, so never a gene set newer than what users see in the Genome Browser,
+keeps one transcript per gene and writes a bigBed with a name index plus a
+trix index for the search box, into genes/igv/ of cells-test. A tracks.json next to them
+tells the page which file and label to use per assembly, so a new GENCODE
+release reaches users without a Cell Browser code release. hg38 uses MANE
+from hgdownload, which otto already keeps current, so only its manifest entry
+is written here.
+
+Which transcript is kept:
+  GENCODE  per gene ID: the Ensembl_canonical tag, then appris_principal_1
+           (older releases, e.g. mm10's last one M25, have no canonical tag),
+           then coding before non-coding, longest CDS, longest transcript
+  RefSeq   per symbol: NM_, NR_, XM_, XR_ in that order, then a main
+           chromosome before _alt/_random, longest CDS, longest transcript
+
+An assembly is rebuilt only when its source changed: a new GENCODE version,
+or a newer update time of the RefSeq table. Nothing is printed when nothing
+changed, so the quarterly otto cron only mails cells@ when there is news.
+
+New files are written under temporary names and renamed into place, then the
+manifest, so a page never reads half a file. Files of the previous build are
+kept until the next one, for pages that loaded the old manifest.
+
+genes/ is copied to cells-beta, and from there to cells.ucsc.edu, by every
+cbPush, whatever dataset it is given. The script says so when cells-beta is
+behind.
+
+  cbIgvGenes                rebuild what changed
+  cbIgvGenes -n             only show what would be rebuilt
+  cbIgvGenes -f mm39        rebuild mm39 even if unchanged
+"""
+
+import argparse, json, os, re, subprocess, sys, tempfile
+
+OUTDIR = "/usr/local/apache/htdocs-cells/genes/igv"
+BETADIR = "/usr/local/apache/htdocs-cells-beta/genes/igv"
+BINDIR = "/cluster/bin/x86_64"
+# the RR's databases, so a track never shows a gene set that is not public yet
+MYSQL_HOST = "genome-mysql.gi.ucsc.edu"
+MANIFEST = "tracks.json"
+
+# db -> (kind, label). gencode-lift37: the GRCh37 lift of the human releases.
+ASSEMBLIES = {
+    "hg19": ("gencode-lift37", "GENCODE"),
+    "mm10": ("gencode", "GENCODE"),
+    "mm39": ("gencode", "GENCODE"),
+    "mm9": ("refGene", "RefSeq"),
+    "danRer11": ("ncbiRefSeq", "NCBI RefSeq"),
+}
+
+HGDOWNLOAD = "https://hgdownload.soe.ucsc.edu"
+MANE = {"name": "MANE", "url": HGDOWNLOAD+"/gbdb/hg38/mane/mane.bb",
+        "trix": HGDOWNLOAD+"/gbdb/hg38/mane/mane.ix", "labelField": "geneName2"}
+MANE_README = "/gbdb/hg38/mane/README_versions.txt"
+
+# a new build with fewer genes than this fraction of the old one is refused
+MIN_KEEP = 0.8
+MIN_GENES = 10000
+
+AS_FILE = """table cbGene
+"Cell Browser gene model, one transcript per gene"
+    (
+    string chrom;       "Chromosome"
+    uint   chromStart;  "Start position"
+    uint   chromEnd;    "End position"
+    string name;        "Gene symbol"
+    uint   score;       "Not used"
+    char[1] strand;     "+ or -"
+    uint   thickStart;  "Start of the coding region"
+    uint   thickEnd;    "End of the coding region"
+    uint   reserved;    "Not used"
+    int    blockCount;  "Number of exons"
+    int[blockCount] blockSizes;  "Exon sizes"
+    int[blockCount] chromStarts; "Exon starts relative to chromStart"
+    string geneId;      "GENCODE gene ID, or RefSeq transcript accession"
+    )
+"""
+
+GP_COLS = "chrom,strand,txStart,txEnd,cdsStart,cdsEnd,exonStarts,exonEnds"
+
+def sqlRows(db, query):
+    " rows of a query on the public MySQL server, as lists of strings "
+    out = subprocess.run(["mysql", "-h", MYSQL_HOST, "-u", "genome", "-A", "-N", "-B", "-e", query, db], check=True,
+            stdout=subprocess.PIPE, universal_newlines=True).stdout
+    return [line.split("\t") for line in out.splitlines()]
+
+def gencodeVersion(db, kind):
+    " the newest GENCODE version with all three tables we need, e.g. V50lift37 or VM39 "
+    tables = set(r[0] for r in sqlRows(db, "show tables like 'wgEncodeGencode%'"))
+    versions = []
+    for t in tables:
+        m = re.match(r"wgEncodeGencodeComp(V(M?)(\d+)(lift37)?)$", t)
+        if not m or (kind=="gencode-lift37")!=(m.group(4) is not None):
+            continue
+        ver = m.group(1)
+        if "wgEncodeGencodeAttrs"+ver in tables and "wgEncodeGencodeTag"+ver in tables:
+            versions.append((int(m.group(3)), ver))
+    if not versions:
+        raise Exception("%s: no GENCODE tables found" % db)
+    return max(versions)[1]
+
+def tableTime(db, table):
+    " last update of a table, as 2020-08-22 "
+    rows = sqlRows("information_schema", "select update_time from tables where table_schema='%s' and table_name='%s'"
+            % (db, table))
+    if not rows or rows[0][0]=="NULL":
+        raise Exception("%s.%s: no such table or no update time" % (db, table))
+    return rows[0][0].split()[0]
+
+def sourceOf(db):
+    " (version, file base name, label) of the current source of an assembly "
+    kind, label = ASSEMBLIES[db]
+    if kind.startswith("gencode"):
+        ver = gencodeVersion(db, kind)
+        verLabel = ver[1:]   # 50lift37, M39
+        return ver, "%s.gencode-%s" % (db, verLabel), "%s %s" % (label, verLabel)
+    date = tableTime(db, kind)
+    return date, "%s.%s-%s" % (db, kind, date), label
+
+def gencodeRows(db, ver):
+    " (key, rank, gene) per transcript; key is the gene ID "
+    q = ("select a.geneName,a.geneId,%s,group_concat(t.tag) from wgEncodeGencodeComp%s c "
+         "join wgEncodeGencodeAttrs%s a on a.transcriptId=c.name "
+         "left join wgEncodeGencodeTag%s t on t.transcriptId=c.name and t.tag in ('Ensembl_canonical','appris_principal_1') "
+         "group by c.name") % (",".join("c."+c for c in GP_COLS.split(",")), ver, ver, ver)
+    for r in sqlRows(db, q):
+        sym, geneId, gp, tags = r[0], r[1], r[2:10], r[10]
+        rank = ("Ensembl_canonical" in tags, "appris_principal_1" in tags)
+        yield geneId, rank, sym, geneId, gp
+
+def refSeqRows(db, table):
+    " (key, rank, gene) per transcript; key is the symbol "
+    order = {"NM_": 4, "NR_": 3, "XM_": 2, "XR_": 1}
+    for r in sqlRows(db, "select name2,name,%s from %s" % (GP_COLS, table)):
+        sym, acc, gp = r[0], r[1], r[2:10]
+        rank = (order.get(acc[:3], 0), "_" not in gp[0])
+        yield sym, rank, sym, acc, gp
+
+def toBed(sym, geneId, gp):
+    " BED12+1 fields from genePred columns "
+    chrom, strand, txStart, txEnd, cdsStart, cdsEnd, exonStarts, exonEnds = gp
+    txStart = int(txStart)
+    starts = [int(x) for x in exonStarts.rstrip(",").split(",")]
+    ends = [int(x) for x in exonEnds.rstrip(",").split(",")]
+    # bigBed names and trix words split on whitespace; a few symbols have a space ("si: ch211-...")
+    sym = re.sub(r"\s", "", sym)
+    return [chrom, txStart, int(txEnd), sym, 0, strand, int(cdsStart), int(cdsEnd), 0, len(starts),
+            ",".join(str(e-s) for s, e in zip(starts, ends)),
+            ",".join(str(s-txStart) for s in starts), geneId]
+
+def pickGenes(rows):
+    " one BED line per gene: the transcript with the best rank, then coding, longest CDS, longest transcript "
+    best = {}
+    for key, rank, sym, geneId, gp in rows:
+        cdsLen = int(gp[5])-int(gp[4])
+        score = rank + (cdsLen>0, cdsLen, int(gp[3])-int(gp[2]))
+        if key not in best or score>best[key][0]:
+            best[key] = (score, sym, geneId, gp)
+    beds = [toBed(sym, geneId, gp) for score, sym, geneId, gp in best.values()]
+    beds.sort(key=lambda b: (b[0], b[1]))
+    return beds
+
+def build(db, ver, tmpDir, base):
+    " write base.bb/.ix/.ixx into tmpDir, return the gene count "
+    kind = ASSEMBLIES[db][0]
+    rows = gencodeRows(db, ver) if kind.startswith("gencode") else refSeqRows(db, kind)
+    beds = pickGenes(rows)
+
+    p = os.path.join(tmpDir, base)
+    with open(p+".bed", "w") as f:
+        for b in beds:
+            f.write("\t".join(str(x) for x in b)+"\n")
+    with open(p+".sizes", "w") as f:
+        for r in sqlRows(db, "select chrom,size from chromInfo"):
+            f.write("\t".join(r)+"\n")
+    asPath = os.path.join(tmpDir, "cbGene.as")
+    with open(asPath, "w") as f:
+        f.write(AS_FILE)
+    subprocess.run([BINDIR+"/bedToBigBed", "-type=bed12+1", "-as="+asPath, "-tab", "-extraIndex=name",
+        p+".bed", p+".sizes", p+".bb"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    # trix: the symbol, findable by itself and by its gene ID without the version
+    words = set()
+    for b in beds:
+        words.add("%s\t%s %s" % (b[3], b[3], re.sub(r"\.[0-9_]+$", "", b[12])))
+    with open(p+".ixInput", "w") as f:
+        f.write("\n".join(sorted(words))+"\n")
+    subprocess.run([BINDIR+"/ixIxx", p+".ixInput", p+".ix", p+".ixx"], check=True)
+    return len(beds)
+
+def maneEntry():
+    " the hg38 entry, with the MANE version from gbdb when it can be read "
+    entry = dict(MANE)
+    try:
+        for line in open(MANE_README):
+            if line.startswith("MANE Version"):
+                entry["name"] = "MANE "+line.split("\t")[1].strip()
+    except OSError:
+        pass
+    return entry
+
+def readManifest(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def writeJson(path, data):
+    " write a file next to path and rename it into place "
+    tmp = path+".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o664)
+    os.replace(tmp, path)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dbs", nargs="*", help="assemblies to look at, default: all of "+" ".join(ASSEMBLIES))
+    parser.add_argument("-o", "--outDir", default=OUTDIR, help="output directory, default %(default)s")
+    parser.add_argument("-f", "--force", action="store_true", help="rebuild even if the source did not change")
+    parser.add_argument("-n", "--dryRun", action="store_true", help="only show what would be rebuilt")
+    args = parser.parse_args()
+
+    for db in args.dbs:
+        if db not in ASSEMBLIES:
+            parser.error("unknown assembly %s, known: %s" % (db, " ".join(ASSEMBLIES)))
+    dbs = args.dbs or list(ASSEMBLIES)
+
+    outDir = args.outDir
+    manPath = os.path.join(outDir, MANIFEST)
+    old = readManifest(manPath)
+    new = dict(old)
+    new["hg38"] = maneEntry()
+
+    todo = []
+    for db in dbs:
+        ver, base, label = sourceOf(db)
+        prev = old.get(db, {})
+        upToDate = prev.get("version")==ver and os.path.exists(os.path.join(outDir, prev.get("file", "")))
+        if upToDate and not args.force:
+            continue
+        todo.append((db, ver, base, label))
+        print("%s: %s -> %s" % (db, prev.get("version", "none"), ver))
+
+    if args.dryRun:
+        return
+    if not todo and new==old:
+        return
+
+    os.makedirs(outDir, exist_ok=True)
+    failed = []
+    with tempfile.TemporaryDirectory(dir=outDir, prefix=".build.") as tmpDir:
+        for db, ver, base, label in todo:
+            try:
+                count = build(db, ver, tmpDir, base)
+            except (subprocess.CalledProcessError, Exception) as e:
+                err = getattr(e, "stderr", None)
+                print("%s: build failed: %s %s" % (db, e, (err or b"").decode(errors="replace").strip()),
+                    file=sys.stderr)
+                failed.append(db)
+                continue
+            oldCount = old.get(db, {}).get("genes", 0)
+            if count<MIN_GENES or count<MIN_KEEP*oldCount:
+                print("%s: only %d genes, previous build had %d; not replacing it" % (db, count, oldCount),
+                    file=sys.stderr)
+                failed.append(db)
+                continue
+            for ext in (".bb", ".ix", ".ixx"):
+                os.chmod(os.path.join(tmpDir, base+ext), 0o664)
+                os.replace(os.path.join(tmpDir, base+ext), os.path.join(outDir, base+ext))
+            new[db] = {"name": label, "file": base+".bb", "trix": base+".ix", "version": ver, "genes": count}
+            print("%s: %s, %d genes" % (db, base+".bb", count))
+
+    writeJson(manPath, new)
+
+    # remove builds that neither the new nor the old manifest points to
+    keep = set()
+    for man in (old, new):
+        for entry in man.values():
+            if "file" in entry:
+                keep.add(entry["file"].rsplit(".", 1)[0])
+    for fname in os.listdir(outDir):
+        stem, ext = os.path.splitext(fname)
+        if ext in (".bb", ".ix", ".ixx") and stem not in keep:
+            os.remove(os.path.join(outDir, fname))
+
+    if outDir==OUTDIR and readManifest(os.path.join(BETADIR, MANIFEST))!=new:
+        print("cells-beta has not got these yet; the next cbPush copies genes/igv there.")
+    if failed:
+        sys.exit(1)
+
+if __name__=="__main__":
+    main()

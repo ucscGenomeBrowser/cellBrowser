@@ -5511,6 +5511,12 @@ var cellbrowser = function() {
        var rendererWidth = window.innerWidth - legendBarWidth - rendererLeft;
        var legendBarLeft = rendererWidth+metaBarMargin+metaBarWidth;
 
+       // the genome tracks panel, if open, is under the plot
+       var trkHeight = trkPaneHeight();
+       rendererHeight -= trkHeight;
+       if (trkHeight!==0)
+           trkPlacePane(rendererLeft, menuBarHeight+toolBarHeight+rendererHeight, rendererWidth, trkHeight);
+
        //var heatWidth, heatHeight;
        //if (db && db.heatmap) {
             //heatWidth = rendererWidth;
@@ -6307,6 +6313,7 @@ var cellbrowser = function() {
             buildLegendBar();
             renderer.hideFlipbook();
             onDone();
+            trkShowLocus(trkLocusOf(locusStr));
 
             // update the "recent genes" div
             for (var i = 0; i < gRecentGenes.length; i++) {
@@ -6323,7 +6330,7 @@ var cellbrowser = function() {
             // make sure that recent genes table has symbol and Id
             var locusWithSym = locusStr;
             if (db.isAtacMode()) {
-                for (let qg of db.conf.quickGenes) {
+                for (let qg of (db.conf.quickGenes || [])) {
                     if (qg[0]===locusStr) {
                         geneDesc = qg[1];
                         //selectizeSetValue(geneDesc);
@@ -9196,6 +9203,7 @@ var cellbrowser = function() {
                setTimeout(function(){ showIntro(true); }, 3000); // shown after 5 secs
         }
         urlViewOpenFromUrl();
+        trkOpenFromUrl();
     }
 
     function loadDataset(datasetName, resetVars, md5) {
@@ -9214,6 +9222,7 @@ var cellbrowser = function() {
         // selection, results, and the gene badge belong to the old dataset and
         // must not carry over (stale chips with no cells, a leftover gene badge).
         deOnDatasetChange();
+        trkOnDatasetChange();
 
         if (db!==null && db.heatmap)
             removeHeatmap();
@@ -9737,6 +9746,7 @@ var cellbrowser = function() {
         peakListShowTitle(gene.sym, gene.chrom, gene.chromStart);
         peakListShowRanges(gene.chrom, peaksInView.ranges, gene.chromStart);
         changeUrl({"locusGene":geneId});
+        trkShowGeneRegion(peaksInView.pos, gene.chromStart);
     }
 
     function updatePeakListCheckboxes(rangeStr) {
@@ -10030,9 +10040,14 @@ var cellbrowser = function() {
     }
 
     function addIgvTracks(stanzas, baseUrl, tracks) {
-        /* append {url, name} for all stanzas with a bigDataUrl of a type IGV can load to tracks.
-         * Subtracks that are off by default ('parent x off') are skipped, like on the UCSC Genome Browser */
-        for (var st of stanzas) {
+        /* append {url, name, type, color, group} for all stanzas with a bigDataUrl of a type IGV can load to
+         * tracks. group is the shortLabel of the parent track (composite or supertrack), if it is in the same
+         * file. Subtracks that are off by default ('parent x off') are skipped, like on the UCSC Genome Browser */
+        var labels = {};
+        for (var st of stanzas)
+            if (st.track)
+                labels[st.track] = st.shortLabel || st.track;
+        for (st of stanzas) {
             if (!st.track || !st.bigDataUrl || !st.type)
                 continue;
             var type = st.type.split(/\s+/)[0];
@@ -10041,7 +10056,9 @@ var cellbrowser = function() {
             if (st.parent && st.parent.split(/\s+/)[1]==="off")
                 continue;
             var name = (st.shortLabel || st.track).replace(/,/g, " ");
-            tracks.push({url:new URL(st.bigDataUrl, baseUrl).href, name:name});
+            var parent = st.parent ? st.parent.split(/\s+/)[0] : "";
+            tracks.push({url:new URL(st.bigDataUrl, baseUrl).href, name:name, type:type,
+                color:st.color || null, group:labels[parent] || parent});
         }
     }
 
@@ -10210,6 +10227,500 @@ var cellbrowser = function() {
         }
         await sendToIgv();
         return false;
+    }
+
+    // ---- Genome tracks panel: the tracks of the dataset's track hub, shown with igv.js in a panel under the
+    // plot. On for a site with showIgv=on in cb.conf, for datasets that have a hub.txt (hubUrl) and a ucscDb.
+    // ext/igv.min.js is an unchanged copy of kent's src/hg/js/igv.min.js (igv.js 3.2.5). It is not in
+    // index.html, it is only loaded when the panel opens. ----
+
+    var gTrk = null;           // {open, height, browser, tracks (all of the hub), shown (urls), noMove}
+    var gTrkLocus = null;      // the last gene or peak region, where the panel opens
+    var cTrkTypes = ["bigWig", "bigBed", "bigNarrowPeak", "bigGenePred"]; // hub track types the panel shows
+    var cTrkMaxDefault = 12;   // tracks shown when the panel opens for a dataset for the first time
+    var cTrkMinHeight = 120;
+    var cTrkDefHeight = 300;
+    var cTrkDownload = "https://hgdownload.soe.ucsc.edu";
+    // the gene annotation track of each assembly is listed in genes/igv/tracks.json, written by ucsc/cbIgvGenes:
+    // one transcript per gene, so the track stays thin, and MANE for hg38. Loaded once per page.
+    var gTrkGeneManifest = null;
+
+    function cbIgvEnabled() {
+        /* Is the genome tracks panel turned on for this site? Gated behind "showIgv" in cb.conf, like
+         * showDiffExp, and off by default. */
+        if (gClientConf === null)
+            return false;
+        var v = (gClientConf["showIgv"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
+    function trkAvailable() {
+        /* the panel can be shown for the current dataset */
+        return cbIgvEnabled() && db!==null && db.conf && db.conf.metaFields && db.conf.ucscDb &&
+            hubTxtUrl(loadedHubConf())!==null;
+    }
+
+    function trkIsOpen() {
+        return gTrk!==null && gTrk.open;
+    }
+
+    function trkPaneHeight() {
+        /* height of the panel, 0 if it is closed. resizeDivs() makes the plot smaller by this much. */
+        return trkIsOpen() ? gTrk.height : 0;
+    }
+
+    function trkStoreGet(key) {
+        try {
+            return JSON.parse(localStorage.getItem("trk|"+key));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function trkStoreSet(key, val) {
+        try {
+            localStorage.setItem("trk|"+key, JSON.stringify(val));
+        } catch (e) {
+            // localStorage blocked or full: the setting is not remembered
+        }
+    }
+
+    function trkStatus(msg) {
+        $("#tpTrkStatus").text(msg);
+    }
+
+    function trkPlacePane(left, top, width, height) {
+        /* called by resizeDivs() */
+        var el = getById("tpTrkPane");
+        if (!el)
+            return;
+        el.style.left = left+"px";
+        el.style.top = top+"px";
+        el.style.width = width+"px";
+        el.style.height = height+"px";
+        if (gTrk.browser && gTrk.lastWidth!==width) {
+            gTrk.lastWidth = width;
+            gTrk.browser.resize();
+        }
+    }
+
+    function trkBuildPane() {
+        $("#tpTrkPane").remove();
+        var h = [];
+        h.push("<div id='tpTrkPane' style='position:absolute; display:flex; flex-direction:column; background:white; "+
+            "border-top:1px solid #bbb; z-index:10'>");
+        h.push("<div id='tpTrkResizer' title='Drag to change the height of the tracks panel' "+
+            "style='flex:none; height:6px; cursor:row-resize; background:#e4e4e4'></div>");
+        h.push("<div style='flex:none; padding:3px 6px; font-size:13px; display:flex; align-items:center; gap:8px'>");
+        h.push("<b>Genome tracks</b><span style='color:#666'>"+htmlEscape(db.conf.ucscDb)+"</span>");
+        h.push("<button id='tpTrkChoose' class='ui-button ui-widget ui-corner-all' style='padding:1px 8px' "+
+            "title='Choose the tracks to show from this dataset&apos;s track hub'>Tracks...</button>");
+        h.push("<a id='tpTrkUcsc' target=_blank href='"+htmlEscape(makeHubUrl(null))+"'>Open on UCSC Genome Browser</a>");
+        h.push("<span id='tpTrkStatus' style='color:#666'></span>");
+        h.push("<span style='flex:1'></span>");
+        h.push("<a href='#' id='tpTrkClose' title='Close the tracks panel' style='font-size:16px; text-decoration:none'>&#x2715;</a>");
+        h.push("</div>");
+        h.push("<div id='tpTrkIgv' style='flex:1; overflow-y:auto; overflow-x:hidden'></div>");
+        h.push("</div>");
+        $(document.body).append(h.join(""));
+        $("#tpTrkResizer").on("mousedown", trkOnResizerDown);
+        $("#tpTrkChoose").click(function() { trkShowChooser(); });
+        $("#tpTrkClose").click(function(ev) { ev.preventDefault(); trkClose(); });
+    }
+
+    function trkOnResizerDown(ev) {
+        /* drag the top edge of the panel. The plot is only resized when the mouse is released. */
+        ev.preventDefault();
+        var paneEl = getById("tpTrkPane");
+        var bottom = window.innerHeight;
+        var maxHeight = window.innerHeight - menuBarHeight - toolBarHeight - 150;
+        function onMove(e) {
+            var hgt = Math.max(cTrkMinHeight, Math.min(maxHeight, bottom - e.clientY));
+            paneEl.style.top = (bottom-hgt)+"px";
+            paneEl.style.height = hgt+"px";
+            gTrk.height = hgt;
+        }
+        function onUp() {
+            $(document).off("mousemove", onMove).off("mouseup", onUp);
+            trkStoreSet("height", gTrk.height);
+            resizeDivs();
+        }
+        $(document).on("mousemove", onMove).on("mouseup", onUp);
+    }
+
+    function trkLoadLib(onDone) {
+        /* load ext/igv.min.js once, then call onDone(true), or onDone(false) if it could not be loaded */
+        if (window.igv)
+            return onDone(true);
+        var s = document.createElement("script");
+        s.src = "ext/igv.min.js";
+        s.onload = function() { onDone(true); };
+        s.onerror = function() { onDone(false); };
+        document.head.appendChild(s);
+    }
+
+    function trkOpen() {
+        if (!trkAvailable())
+            return;
+        if (gTrk===null)
+            gTrk = {height: trkStoreGet("height") || cTrkDefHeight};
+        if (gTrk.open)
+            return;
+        gTrk.open = true;
+        gTrk.browser = null;
+        gTrk.lastWidth = null;
+        trkBuildPane();
+        changeUrl({"tracks":"1"});
+        resizeDivs();
+        trkStatus("Loading...");
+        var dsName = db.name;
+        trkLoadLib(function(ok) {
+            if (!trkIsOpen() || db.name!==dsName)
+                return;
+            if (!ok)
+                trkStatus("Could not load ext/igv.min.js.");
+            else
+                trkStart();
+        });
+    }
+
+    function trkClose(keepUrl) {
+        if (!trkIsOpen())
+            return;
+        if (gTrk.browser)
+            igv.removeBrowser(gTrk.browser);
+        gTrk.browser = null;
+        gTrk.open = false;
+        $("#tpTrkPane").remove();
+        $("#tpTrkChooser").remove();
+        if (!keepUrl)
+            changeUrl({"tracks":null});
+        resizeDivs();
+    }
+
+    function trkOnDatasetChange() {
+        /* called by loadDataset(): the tracks belong to the old dataset */
+        trkClose(true);
+        gTrkLocus = null;
+    }
+
+    function trkOpenFromUrl() {
+        /* at page load: open the panel if the URL has tracks=1 */
+        if (getVar("tracks")!==undefined)
+            trkOpen();
+    }
+
+    function trkClusterColors() {
+        /* {cluster label: "#rrggbb"}, the colors of the label field on the plot, for the tracks */
+        var fieldName = db.conf.labelField || db.conf.clusterField;
+        var metaInfo = fieldName ? db.findMetaInfo(fieldName) : null;
+        if (!metaInfo || metaInfo.type!=="enum" || !metaInfo.ui)
+            return {};
+        var colors = getFieldColors(metaInfo);
+        var res = {};
+        for (var i=0; i<metaInfo.valCounts.length; i++) {
+            res[metaInfo.valCounts[i][0]] = "#"+colors[i];
+            if (metaInfo.ui.shortLabels && metaInfo.ui.shortLabels[i])
+                res[metaInfo.ui.shortLabels[i]] = "#"+colors[i];
+        }
+        return res;
+    }
+
+    function trkMatchCluster(trackName, clusterColors) {
+        /* the longest cluster label that is a whole word in the track name, e.g. "MOL" in "ATAC - MOL (BA4)",
+         * or null */
+        var best = null;
+        for (var label in clusterColors) {
+            if (label.length < 2 || (best!==null && label.length <= best.length))
+                continue;
+            var re = new RegExp("(^|[^A-Za-z0-9])"+label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")+"($|[^A-Za-z0-9])", "i");
+            if (re.test(trackName))
+                best = label;
+        }
+        return best;
+    }
+
+    function trkDefaultTracks(tracks, clusterColors) {
+        /* urls of the tracks to show for a dataset the user has not chosen tracks for yet: the signal tracks
+         * of the first composite that has tracks named like the clusters, or else the first signal tracks */
+        var sig = tracks.filter(function(t) { return t.type==="bigWig"; });
+        var matched = sig.filter(function(t) { return trkMatchCluster(t.name, clusterColors)!==null; });
+        var pick = sig;
+        if (matched.length!==0)
+            pick = matched.filter(function(t) { return t.group===matched[0].group; });
+        if (pick.length===0)
+            pick = tracks;
+        return pick.slice(0, cTrkMaxDefault).map(function(t) { return t.url; });
+    }
+
+    function trkIgvConfig(t, clusterColors) {
+        /* igv.js track config for a hub track. Tracks named like a cluster get the cluster's color. */
+        var cluster = trkMatchCluster(t.name, clusterColors);
+        var conf = {name: t.name, url: t.url};
+        if (t.type==="bigWig") {
+            conf.type = "wig";
+            conf.format = "bigwig";
+            conf.height = 30;
+            conf.autoscaleGroup = "grp|"+t.group; // one scale per composite, so the cell types can be compared
+        } else {
+            conf.type = "annotation";
+            conf.format = "bigbed";
+            conf.displayMode = "COLLAPSED";
+            conf.height = 25;
+        }
+        if (cluster!==null)
+            conf.color = clusterColors[cluster];
+        else if (t.color)
+            conf.color = "rgb("+t.color+")";
+        return conf;
+    }
+
+    async function trkGeneTrack(ucscDb) {
+        /* igv.js config of the gene annotation track, or null if there is none for this assembly or the list
+         * of gene tracks cannot be read. The tracks are just as useful without it. */
+        if (gTrkGeneManifest===null) {
+            var manUrl = cbUtil.absDataUrl(["genes", "igv", "tracks.json"]);
+            gTrkGeneManifest = fetch(manUrl, {cache: "no-cache"}).then(function(resp) {
+                if (!resp.ok)
+                    throw new Error("HTTP "+resp.status);
+                return resp.json();
+            }).catch(function(e) {
+                console.log("Could not load the gene track list "+manUrl+": "+e.message);
+                return {};
+            });
+        }
+        var gt = (await gTrkGeneManifest)[ucscDb];
+        if (!gt)
+            return null;
+        // a file name is relative to the manifest, a URL is used as it is
+        var url = gt.url || cbUtil.absDataUrl(["genes", "igv", gt.file]);
+        var trix = gt.url ? gt.trix : cbUtil.absDataUrl(["genes", "igv", gt.trix]);
+        return {name: gt.name, type: "annotation", format: "bigbed", url: url, trixURL: trix,
+            labelField: gt.labelField || "name", displayMode: "COLLAPSED", height: 40, color: "#0c0c78", order: -1};
+    }
+
+    function trkReference(ucscDb) {
+        var base = cTrkDownload+"/goldenPath/"+ucscDb+"/bigZips/"+ucscDb;
+        return {id: ucscDb, name: ucscDb, twoBitURL: base+".2bit", chromSizesURL: base+".chrom.sizes"};
+    }
+
+    function trkDefaultLocus(hasGeneTrack) {
+        /* where the panel opens: the last gene or peaks, the first quick gene, or GAPDH, which the gene track
+         * finds in mouse too, as its search ignores case */
+        if (gTrkLocus)
+            return gTrkLocus;
+        if (db.conf.quickGenes && db.conf.quickGenes.length!==0) {
+            var loc = trkLocusOf(db.conf.quickGenes[0][0]);
+            if (loc)
+                return loc;
+        }
+        return hasGeneTrack ? "GAPDH" : "chr1";
+    }
+
+    async function trkStart() {
+        /* read the hub and start igv.js in the panel */
+        var ucscDb = db.conf.ucscDb;
+        var dsName = db.name;
+        function stillWanted() {
+            return trkIsOpen() && db.name===dsName;
+        }
+
+        var tracks;
+        try {
+            tracks = await hubIgvTracks(hubTxtUrl(loadedHubConf()), ucscDb);
+        } catch (e) {
+            if (stillWanted())
+                trkStatus("Could not read the track hub: "+e.message);
+            return;
+        }
+        if (!stillWanted())
+            return;
+        tracks = tracks.filter(function(t) { return cTrkTypes.indexOf(t.type)!==-1; });
+        gTrk.tracks = tracks;
+
+        var colors = trkClusterColors();
+        var shown = trkStoreGet("shown|"+dsName);
+        if (!Array.isArray(shown))
+            shown = trkDefaultTracks(tracks, colors);
+        gTrk.shown = shown.filter(function(url) { return tracks.some(function(t) { return t.url===url; }); });
+
+        var geneTrack = await trkGeneTrack(ucscDb);
+        if (!stillWanted())
+            return;
+        var conf = {reference: trkReference(ucscDb), locus: trkDefaultLocus(geneTrack!==null), tracks: [],
+            showCenterGuide: false, showCursorGuide: true};
+        if (geneTrack)
+            conf.tracks.push(geneTrack);
+        for (var t of tracks)
+            if (gTrk.shown.indexOf(t.url)!==-1)
+                conf.tracks.push(trkIgvConfig(t, colors));
+        if (!stillWanted())
+            return;
+
+        var browser;
+        try {
+            browser = await igv.createBrowser(getById("tpTrkIgv"), conf);
+        } catch (e) {
+            if (stillWanted())
+                trkStatus("igv.js could not start: "+e.message);
+            return;
+        }
+        if (!stillWanted()) {
+            igv.removeBrowser(browser);
+            return;
+        }
+        gTrk.browser = browser;
+        gTrk.lastWidth = getById("tpTrkPane").offsetWidth;
+        browser.on("trackclick", trkOnTrackClick);
+        if (tracks.length===0)
+            trkStatus("The track hub has no bigWig or bigBed files for "+ucscDb+".");
+        else
+            trkStatus(gTrk.shown.length+" of "+tracks.length+" tracks shown");
+    }
+
+    function trkLocusOf(locusStr) {
+        /* the igv.js locus for a value of colorByLocus(): peaks chr1|100|200+chr1|500|600 -> the region around
+         * them, genes geneId or geneId+geneId -> the symbol of the first gene. null if there is none. */
+        if (!locusStr)
+            return null;
+        var parts = locusStr.split("+");
+        var first = parts[0].split("|");
+        if (first.length===3 && /^\d+$/.test(first[1])) {
+            var chrom = first[0];
+            var start = Infinity, end = 0;
+            for (var p of parts) {
+                var f = p.split("|");
+                if (f[0]!==chrom)
+                    continue;
+                start = Math.min(start, parseInt(f[1]));
+                end = Math.max(end, parseInt(f[2]));
+            }
+            var pad = Math.max(2000, Math.round((end-start)*0.2));
+            return chrom+":"+Math.max(1, start-pad)+"-"+(end+pad);
+        }
+        if (db.isAtacMode())
+            return null;
+        var info = db.getGeneInfo(parts[0]);
+        return (info && info.sym) ? info.sym : parts[0];
+    }
+
+    function trkShowLocus(locus) {
+        /* move the panel to a gene symbol or chrom:start-end, or remember it for when the panel opens */
+        if (!locus)
+            return;
+        gTrkLocus = locus;
+        if (trkIsOpen() && gTrk.browser) {
+            if (gTrk.noMove) {
+                gTrk.noMove = false; // the user clicked a peak in the panel: do not move the view
+                return;
+            }
+            gTrk.browser.search(locus).catch(function() {});
+        }
+    }
+
+    function trkShowGeneRegion(pos, tss) {
+        /* ATAC mode, a gene was picked: show the region between its neighbors, at most 250 kbp on each side */
+        var start = Math.max(pos.start, tss-250000);
+        var end = Math.min(pos.end, tss+250000);
+        trkShowLocus(pos.chrom+":"+Math.max(1, start)+"-"+end);
+    }
+
+    function trkOnTrackClick(track, popupData, genomicLocation) {
+        /* ATAC mode: clicking a track colors the cells by the peak at that position. The igv.js popup is
+         * shown as usual. */
+        if (!db.isAtacMode() || genomicLocation===undefined || !gTrk.browser)
+            return undefined;
+        var chrom = gTrk.browser.referenceFrameList[0].chr;
+        if (!db.peakOffsets || !db.peakOffsets[chrom])
+            return undefined;
+        var pos = Math.round(genomicLocation);
+        var best = null, bestDist = 1000; // a peak at most 1 kbp away
+        for (var r of db.peakOffsets[chrom]) {
+            var dist = (pos < r[0]) ? r[0]-pos : (pos > r[1] ? pos-r[1] : 0);
+            if (dist < bestDist) {
+                best = r;
+                bestDist = dist;
+            }
+        }
+        if (best===null)
+            return undefined;
+        gTrk.noMove = true;
+        colorByLocus(chrom+"|"+best[0]+"|"+best[1]);
+        return undefined;
+    }
+
+    function trkShowChooser() {
+        /* dialog with a checkbox per hub track, grouped by composite */
+        if (!gTrk || !gTrk.tracks)
+            return;
+        var groups = [];
+        var byGroup = {};
+        gTrk.tracks.forEach(function(t, i) {
+            if (!(t.group in byGroup)) {
+                byGroup[t.group] = [];
+                groups.push(t.group);
+            }
+            byGroup[t.group].push(i);
+        });
+        var h = ["<div id='tpTrkChooser' title='Genome tracks of this dataset'>"];
+        h.push("<p style='margin-top:0'>Tracks from the dataset's track hub. Tracks named like a cell type have its color.</p>");
+        groups.forEach(function(g, gi) {
+            h.push("<div style='margin-top:8px'><b>"+htmlEscape(g || "Other tracks")+"</b> "+
+                "<a href='#' class='tpTrkAll' data-g='"+gi+"'>all</a> | <a href='#' class='tpTrkNone' data-g='"+gi+"'>none</a></div>");
+            h.push("<div style='columns:2; column-gap:20px'>");
+            for (var i of byGroup[g]) {
+                var t = gTrk.tracks[i];
+                var checked = gTrk.shown.indexOf(t.url)!==-1 ? " checked" : "";
+                h.push("<label style='display:block; font-weight:normal'><input type='checkbox' class='tpTrkCheck' "+
+                    "data-g='"+gi+"' value='"+i+"'"+checked+"> "+htmlEscape(t.name)+
+                    " <span style='color:#888'>("+htmlEscape(t.type)+")</span></label>");
+            }
+            h.push("</div>");
+        });
+        h.push("</div>");
+        $("#tpTrkChooser").remove();
+        $(document.body).append(h.join(""));
+        $("#tpTrkChooser .tpTrkAll, #tpTrkChooser .tpTrkNone").click(function(ev) {
+            ev.preventDefault();
+            var on = $(this).hasClass("tpTrkAll");
+            $("#tpTrkChooser .tpTrkCheck[data-g='"+this.getAttribute("data-g")+"']").prop("checked", on);
+        });
+        $("#tpTrkChooser").dialog({width: 650, maxHeight: window.innerHeight-100, modal: true,
+            close: function() { $(this).dialog("destroy").remove(); },
+            buttons: {
+                "OK": function() {
+                    var urls = [];
+                    $("#tpTrkChooser .tpTrkCheck:checked").each(function() { urls.push(gTrk.tracks[parseInt(this.value)].url); });
+                    $(this).dialog("close");
+                    trkSetShown(urls);
+                },
+                "Cancel": function() { $(this).dialog("close"); }
+            }});
+    }
+
+    function trkSetShown(urls) {
+        /* show exactly the hub tracks with these urls, keep the gene track */
+        gTrk.shown = urls;
+        trkStoreSet("shown|"+db.name, urls);
+        var browser = gTrk.browser;
+        if (!browser)
+            return;
+        var loaded = {};
+        for (var track of browser.findTracks(function(tr) { return tr.config && tr.config.url; })) {
+            var url = track.config.url;
+            if (!gTrk.tracks.some(function(t) { return t.url===url; }))
+                continue; // the gene track
+            if (urls.indexOf(url)===-1)
+                browser.removeTrack(track);
+            else
+                loaded[url] = true;
+        }
+        var colors = trkClusterColors();
+        var configs = gTrk.tracks.filter(function(t) { return urls.indexOf(t.url)!==-1 && !loaded[t.url]; })
+            .map(function(t) { return trkIgvConfig(t, colors); });
+        if (configs.length!==0)
+            browser.loadTrackList(configs);
+        trkStatus(urls.length+" of "+gTrk.tracks.length+" tracks shown");
     }
 
     function onXenaButtonClick(ev) {
@@ -16021,7 +16532,7 @@ var cellbrowser = function() {
     }
 
     // toolbar buttons that move into the 'More' menu when the window is too narrow, in this order
-    var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpOpenImgButton", "tpHeatButton",
+    var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpTrkButton", "tpOpenImgButton", "tpHeatButton",
         "tpOpenExprButton", "tpOpenPropButton", "tpOpenCmpButton", "tpClusterMarkersBtn", "tpOpenDatasetButton"];
 
     function toolBarOverflows(toolBar) {
@@ -16147,6 +16658,8 @@ var cellbrowser = function() {
             //nextLeft += 155;
             // no IGV button here, to save space: 'Open in IGV' is in the Info & Download dialog
         }
+        if (trkAvailable())
+            htmls.push('<button id="tpTrkButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show or hide the genome tracks of this dataset in a panel under the plot" data-placement="bottom">Genome Tracks</button>');
 
         var xenaId = db.conf.xenaId;
         if (xenaId!==undefined) {
@@ -16184,6 +16697,7 @@ var cellbrowser = function() {
         $('#tpOpenXena').click(onXenaButtonClick);
 
         $('#tpOpenGenome').click(onGenomeButtonClick);
+        $('#tpTrkButton').click(function() { if (trkIsOpen()) trkClose(); else trkOpen(); });
 
         activateTooltip('.tpIconButton');
         activateTooltip('#tpOpenUcsc');

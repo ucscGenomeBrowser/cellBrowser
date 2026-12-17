@@ -58,6 +58,14 @@ showLogin=off
 #   off / anything / absent   = hide it
 showDiffExp=off
 
+# Show the "Genome Tracks" button, which opens a panel under the plot with the
+# tracks of the dataset's track hub, drawn with igv.js. Only for datasets with
+# hubUrl (a hub.txt file) and ucscDb in cellbrowser.conf. A feature flag like
+# showLogin, defaults to OFF.
+#   on / true / 1 / yes       = show the button
+#   off / anything / absent   = hide it
+showIgv=off
+
 # Endpoint for the on-the-fly differential expression backend (Redmine #24912).
 # The frontend POSTs a DE job spec here and polls the same URL for status and
 # results. This is a site-wide service (one backend per server), so it belongs

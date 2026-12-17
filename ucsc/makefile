@@ -34,7 +34,7 @@
 # queue are otto-only.
 
 PREFIX = /hive/data/inside/cells/scripts
-SCRIPTS = updateNewsSec cbPingHidden tabulate_facets.pl cbCheckInstalled
+SCRIPTS = updateNewsSec cbPingHidden tabulate_facets.pl cbCheckInstalled cbIgvGenes
 GROUP = genecats
 # the venv is built from the system python, never from whatever conda is on PATH
 SYSPYTHON = /usr/bin/python3
