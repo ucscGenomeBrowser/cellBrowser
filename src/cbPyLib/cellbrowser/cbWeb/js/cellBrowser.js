@@ -9746,7 +9746,7 @@ var cellbrowser = function() {
         peakListShowTitle(gene.sym, gene.chrom, gene.chromStart);
         peakListShowRanges(gene.chrom, peaksInView.ranges, gene.chromStart);
         changeUrl({"locusGene":geneId});
-        trkShowGeneRegion(peaksInView.pos, gene.chromStart);
+        trkShowGeneRegion(gene);
     }
 
     function updatePeakListCheckboxes(rangeStr) {
@@ -10618,11 +10618,12 @@ var cellbrowser = function() {
         }
     }
 
-    function trkShowGeneRegion(pos, tss) {
-        /* ATAC mode, a gene was picked: show the region between its neighbors, at most 250 kbp on each side */
-        var start = Math.max(pos.start, tss-250000);
-        var end = Math.min(pos.end, tss+250000);
-        trkShowLocus(pos.chrom+":"+Math.max(1, start)+"-"+end);
+    function trkShowGeneRegion(gene) {
+        /* ATAC mode, a gene was picked: show the gene with 20% of its length on each side, at least 5 kbp, so
+         * a short gene still shows its promoter. Not the neighbor-to-neighbor region of the peak list: in a
+         * gene-poor region that is mostly empty space. */
+        var pad = Math.max(5000, Math.round((gene.geneEnd-gene.geneStart)*0.2));
+        trkShowLocus(gene.chrom+":"+Math.max(1, gene.geneStart-pad)+"-"+(gene.geneEnd+pad));
     }
 
     function trkOnTrackClick(track, popupData, genomicLocation) {
