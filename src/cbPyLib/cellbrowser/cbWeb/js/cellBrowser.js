@@ -5239,51 +5239,151 @@ var cellbrowser = function() {
     }
 
     function onExportIdsClick() {
-        /* Edit - Export cell IDs */
-        var selCells = renderer.getSelection();
+        /* Edit - Export selected: a tab-separated file with one row per selected cell, or per cell if none are
+         * selected: the cell ID, the values of the annotation fields that are checked and the expression of
+         * the genes that are entered. Defaults to what the plot shows: the legend's field or gene. */
+        var selCells = renderer.getSelection().slice().sort(function(a, b) { return a-b; });
+        var cellCount = selCells.length!==0 ? selCells.length : db.conf.sampleCount;
 
-        function buildExportDialog(idList) {
-            /* callback when cellIds have arrived */
-            var dlgHeight = 500;
+        var fields = db.getMetaFields().filter(function(f) { return f.type!=="uniqueString"; });
+        var defField = (gLegend.type==="meta" && gLegend.metaInfo) ? gLegend.metaInfo.name : db.conf.labelField;
+        var defLoci = (gLegend.type==="expr" && gLegend.geneSym) ? gLegend.geneSym : "";
+        var example = (db.conf.quickGenes || []).slice(0, 3).map(function(qg) { return qg[0].split("|").pop(); });
 
-            var htmls = [];
-            if (selCells.length===0)
-                htmls.push("Shown below are the identifiers of all "+idList.length+" cells in the dataset.<p><p>");
+        var htmls = [];
+        if (selCells.length!==0)
+            htmls.push("<p>The file has one row for each of the "+cellCount+" selected cells.</p>");
+        else
+            htmls.push("<p>No cells are selected, so the file has one row for each of the "+cellCount+
+                " cells in the dataset.</p>");
+        htmls.push("<p><b>Annotations</b></p>");
+        htmls.push("<div id='tpExportFields' style='max-height:180px; overflow-y:auto; border:1px solid #ccc; padding:4px'>");
+        for (var f of fields) {
+            var checked = (f.name===defField) ? " checked" : "";
+            htmls.push("<label style='display:block; font-weight:normal'><input type='checkbox' value='"+
+                htmlEscape(f.name)+"'"+checked+"> "+htmlEscape(f.label || f.name)+"</label>");
+        }
+        htmls.push("</div>");
+        htmls.push("<p style='margin-top:10px'><b>"+getGeneLabelPlural()+"</b> (separated by commas, spaces or new lines)</p>");
+        // a textarea, not an input: pasting a spreadsheet column into a text input drops the line breaks in Chrome
+        htmls.push("<textarea id='tpExportLoci' rows='3' style='width:100%; box-sizing:border-box'"+
+            (example.length!==0 ? " placeholder='e.g. "+htmlEscape(example.join(", "))+"'" : "")+">"+
+            htmlEscape(defLoci)+"</textarea>");
+        htmls.push("<p id='tpExportStatus' style='margin-top:8px'></p>");
 
-            var idListEnc = encodeURIComponent(idList.join("\n"));
-            htmls.push("<textarea style='height:320px;width:350px;display:block'>");
-            htmls.push(idList.join("\n"));
-            htmls.push("</textarea>");
-
-            var buttons =
-            [
-                {
-                    text:"Download as file",
-                    click : function() {
-                        var blob = new Blob([idList.join("\n")], {type: "text/plain;charset=utf-8"});
-                        saveAs(blob, "identifiers.txt");
-                    },
-                },
-                {
-                    text:"Copy to clipboard",
-                    click :function() {
-                        $("textarea").select();
-                        document.execCommand('copy');
-                        $( this ).dialog( "close" );
-                    }
-                }
-            ];
-
-            let title = "List of "+idList.length+" selected IDs";
-            if (selCells.length===0)
-                title = "No cells selected";
-
-            showDialogBox(htmls, title,
-                {showClose:true, height:dlgHeight, width:500, buttons:buttons}
-                );
+        function setStatus(msg) {
+            $("#tpExportStatus").text(msg);
         }
 
-        db.loadCellIds(selCells, buildExportDialog);
+        var buttons = [
+            {
+                text: "Download",
+                click: function() {
+                    var fieldNames = $("#tpExportFields input:checked").map(function() { return this.value; }).get();
+                    var loci = $("#tpExportLoci").val().split(/[\s,;]+/).filter(function(s) { return s!==""; });
+                    var notFound = loci.filter(function(l) { return !exportLocusExists(l); });
+                    if (notFound.length!==0) {
+                        setStatus("Not found: "+notFound.join(", "));
+                        return;
+                    }
+                    var dialog = $(this);
+                    var button = dialog.closest(".ui-dialog").find(".ui-dialog-buttonpane button:contains('Download')");
+                    button.prop("disabled", true);
+                    exportCellsTsv(selCells, fieldNames, loci, setStatus).then(function(text) {
+                        var blob = new Blob([text], {type: "text/tab-separated-values;charset=utf-8"});
+                        // true: no byte order mark, which Excel does not need for these and R and pandas
+                        // would read as part of the first column name
+                        saveAs(blob, db.name.replace(/\//g, "_")+"_cells.tsv", true);
+                        dialog.dialog("close");
+                    }).catch(function(e) {
+                        setStatus("Could not export: "+e.message);
+                        button.prop("disabled", false);
+                    });
+                }
+            },
+            {
+                text: "Copy cell IDs",
+                click: function() {
+                    var dialog = $(this);
+                    db.loadCellIds(selCells.length!==0 ? selCells : null, function(idList) {
+                        idList = idList.slice(0, cellCount); // the file of all IDs ends with a newline
+                        navigator.clipboard.writeText(idList.join("\n")).then(function() {
+                            dialog.dialog("close");
+                        }).catch(function() {
+                            setStatus("The browser did not allow copying. Use Download instead.");
+                        });
+                    });
+                }
+            }
+        ];
+
+        var title = selCells.length!==0 ? "Export "+cellCount+" selected cells" : "Export all cells";
+        showDialogBox(htmls, title, {showClose:true, width:500, buttons:buttons});
+    }
+
+    function exportLocusExists(locus) {
+        /* can the expression of this gene, gene ID, sum of genes or peak be loaded? Sums and peaks are passed
+         * through as they are, as the plot accepts them too. */
+        if (db.isAtacMode() || locus.indexOf("+")!==-1 || locus.indexOf("|")!==-1)
+            return true;
+        return (locus in db.geneOffsets) || db.findGenesExact(locus).length!==0;
+    }
+
+    function exportNum(v) {
+        /* a number for the export file: empty if missing, at most 6 significant digits */
+        if (v===undefined || v===null || !isFinite(v))
+            return "";
+        return String(Number(v.toPrecision(6)));
+    }
+
+    async function exportCellsTsv(selCells, fieldNames, loci, setStatus) {
+        /* the text of the export file: a header line, then one line per cell in selCells (all cells if empty) */
+        setStatus("Loading cell IDs...");
+        // null: all IDs, indexed by cell
+        var ids = await new Promise(function(resolve) { db.loadCellIds(null, resolve); });
+        var rows = selCells;
+        if (rows.length===0) {
+            rows = [];
+            for (var i = 0; i < db.conf.sampleCount; i++)
+                rows.push(i);
+        }
+
+        var header = ["cellId"];
+        var colFuncs = [];
+        for (var name of fieldNames) {
+            var metaInfo = db.findMetaInfo(name);
+            setStatus("Loading "+(metaInfo.label || name)+"...");
+            metaInfo = await promiseMeta(name);
+            header.push(metaInfo.label || name);
+            if (metaInfo.origVals)
+                colFuncs.push(function(vals) { return function(i) { return exportNum(vals[i]); }; }(metaInfo.origVals));
+            else
+                colFuncs.push(function(mi) { return function(i) { return mi.valCounts[mi.arr[i]][0]; }; }(metaInfo));
+        }
+        for (var locus of loci) {
+            setStatus("Loading "+locus+"...");
+            var vec = await new Promise(function(resolve, reject) {
+                db.loadExprAndDiscretize(locus, function(exprVec) { resolve(exprVec); }, null, "none",
+                    function(msg) { reject(new Error(msg)); });
+            });
+            header.push(locus);
+            colFuncs.push(function(vals) { return function(i) { return exportNum(vals[i]); }; }(vec));
+        }
+
+        setStatus("Writing the file...");
+        var lines = [header.map(exportCell).join("\t")];
+        for (var r = 0; r < rows.length; r++) {
+            var row = [ids[rows[r]]];
+            for (var c of colFuncs)
+                row.push(c(rows[r]));
+            lines.push(row.map(exportCell).join("\t"));
+        }
+        return lines.join("\n")+"\n";
+    }
+
+    function exportCell(s) {
+        /* a value without the tabs and newlines that would break the file's columns */
+        return String(s).replace(/[\t\r\n]+/g, " ");
     }
 
 

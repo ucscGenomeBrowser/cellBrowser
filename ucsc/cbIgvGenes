@@ -241,8 +241,14 @@ def main():
     new["hg38"] = maneEntry()
 
     todo = []
+    failed = []
     for db in dbs:
-        ver, base, label = sourceOf(db)
+        try:
+            ver, base, label = sourceOf(db)
+        except Exception as e:
+            print("%s: could not look up the source table: %s" % (db, e), file=sys.stderr)
+            failed.append(db)
+            continue
         prev = old.get(db, {})
         upToDate = prev.get("version")==ver and os.path.exists(os.path.join(outDir, prev.get("file", "")))
         if upToDate and not args.force:
@@ -250,13 +256,12 @@ def main():
         todo.append((db, ver, base, label))
         print("%s: %s -> %s" % (db, prev.get("version", "none"), ver))
 
-    if args.dryRun:
-        return
-    if not todo and new==old:
+    if args.dryRun or (not todo and new==old):
+        if failed:
+            sys.exit(1)
         return
 
     os.makedirs(outDir, exist_ok=True)
-    failed = []
     with tempfile.TemporaryDirectory(dir=outDir, prefix=".build.") as tmpDir:
         for db, ver, base, label in todo:
             try:
