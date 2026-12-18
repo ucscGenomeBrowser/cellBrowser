@@ -6348,10 +6348,12 @@ var cellbrowser = function() {
         buildLegendBar();
     }
 
-    function buildWatermark(myRend, showWatermark) {
+    function buildWatermark(myRend, showWatermark, fromTwin) {
         /* update the watermark behind the image */
         if (myRend===undefined)
             myRend = renderer;
+        if (myRend.colorTwin && !fromTwin)
+            buildWatermark(myRend.colorTwin, showWatermark, true);
 
         if (!myRend.isSplit() && !showWatermark) {
             myRend.setWatermark("");
@@ -6854,6 +6856,8 @@ var cellbrowser = function() {
                } else {
                     $("#splitJoinDiv").hide();
                }
+               if (getVar("xy")!==undefined)
+                   twoValFromUrl(getVar("xy"));
                cbTiming("render");
            }
        }
@@ -6909,6 +6913,7 @@ var cellbrowser = function() {
        }
 
        var rendConf = makeRendConf(db.conf, db.conf.sampleCount);
+       twoValClear(renderer);
        renderer.initPlot(rendConf);
        renderer.clear(); // remove stale image from previous dataset while new one loads
 
@@ -9002,6 +9007,7 @@ var cellbrowser = function() {
     function loadCoordSet(coordIdx, labelFieldName, targetRenderer, targetLabelField) {
         /* load coordinates and color by meta data */
         var rend = targetRenderer || renderer;
+        twoValClear(rend);
         var newRadius = db.conf.coords[coordIdx].radius;
         var colorOnMetaField = db.conf.coords[coordIdx].colorOnMeta;
         rend.background = null; // remove the background image
@@ -9042,6 +9048,345 @@ var cellbrowser = function() {
                         console.log("got spatial, but cannot draw yet");
                 },
                 onProgress);
+    }
+
+    /* The two-value plot: a layout where each cell is placed by two numbers, e.g. a gene's expression on the x
+     * axis and an antibody (a numeric annotation field) on the y axis. It opens next to the current layout in split
+     * screen. A renderer that shows it has .twoVal = {x: spec, y: spec}, a spec is {kind: "gene" or "field",
+     * name, label}. In the URL: xy=gene:Kit,field:CD117 */
+
+    var gTwoValCount = 0; // makes the ids of the axis comboboxes unique
+
+    function twoValNumFields() {
+        /* the annotation fields that can go on an axis */
+        return db.getMetaFields().filter(function(f) { return f.type==="float" || f.type==="int"; });
+    }
+
+    function twoValIsQcField(f) {
+        /* true for fields like read counts, mitochondrial percentage or cluster numbers, which are a poor default
+         * for an axis: in CITE-seq data, the antibodies are usually the other numeric fields */
+        return /^n_?(count|feature|umi|gene)|total_?counts|^pct_|^perc|mito|ribo|doublet|expressedgenes|_res|snn|leiden|louvain|cluster|pseudotime|score|size_?factor/i.test(f.name);
+    }
+
+    function cbTwoValEnabled() {
+        /* Is the two-value plot turned on for this site? Gated behind "showTwoValPlot" in cb.conf, off by default. */
+        if (gClientConf === null)
+            return false;
+        var v = (gClientConf["showTwoValPlot"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
+    function twoValAvailable() {
+        /* genes can go on an axis, except in ATAC mode, where an axis can only show a numeric field */
+        if (!cbTwoValEnabled() || db.conf.coords.length===0)
+            return false;
+        if (db.isAtacMode())
+            return twoValNumFields().length >= 2;
+        return true;
+    }
+
+    function twoValButtonTitle() {
+        return "Plot the "+gSampleDesc+"s by two genes or numeric annotations, e.g. a gene against its antibody, next to the current layout";
+    }
+
+    function twoValFieldSpec(metaInfo) {
+        return {kind: "field", name: metaInfo.name, label: metaInfo.label || metaInfo.name};
+    }
+
+    function twoValGeneSpec(geneId) {
+        var info = db.getGeneInfo(geneId);
+        return {kind: "gene", name: geneId, label: (info && info.sym) || geneId};
+    }
+
+    function twoValSpecId(spec) {
+        return spec.kind+":"+spec.name;
+    }
+
+    function twoValParseSpec(str) {
+        /* "gene:Kit" or "field:CD117" -> a spec, or null if it does not exist in this dataset */
+        var pos = str.indexOf(":");
+        var kind = str.substring(0, pos);
+        var name = str.substring(pos+1);
+        if (kind==="field") {
+            var metaInfo = db.findMetaInfo(name);
+            if (!metaInfo || (metaInfo.type!=="float" && metaInfo.type!=="int"))
+                return null;
+            return twoValFieldSpec(metaInfo);
+        }
+        if (kind==="gene" && !db.isAtacMode()) {
+            if (name in db.geneOffsets)
+                return twoValGeneSpec(name);
+            var ids = db.findGenesExact(name);
+            if (ids.length!==0)
+                return twoValGeneSpec(ids[0]);
+        }
+        return null;
+    }
+
+    function twoValDefaults() {
+        /* the first axes: the gene the cells are colored by and a numeric field (an antibody in CITE-seq data), or
+         * else two genes or two fields */
+        var cands = [];
+        if (!db.isAtacMode()) {
+            if (gLegend.type==="expr" && gLegend.geneSym) {
+                var spec = twoValParseSpec("gene:"+gLegend.geneSym);
+                if (spec)
+                    cands.push(spec);
+            }
+        }
+        var fields = twoValNumFields();
+        // QC fields last
+        fields = fields.filter(function(f) { return !twoValIsQcField(f); }).concat(fields.filter(twoValIsQcField));
+        if (fields.length!==0)
+            cands.push(twoValFieldSpec(fields[0]));
+        if (!db.isAtacMode())
+            for (var qg of (db.conf.quickGenes || [])) {
+                var spec = twoValParseSpec("gene:"+qg[0].split("|").pop());
+                if (spec)
+                    cands.push(spec);
+            }
+        for (var f of fields.slice(1))
+            cands.push(twoValFieldSpec(f));
+        var x = cands[0];
+        var y = cands.find(function(c) { return twoValSpecId(c)!==twoValSpecId(x); });
+        if (!x || !y)
+            return null;
+        return {x: x, y: y};
+    }
+
+    function twoValLoad(spec) {
+        /* a promise for the values of a gene or a numeric field, one per cell. A missing value is -Infinity or NaN. */
+        if (spec.kind==="field")
+            return promiseMeta(spec.name).then(function(metaInfo) { return metaInfo.origVals; });
+        return new Promise(function(resolve, reject) {
+            db.loadExprAndDiscretize(spec.name, function(exprVec) { resolve(exprVec); }, onProgress, "none",
+                function(msg) { reject(new Error(msg)); });
+        });
+    }
+
+    function twoValStart() {
+        /* user picked "Compare two values..." in the layout list: show the plot on the right side of a split screen,
+         * the current layout stays on the left */
+        var defs = twoValDefaults();
+        if (!defs) {
+            alert("This dataset does not have two genes or numeric annotation fields to plot against each other.");
+            chosenSetValue("tpLayoutCombo", renderer.twoVal ? "twoval" : db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+            return;
+        }
+        if (renderer.isSplit()) {
+            // the user picked it for the active side
+            twoValShow(renderer, defs.x, defs.y);
+            return;
+        }
+        chosenSetValue("tpLayoutCombo", db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+        activateSplit();
+        changeUrl({"split": "1"});
+        twoValShow(renderer.childPlot, defs.x, defs.y);
+    }
+
+    function twoValFromUrl(xyStr) {
+        /* restore the plot from the URL, on the right side of a split screen */
+        if (!twoValAvailable()) {
+            changeUrl({"xy": null});
+            return;
+        }
+        var parts = xyStr.split(",");
+        var x = parts.length===2 ? twoValParseSpec(parts[0]) : null;
+        var y = parts.length===2 ? twoValParseSpec(parts[1]) : null;
+        if (!x || !y) {
+            changeUrl({"xy": null});
+            return;
+        }
+        if (!renderer.isSplit())
+            activateSplit();
+        twoValShow(renderer.childPlot || renderer, x, y);
+    }
+
+    function twoValShow(rend, x, y) {
+        /* load the two values and show them as the coordinates of rend, with axes and the axis comboboxes */
+        Promise.all([twoValLoad(x), twoValLoad(y)]).then(function(vals) {
+            var xs = vals[0], ys = vals[1];
+            var n = xs.length;
+            var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            for (var i = 0; i < n; i++) {
+                var vx = xs[i], vy = ys[i];
+                if (!isFinite(vx) || !isFinite(vy))
+                    continue;
+                if (vx < minX) minX = vx;
+                if (vx > maxX) maxX = vx;
+                if (vy < minY) minY = vy;
+                if (vy > maxY) maxY = vy;
+            }
+            if (minX===Infinity) {
+                alert("No "+gSampleDesc+" has a value for both "+x.label+" and "+y.label+".");
+                return;
+            }
+            if (maxX===minX) { minX -= 0.5; maxX += 0.5; }
+            if (maxY===minY) { minY -= 0.5; maxY += 0.5; }
+
+            // pad the data range, so the axes, tick labels and the comboboxes at the top do not cover any cells.
+            // The axes are drawn at the margins, the cells start a few pixels inside, so zeros are not on the axis line.
+            var margins = {left: 70, right: 20, top: 80, bottom: 50};
+            var gap = 10;
+            var w = rend.canvas.width, h = rend.canvas.height;
+            var perPxX = (maxX - minX) / Math.max(w - margins.left - margins.right - 2*gap, 50);
+            var perPxY = (maxY - minY) / Math.max(h - margins.top - margins.bottom - 2*gap, 50);
+            var info = {
+                name: "twoval",
+                shortLabel: x.label+" vs "+y.label,
+                minX: minX - (margins.left+gap)*perPxX, maxX: maxX + (margins.right+gap)*perPxX,
+                minY: minY - (margins.bottom+gap)*perPxY, maxY: maxY + (margins.top+gap)*perPxY
+            };
+
+            // cells without a value go far outside the range, so they are not drawn
+            var hid = rend.hiddenCoord;
+            if (hid >= info.minX && hid <= info.maxX)
+                hid = info.minX - 1000*(info.maxX - info.minX);
+            var hidY = rend.hiddenCoord;
+            if (hidY >= info.minY && hidY <= info.maxY)
+                hidY = info.minY - 1000*(info.maxY - info.minY);
+            var coords = new Float32Array(2*n);
+            for (var i = 0; i < n; i++) {
+                if (isFinite(xs[i]) && isFinite(ys[i])) {
+                    coords[2*i] = xs[i];
+                    coords[2*i+1] = ys[i];
+                } else {
+                    coords[2*i] = hid;
+                    coords[2*i+1] = hidY;
+                }
+            }
+
+            rend.background = null;
+            rend.shareBackground = false;
+            rend.labelsHiddenByLayout = true; // cluster labels at the median of two genes would only be in the way
+            rend.setLabelField(null);
+            rend.twoVal = {x: x, y: y};
+            gotCoords(coords, info, null, undefined, rend);
+            twoValLinkColors(rend);
+            rend.setAxes({xLabel: x.label, yLabel: y.label, margins: margins});
+            twoValBuildBar(rend);
+            if (rend===renderer)
+                chosenSetValue("tpLayoutCombo", "twoval");
+            changeUrl({"xy": twoValSpecId(x)+","+twoValSpecId(y)});
+            rend.drawDots();
+        }).catch(function(err) {
+            alert("Could not load the values for the plot: "+err.message);
+        });
+    }
+
+    function twoValLinkColors(rend) {
+        /* the two-value plot always has the same colors, legend and watermark as the other side of the split
+         * screen: coloring either side colors both */
+        var other = rend.childPlot || rend.parentPlot;
+        if (!other)
+            return;
+        rend.colorTwin = other;
+        other.colorTwin = rend;
+        var src = (rend===renderer) ? rend : other; // the active side has the current colors
+        var dst = (src===rend) ? other : rend;
+        dst.setColors(src.col.pal, true);
+        dst.setColorArr(src.col.arr, true);
+        dst.legend = gLegend;
+        buildWatermark(src, true);
+    }
+
+    function twoValFollowColor(spec) {
+        /* the user picked spec for an axis: if the cells are colored by a gene or a number, color them by spec.
+         * Colors by a category, e.g. clusters, stay. */
+        var numeric = gLegend.type==="expr" ||
+            (gLegend.metaInfo && (gLegend.metaInfo.type==="float" || gLegend.metaInfo.type==="int"));
+        if (!numeric)
+            return;
+        if (spec.kind==="gene")
+            colorByLocus(spec.name);
+        else {
+            setColorByDropdown(spec.name);
+            colorByMetaField(spec.name);
+        }
+    }
+
+    function twoValClear(rend) {
+        /* rend is about to show a normal layout: remove the axes and their comboboxes */
+        if (!rend || !rend.twoVal)
+            return;
+        rend.twoVal = null;
+        rend.setAxes(null);
+        if (rend.colorTwin) {
+            rend.colorTwin.colorTwin = null;
+            rend.colorTwin = null;
+        }
+        if (rend.twoValBar) {
+            rend.twoValBar.remove();
+            rend.twoValBar = null;
+        }
+        changeUrl({"xy": null});
+    }
+
+    function twoValBuildBar(rend) {
+        /* the two comboboxes at the top of the plot that pick the values for the x and y axis */
+        if (rend.twoValBar)
+            rend.twoValBar.remove();
+        gTwoValCount++;
+        var idX = "tpTwoValX"+gTwoValCount, idY = "tpTwoValY"+gTwoValCount;
+        var bar = document.createElement("div");
+        bar.className = "tpTwoValBar";
+        bar.innerHTML = "<label for='"+idX+"'>X</label><select id='"+idX+"'></select>"+
+            "<label for='"+idY+"'>Y</label><select id='"+idY+"'></select>"+
+            "<button title='Swap the X and Y axis'>&#8646;</button>";
+        // the plot would start a selection or pan on a mousedown here
+        bar.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
+        rend.div.appendChild(bar);
+        rend.twoValBar = bar;
+
+        var fieldOpts = twoValNumFields().map(function(f) {
+            return {id: "field:"+f.name, text: (f.label || f.name)+" (annotation)"};
+        });
+
+        function activate(id, cur, onPick) {
+            var opts = fieldOpts.slice();
+            if (cur.kind==="gene")
+                opts.push({id: twoValSpecId(cur), text: cur.label});
+            localSelectize($("#"+id), {
+                valueField: "id",
+                labelField: "text",
+                searchField: "text",
+                options: opts,
+                items: [twoValSpecId(cur)],
+                placeholder: db.isAtacMode() ? "annotation field..." : getGeneLabel().toLowerCase()+" or annotation field...",
+                load: function(query, callback) {
+                    if (!query.length || db.isAtacMode())
+                        return callback();
+                    var genes = db.findGenes(query).slice(0, 50);
+                    callback(genes.map(function(g) {
+                        return {id: "gene:"+g.id, text: g.sym!==g.id ? g.sym+" ("+g.id+")" : g.sym};
+                    }));
+                },
+                // selectize ignores typing while a value is selected: empty the box when it gets the focus, so
+                // the user can type a gene right away, and restore the value if nothing new was picked
+                onDropdownOpen: function() {
+                    if (!this.getValue())
+                        return;
+                    this.twoValPrev = this.getValue();
+                    this.clear(true);
+                    this.refreshOptions(false);
+                },
+                onBlur: function() {
+                    if (!this.getValue() && this.twoValPrev)
+                        this.setValue(this.twoValPrev, true);
+                },
+                onChange: function(val) {
+                    if (!val || val===this.twoValPrev)
+                        return;
+                    var spec = twoValParseSpec(val);
+                    if (spec)
+                        onPick(spec);
+                }
+            });
+        }
+        var cur = rend.twoVal;
+        activate(idX, cur.x, function(spec) { twoValShow(rend, spec, rend.twoVal.y); twoValFollowColor(spec); });
+        activate(idY, cur.y, function(spec) { twoValShow(rend, rend.twoVal.x, spec); twoValFollowColor(spec); });
+        $(bar).find("button").on("click", function() { twoValShow(rend, rend.twoVal.y, rend.twoVal.x); });
     }
 
     function changeLayout(coordIdx, doNotUpdateUrl, targetRenderer, targetLabelField) {
@@ -9088,6 +9433,11 @@ var cellbrowser = function() {
 
     function onLayoutChange(ev, params) {
         /* user changed the layout in the combobox */
+        if (params.selected==="twoval") {
+            twoValStart();
+            removeFocus();
+            return;
+        }
         var coordIdx = parseInt(params.selected);
         changeLayout(coordIdx);
 
@@ -9380,7 +9730,11 @@ var cellbrowser = function() {
                 warn("Layout coordinate file "+i+" has no .shortLabel attribute");
             entries.push([i, label]);
         }
+        if (twoValAvailable())
+            entries.push(["twoval", "Plot two values..."]);
         buildComboBox(htmls, id, entries, 0, "Select a layout algorithm...", "100%");
+        if (twoValAvailable())
+            htmls.push("<div style='margin-top:6px'><button class='tpTwoValStart' style='width:100%' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button></div>");
         htmls.push('</div>');
 
         htmls.push('<form id="radiusAlphaForm">');
@@ -17814,6 +18168,10 @@ var cellbrowser = function() {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
         }
+        if (twoValAvailable()) {
+            htmls.push("<div style='margin:12px 0 8px'><b>Scatter plot</b></div>");
+            htmls.push("<button class='tpTwoValStart' style='width:100%' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button>");
+        }
         if (db.conf.hubUrl!==undefined && cbIgvEnabled()) {
             htmls.push("<div style='margin:12px 0 8px'><b>Genome tracks</b></div>");
             if (trkAvailable())
@@ -17871,6 +18229,7 @@ var cellbrowser = function() {
         $("#tpToolsProp").click(function() { openPropView(); });
         $("#tpToolsCmp").click(function() { openComparePicker(); });
         $("#tpToolsDe").click(deOpen);
+        $(".tpTwoValStart").click(function() { twoValStart(); });
         $("#tpToolsTrk").click(onGenomeButtonClick);
         $("#tpToolsUcsc").click(openGenomeBrowser);
 
@@ -19925,6 +20284,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     function onActRendChange(otherRend) {
         /* called after the user has activated a view with a click */
         renderer.legend = gLegend;
+        if (otherRend.colorTwin===renderer)
+            otherRend.legend = gLegend; // the two-value plot and the other side share colors and legend
         // move flipbook to the newly active panel
         var prevRend = renderer;
         renderer = otherRend;
@@ -19941,7 +20302,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             prevRend.hideFlipbook();
             renderer.showFlipbook();
         }
-        let coordIdx = db.findCoordIdx(otherRend.coords.coordInfo.shortLabel);
+        let coordIdx = otherRend.twoVal ? "twoval" : db.findCoordIdx(otherRend.coords.coordInfo.shortLabel);
         chosenSetValue("tpLayoutCombo", coordIdx);
         setLabelDropdown(renderer.getLabelField() ?? null);
         updateLabelHighlight(renderer.getLabelField());
@@ -19964,6 +20325,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (mainRenderer && mainRenderer.sliderDiv)
             mainRenderer.div.appendChild(mainRenderer.sliderDiv);
         renderer.unsplit();
+        renderer.colorTwin = null;
         if (mainRenderer)
             mainRenderer.refreshSliderPos(true); // back to single mode: just above grey bar
         mainRenderer = null;
@@ -19973,6 +20335,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (mainCount) mainCount.classList.remove("split");
 
         $("#tpSplitMenuEntry").text("Split Screen");
+        if (!renderer.twoVal)
+            changeUrl({"xy": null});
         buildWatermark(renderer); // clears the watermark now that isSplit() is false
         renderer.drawDots();
         $("#tpSplitOnGene").text(splitButtonLabel(true));

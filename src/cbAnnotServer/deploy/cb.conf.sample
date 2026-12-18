@@ -66,6 +66,14 @@ showDiffExp=off
 #   off / anything / absent   = hide it
 showIgv=off
 
+# Show "Plot two values...": a scatter plot with a gene or numeric annotation on
+# each axis (e.g. a gene against its antibody in CITE-seq data), opened next to
+# the current layout in split screen. Reached from the Layout and Tools tabs.
+# A feature flag like showLogin, defaults to OFF.
+#   on / true / 1 / yes       = show it
+#   off / anything / absent   = hide it
+showTwoValPlot=off
+
 # Endpoint for the on-the-fly differential expression backend (Redmine #24912).
 # The frontend POSTs a DE job spec here and polls the same URL for status and
 # results. This is a site-wide service (one backend per server), so it belongs
