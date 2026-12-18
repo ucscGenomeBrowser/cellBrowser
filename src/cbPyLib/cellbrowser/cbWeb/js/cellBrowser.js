@@ -5511,6 +5511,12 @@ var cellbrowser = function() {
        var rendererWidth = window.innerWidth - legendBarWidth - rendererLeft;
        var legendBarLeft = rendererWidth+metaBarMargin+metaBarWidth;
 
+       // the genome tracks panel, if open, is under the plot
+       var trkHeight = trkPaneHeight();
+       rendererHeight -= trkHeight;
+       if (trkHeight!==0)
+           trkPlacePane(rendererLeft, menuBarHeight+toolBarHeight+rendererHeight, rendererWidth, trkHeight);
+
        //var heatWidth, heatHeight;
        //if (db && db.heatmap) {
             //heatWidth = rendererWidth;
@@ -6307,6 +6313,7 @@ var cellbrowser = function() {
             buildLegendBar();
             renderer.hideFlipbook();
             onDone();
+            trkShowLocus(trkLocusOf(locusStr));
 
             // update the "recent genes" div
             for (var i = 0; i < gRecentGenes.length; i++) {
@@ -6323,7 +6330,7 @@ var cellbrowser = function() {
             // make sure that recent genes table has symbol and Id
             var locusWithSym = locusStr;
             if (db.isAtacMode()) {
-                for (let qg of db.conf.quickGenes) {
+                for (let qg of (db.conf.quickGenes || [])) {
                     if (qg[0]===locusStr) {
                         geneDesc = qg[1];
                         //selectizeSetValue(geneDesc);
@@ -9196,6 +9203,7 @@ var cellbrowser = function() {
                setTimeout(function(){ showIntro(true); }, 3000); // shown after 5 secs
         }
         urlViewOpenFromUrl();
+        trkOpenFromUrl();
     }
 
     function loadDataset(datasetName, resetVars, md5) {
@@ -9214,6 +9222,7 @@ var cellbrowser = function() {
         // selection, results, and the gene badge belong to the old dataset and
         // must not carry over (stale chips with no cells, a leftover gene badge).
         deOnDatasetChange();
+        trkOnDatasetChange();
 
         if (db!==null && db.heatmap)
             removeHeatmap();
@@ -9737,6 +9746,7 @@ var cellbrowser = function() {
         peakListShowTitle(gene.sym, gene.chrom, gene.chromStart);
         peakListShowRanges(gene.chrom, peaksInView.ranges, gene.chromStart);
         changeUrl({"locusGene":geneId});
+        trkShowGeneRegion(gene);
     }
 
     function updatePeakListCheckboxes(rangeStr) {
@@ -9921,7 +9931,20 @@ var cellbrowser = function() {
     }
 
     function onGenomeButtonClick(ev) {
-        /* run when the user clicks the 'genome browser' button */
+        /* run when the user clicks the 'genome browser' button: show or hide the genome tracks panel, or where
+         * that is not available, open the UCSC Genome Browser. The panel links to the Genome Browser itself. */
+        if (trkAvailable()) {
+            if (trkIsOpen())
+                trkClose();
+            else
+                trkOpen();
+            return false;
+        }
+        return openGenomeBrowser();
+    }
+
+    function openGenomeBrowser() {
+        /* open the dataset's track hub on the UCSC Genome Browser, at the gene the plot is colored by */
         let actSym = null;
         if (gLegend.type==="expr")
             actSym = gLegend.geneSym;
@@ -9945,8 +9968,14 @@ var cellbrowser = function() {
         if (!hubUrl || hubUrl.indexOf("/")===-1 || hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
             return null;
         if (hubUrl.startsWith("http"))
-            return hubUrl;
+            return httpsUrl(hubUrl);
         return cbUtil.absDataUrl([hubConf.name, hubUrl]);
+    }
+
+    function httpsUrl(url) {
+        /* an http:// URL as https://. Some older datasets have hubUrl="http://cells.ucsc.edu/...", which the
+         * browser blocks on an https page (mixed content). */
+        return url.replace(/^http:\/\//, "https://");
     }
 
     function igvLinkAttrs(hubConf) {
@@ -10030,9 +10059,14 @@ var cellbrowser = function() {
     }
 
     function addIgvTracks(stanzas, baseUrl, tracks) {
-        /* append {url, name} for all stanzas with a bigDataUrl of a type IGV can load to tracks.
-         * Subtracks that are off by default ('parent x off') are skipped, like on the UCSC Genome Browser */
-        for (var st of stanzas) {
+        /* append {url, name, type, color, group} for all stanzas with a bigDataUrl of a type IGV can load to
+         * tracks. group is the shortLabel of the parent track (composite or supertrack), if it is in the same
+         * file. Subtracks that are off by default ('parent x off') are skipped, like on the UCSC Genome Browser */
+        var labels = {};
+        for (var st of stanzas)
+            if (st.track)
+                labels[st.track] = st.shortLabel || st.track;
+        for (st of stanzas) {
             if (!st.track || !st.bigDataUrl || !st.type)
                 continue;
             var type = st.type.split(/\s+/)[0];
@@ -10041,7 +10075,9 @@ var cellbrowser = function() {
             if (st.parent && st.parent.split(/\s+/)[1]==="off")
                 continue;
             var name = (st.shortLabel || st.track).replace(/,/g, " ");
-            tracks.push({url:new URL(st.bigDataUrl, baseUrl).href, name:name});
+            var parent = st.parent ? st.parent.split(/\s+/)[0] : "";
+            tracks.push({url:httpsUrl(new URL(st.bigDataUrl, baseUrl).href), name:name, type:type,
+                color:st.color || null, group:labels[parent] || parent});
         }
     }
 
@@ -10210,6 +10246,508 @@ var cellbrowser = function() {
         }
         await sendToIgv();
         return false;
+    }
+
+    // ---- Genome tracks panel: the tracks of the dataset's track hub, shown with igv.js in a panel under the
+    // plot. On for a site with showIgv=on in cb.conf, for datasets that have a hub.txt (hubUrl) and a ucscDb.
+    // ext/igv.min.js is an unchanged copy of kent's src/hg/js/igv.min.js (igv.js 3.2.5). It is not in
+    // index.html, it is only loaded when the panel opens. ----
+
+    var gTrk = null;           // {open, height, browser, tracks (all of the hub), shown (urls), noMove}
+    var gTrkLocus = null;      // the last gene or peak region, where the panel opens
+    var cTrkTypes = ["bigWig", "bigBed", "bigNarrowPeak", "bigGenePred"]; // hub track types the panel shows
+    var cTrkMaxDefault = 12;   // tracks shown when the panel opens for a dataset for the first time
+    var cTrkMinHeight = 120;
+    var cTrkDefHeight = 300;
+    var cTrkDownload = "https://hgdownload.soe.ucsc.edu";
+    // the gene annotation track of each assembly is listed in genes/igv/tracks.json, written by ucsc/cbIgvGenes:
+    // one transcript per gene, so the track stays thin, and MANE for hg38. Loaded once per page.
+    var gTrkGeneManifest = null;
+
+    function cbIgvEnabled() {
+        /* Is the genome tracks panel turned on for this site? Gated behind "showIgv" in cb.conf, like
+         * showDiffExp, and off by default. */
+        if (gClientConf === null)
+            return false;
+        var v = (gClientConf["showIgv"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
+    function trkAvailable() {
+        /* the panel can be shown for the current dataset */
+        return cbIgvEnabled() && db!==null && db.conf && db.conf.metaFields && db.conf.ucscDb &&
+            hubTxtUrl(loadedHubConf())!==null;
+    }
+
+    function trkIsOpen() {
+        return gTrk!==null && gTrk.open;
+    }
+
+    function trkToggleLabel() {
+        /* text of the Tools tab button that shows or hides the panel */
+        return (trkIsOpen() ? "Hide" : "Show")+" genome tracks";
+    }
+
+    function trkPaneHeight() {
+        /* height of the panel, 0 if it is closed. resizeDivs() makes the plot smaller by this much. */
+        return trkIsOpen() ? gTrk.height : 0;
+    }
+
+    function trkStoreGet(key) {
+        try {
+            return JSON.parse(localStorage.getItem("trk|"+key));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function trkStoreSet(key, val) {
+        try {
+            localStorage.setItem("trk|"+key, JSON.stringify(val));
+        } catch (e) {
+            // localStorage blocked or full: the setting is not remembered
+        }
+    }
+
+    function trkStatus(msg) {
+        $("#tpTrkStatus").text(msg);
+    }
+
+    function trkPlacePane(left, top, width, height) {
+        /* called by resizeDivs() */
+        var el = getById("tpTrkPane");
+        if (!el)
+            return;
+        el.style.left = left+"px";
+        el.style.top = top+"px";
+        el.style.width = width+"px";
+        el.style.height = height+"px";
+        if (gTrk.browser && gTrk.lastWidth!==width) {
+            gTrk.lastWidth = width;
+            gTrk.browser.resize();
+        }
+    }
+
+    function trkBuildPane() {
+        $("#tpTrkPane").remove();
+        var h = [];
+        h.push("<div id='tpTrkPane' style='position:absolute; display:flex; flex-direction:column; background:white; "+
+            "border-top:1px solid #bbb; z-index:10'>");
+        h.push("<div id='tpTrkResizer' title='Drag to change the height of the tracks panel' "+
+            "style='flex:none; height:6px; cursor:row-resize; background:#e4e4e4'></div>");
+        h.push("<div style='flex:none; padding:3px 6px; font-size:13px; display:flex; align-items:center; gap:8px'>");
+        h.push("<b>Genome tracks</b><span style='color:#666'>"+htmlEscape(db.conf.ucscDb)+"</span>");
+        h.push("<button id='tpTrkChoose' class='ui-button ui-widget ui-corner-all' style='padding:1px 8px' "+
+            "title='Choose the tracks to show from this dataset&apos;s track hub'>Tracks...</button>");
+        h.push("<a id='tpTrkUcsc' target=_blank href='"+htmlEscape(makeHubUrl(null))+"'>Open on UCSC Genome Browser</a>");
+        h.push("<span id='tpTrkStatus' style='color:#666'></span>");
+        h.push("<span style='flex:1'></span>");
+        h.push("<a href='#' id='tpTrkClose' title='Close the tracks panel' style='font-size:16px; text-decoration:none'>&#x2715;</a>");
+        h.push("</div>");
+        h.push("<div id='tpTrkIgv' style='flex:1; overflow-y:auto; overflow-x:hidden'></div>");
+        h.push("</div>");
+        $(document.body).append(h.join(""));
+        $("#tpTrkResizer").on("mousedown", trkOnResizerDown);
+        $("#tpTrkChoose").click(function() { trkShowChooser(); });
+        $("#tpTrkClose").click(function(ev) { ev.preventDefault(); trkClose(); });
+    }
+
+    function trkOnResizerDown(ev) {
+        /* drag the top edge of the panel. The plot is only resized when the mouse is released. */
+        ev.preventDefault();
+        var paneEl = getById("tpTrkPane");
+        var bottom = window.innerHeight;
+        var maxHeight = window.innerHeight - menuBarHeight - toolBarHeight - 150;
+        function onMove(e) {
+            var hgt = Math.max(cTrkMinHeight, Math.min(maxHeight, bottom - e.clientY));
+            paneEl.style.top = (bottom-hgt)+"px";
+            paneEl.style.height = hgt+"px";
+            gTrk.height = hgt;
+        }
+        function onUp() {
+            $(document).off("mousemove", onMove).off("mouseup", onUp);
+            trkStoreSet("height", gTrk.height);
+            resizeDivs();
+        }
+        $(document).on("mousemove", onMove).on("mouseup", onUp);
+    }
+
+    function trkLoadLib(onDone) {
+        /* load ext/igv.min.js once, then call onDone(true), or onDone(false) if it could not be loaded */
+        if (window.igv)
+            return onDone(true);
+        var s = document.createElement("script");
+        s.src = "ext/igv.min.js";
+        s.onload = function() { onDone(true); };
+        s.onerror = function() { onDone(false); };
+        document.head.appendChild(s);
+    }
+
+    function trkOpen() {
+        if (!trkAvailable())
+            return;
+        if (gTrk===null)
+            gTrk = {height: trkStoreGet("height") || cTrkDefHeight};
+        if (gTrk.open)
+            return;
+        gTrk.open = true;
+        gTrk.browser = null;
+        gTrk.lastWidth = null;
+        trkBuildPane();
+        changeUrl({"tracks":"1"});
+        $("#tpToolsTrk").text(trkToggleLabel());
+        resizeDivs();
+        trkStatus("Loading...");
+        var dsName = db.name;
+        trkLoadLib(function(ok) {
+            if (!trkIsOpen() || db.name!==dsName)
+                return;
+            if (!ok)
+                trkStatus("Could not load ext/igv.min.js.");
+            else
+                trkStart();
+        });
+    }
+
+    function trkClose(keepUrl) {
+        if (!trkIsOpen())
+            return;
+        if (gTrk.browser)
+            igv.removeBrowser(gTrk.browser);
+        gTrk.browser = null;
+        gTrk.open = false;
+        $("#tpTrkPane").remove();
+        $("#tpTrkChooser").remove();
+        if (!keepUrl)
+            changeUrl({"tracks":null});
+        resizeDivs();
+        $("#tpToolsTrk").text(trkToggleLabel());
+    }
+
+    function trkOnDatasetChange() {
+        /* called by loadDataset(): the tracks belong to the old dataset */
+        trkClose(true);
+        gTrkLocus = null;
+    }
+
+    function trkOpenFromUrl() {
+        /* at page load: open the panel if the URL has tracks=1 */
+        if (getVar("tracks")!==undefined)
+            trkOpen();
+    }
+
+    function trkClusterColors() {
+        /* {cluster label: "#rrggbb"}, the colors of the label field on the plot, for the tracks */
+        var fieldName = db.conf.labelField || db.conf.clusterField;
+        var metaInfo = fieldName ? db.findMetaInfo(fieldName) : null;
+        if (!metaInfo || metaInfo.type!=="enum" || !metaInfo.ui)
+            return {};
+        var colors = getFieldColors(metaInfo);
+        var res = {};
+        for (var i=0; i<metaInfo.valCounts.length; i++) {
+            res[metaInfo.valCounts[i][0]] = "#"+colors[i];
+            if (metaInfo.ui.shortLabels && metaInfo.ui.shortLabels[i])
+                res[metaInfo.ui.shortLabels[i]] = "#"+colors[i];
+        }
+        return res;
+    }
+
+    function trkMatchCluster(trackName, clusterColors) {
+        /* the longest cluster label that is a whole word in the track name, e.g. "MOL" in "ATAC - MOL (BA4)",
+         * or null */
+        var best = null;
+        for (var label in clusterColors) {
+            if (label.length < 2 || (best!==null && label.length <= best.length))
+                continue;
+            var re = new RegExp("(^|[^A-Za-z0-9])"+label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")+"($|[^A-Za-z0-9])", "i");
+            if (re.test(trackName))
+                best = label;
+        }
+        return best;
+    }
+
+    function trkDefaultTracks(tracks, clusterColors) {
+        /* urls of the tracks to show for a dataset the user has not chosen tracks for yet: the signal tracks
+         * of the first composite that has tracks named like the clusters, or else the first signal tracks */
+        var sig = tracks.filter(function(t) { return t.type==="bigWig"; });
+        var matched = sig.filter(function(t) { return trkMatchCluster(t.name, clusterColors)!==null; });
+        var pick = sig;
+        if (matched.length!==0)
+            pick = matched.filter(function(t) { return t.group===matched[0].group; });
+        if (pick.length===0)
+            pick = tracks;
+        return pick.slice(0, cTrkMaxDefault).map(function(t) { return t.url; });
+    }
+
+    function trkIgvConfig(t, clusterColors) {
+        /* igv.js track config for a hub track. Tracks named like a cluster get the cluster's color. */
+        var cluster = trkMatchCluster(t.name, clusterColors);
+        var conf = {name: t.name, url: t.url};
+        if (t.type==="bigWig") {
+            conf.type = "wig";
+            conf.format = "bigwig";
+            conf.height = 30;
+            conf.autoscaleGroup = "grp|"+t.group; // one scale per composite, so the cell types can be compared
+        } else {
+            conf.type = "annotation";
+            conf.format = "bigbed";
+            conf.displayMode = "COLLAPSED";
+            conf.height = 25;
+        }
+        if (cluster!==null)
+            conf.color = clusterColors[cluster];
+        else if (t.color)
+            conf.color = "rgb("+t.color+")";
+        return conf;
+    }
+
+    async function trkGeneTrack(ucscDb) {
+        /* igv.js config of the gene annotation track, or null if there is none for this assembly or the list
+         * of gene tracks cannot be read. The tracks are just as useful without it. */
+        if (gTrkGeneManifest===null) {
+            var manUrl = cbUtil.absDataUrl(["genes", "igv", "tracks.json"]);
+            gTrkGeneManifest = fetch(manUrl, {cache: "no-cache"}).then(function(resp) {
+                if (!resp.ok)
+                    throw new Error("HTTP "+resp.status);
+                return resp.json();
+            }).catch(function(e) {
+                console.log("Could not load the gene track list "+manUrl+": "+e.message);
+                return {};
+            });
+        }
+        var gt = (await gTrkGeneManifest)[ucscDb];
+        if (!gt)
+            return null;
+        // a file name is relative to the manifest, a URL is used as it is
+        var url = gt.url || cbUtil.absDataUrl(["genes", "igv", gt.file]);
+        var trix = gt.url ? gt.trix : cbUtil.absDataUrl(["genes", "igv", gt.trix]);
+        return {name: gt.name, type: "annotation", format: "bigbed", url: url, trixURL: trix,
+            labelField: gt.labelField || "name", displayMode: "COLLAPSED", height: 40, color: "#0c0c78", order: -1};
+    }
+
+    function trkReference(ucscDb) {
+        var base = cTrkDownload+"/goldenPath/"+ucscDb+"/bigZips/"+ucscDb;
+        return {id: ucscDb, name: ucscDb, twoBitURL: base+".2bit", chromSizesURL: base+".chrom.sizes"};
+    }
+
+    function trkDefaultLocus(hasGeneTrack) {
+        /* where the panel opens: the last gene or peaks, the first quick gene, or GAPDH, which the gene track
+         * finds in mouse too, as its search ignores case */
+        if (gTrkLocus)
+            return gTrkLocus;
+        if (db.conf.quickGenes && db.conf.quickGenes.length!==0) {
+            var loc = trkLocusOf(db.conf.quickGenes[0][0]);
+            if (loc)
+                return loc;
+        }
+        return hasGeneTrack ? "GAPDH" : "chr1";
+    }
+
+    async function trkStart() {
+        /* read the hub and start igv.js in the panel */
+        var ucscDb = db.conf.ucscDb;
+        var dsName = db.name;
+        function stillWanted() {
+            return trkIsOpen() && db.name===dsName;
+        }
+
+        var tracks;
+        try {
+            tracks = await hubIgvTracks(hubTxtUrl(loadedHubConf()), ucscDb);
+        } catch (e) {
+            if (stillWanted())
+                trkStatus("Could not read the track hub: "+e.message);
+            return;
+        }
+        if (!stillWanted())
+            return;
+        tracks = tracks.filter(function(t) { return cTrkTypes.indexOf(t.type)!==-1; });
+        gTrk.tracks = tracks;
+
+        var colors = trkClusterColors();
+        var shown = trkStoreGet("shown|"+dsName);
+        if (!Array.isArray(shown))
+            shown = trkDefaultTracks(tracks, colors);
+        gTrk.shown = shown.filter(function(url) { return tracks.some(function(t) { return t.url===url; }); });
+
+        var geneTrack = await trkGeneTrack(ucscDb);
+        if (!stillWanted())
+            return;
+        var conf = {reference: trkReference(ucscDb), locus: trkDefaultLocus(geneTrack!==null), tracks: [],
+            showCenterGuide: false, showCursorGuide: true};
+        if (geneTrack)
+            conf.tracks.push(geneTrack);
+        for (var t of tracks)
+            if (gTrk.shown.indexOf(t.url)!==-1)
+                conf.tracks.push(trkIgvConfig(t, colors));
+        if (!stillWanted())
+            return;
+
+        var browser;
+        try {
+            browser = await igv.createBrowser(getById("tpTrkIgv"), conf);
+        } catch (e) {
+            if (stillWanted())
+                trkStatus("igv.js could not start: "+e.message);
+            return;
+        }
+        if (!stillWanted()) {
+            igv.removeBrowser(browser);
+            return;
+        }
+        gTrk.browser = browser;
+        gTrk.lastWidth = getById("tpTrkPane").offsetWidth;
+        browser.on("trackclick", trkOnTrackClick);
+        if (tracks.length===0)
+            trkStatus("The track hub has no bigWig or bigBed files for "+ucscDb+".");
+        else
+            trkStatus(gTrk.shown.length+" of "+tracks.length+" tracks shown");
+    }
+
+    function trkLocusOf(locusStr) {
+        /* the igv.js locus for a value of colorByLocus(): peaks chr1|100|200+chr1|500|600 -> the region around
+         * them, genes geneId or geneId+geneId -> the symbol of the first gene. null if there is none. */
+        if (!locusStr)
+            return null;
+        var parts = locusStr.split("+");
+        var first = parts[0].split("|");
+        if (first.length===3 && /^\d+$/.test(first[1])) {
+            var chrom = first[0];
+            var start = Infinity, end = 0;
+            for (var p of parts) {
+                var f = p.split("|");
+                if (f[0]!==chrom)
+                    continue;
+                start = Math.min(start, parseInt(f[1]));
+                end = Math.max(end, parseInt(f[2]));
+            }
+            var pad = Math.max(2000, Math.round((end-start)*0.2));
+            return chrom+":"+Math.max(1, start-pad)+"-"+(end+pad);
+        }
+        if (db.isAtacMode())
+            return null;
+        var info = db.getGeneInfo(parts[0]);
+        return (info && info.sym) ? info.sym : parts[0];
+    }
+
+    function trkShowLocus(locus) {
+        /* move the panel to a gene symbol or chrom:start-end, or remember it for when the panel opens */
+        if (!locus)
+            return;
+        gTrkLocus = locus;
+        if (trkIsOpen() && gTrk.browser) {
+            if (gTrk.noMove) {
+                gTrk.noMove = false; // the user clicked a peak in the panel: do not move the view
+                return;
+            }
+            gTrk.browser.search(locus).catch(function() {});
+        }
+    }
+
+    function trkShowGeneRegion(gene) {
+        /* ATAC mode, a gene was picked: show the gene with 20% of its length on each side, at least 5 kbp, so
+         * a short gene still shows its promoter. Not the neighbor-to-neighbor region of the peak list: in a
+         * gene-poor region that is mostly empty space. */
+        var pad = Math.max(5000, Math.round((gene.geneEnd-gene.geneStart)*0.2));
+        trkShowLocus(gene.chrom+":"+Math.max(1, gene.geneStart-pad)+"-"+(gene.geneEnd+pad));
+    }
+
+    function trkOnTrackClick(track, popupData, genomicLocation) {
+        /* ATAC mode: clicking a track colors the cells by the peak at that position. The igv.js popup is
+         * shown as usual. */
+        if (!db.isAtacMode() || genomicLocation===undefined || !gTrk.browser)
+            return undefined;
+        var chrom = gTrk.browser.referenceFrameList[0].chr;
+        if (!db.peakOffsets || !db.peakOffsets[chrom])
+            return undefined;
+        var pos = Math.round(genomicLocation);
+        var best = null, bestDist = 1000; // a peak at most 1 kbp away
+        for (var r of db.peakOffsets[chrom]) {
+            var dist = (pos < r[0]) ? r[0]-pos : (pos > r[1] ? pos-r[1] : 0);
+            if (dist < bestDist) {
+                best = r;
+                bestDist = dist;
+            }
+        }
+        if (best===null)
+            return undefined;
+        gTrk.noMove = true;
+        colorByLocus(chrom+"|"+best[0]+"|"+best[1]);
+        return undefined;
+    }
+
+    function trkShowChooser() {
+        /* dialog with a checkbox per hub track, grouped by composite */
+        if (!gTrk || !gTrk.tracks)
+            return;
+        var groups = [];
+        var byGroup = {};
+        gTrk.tracks.forEach(function(t, i) {
+            if (!(t.group in byGroup)) {
+                byGroup[t.group] = [];
+                groups.push(t.group);
+            }
+            byGroup[t.group].push(i);
+        });
+        var h = ["<div id='tpTrkChooser' title='Genome tracks of this dataset'>"];
+        h.push("<p style='margin-top:0'>Tracks from the dataset's track hub. Tracks named like a cell type have its color.</p>");
+        groups.forEach(function(g, gi) {
+            h.push("<div style='margin-top:8px'><b>"+htmlEscape(g || "Other tracks")+"</b> "+
+                "<a href='#' class='tpTrkAll' data-g='"+gi+"'>all</a> | <a href='#' class='tpTrkNone' data-g='"+gi+"'>none</a></div>");
+            h.push("<div style='columns:2; column-gap:20px'>");
+            for (var i of byGroup[g]) {
+                var t = gTrk.tracks[i];
+                var checked = gTrk.shown.indexOf(t.url)!==-1 ? " checked" : "";
+                h.push("<label style='display:block; font-weight:normal'><input type='checkbox' class='tpTrkCheck' "+
+                    "data-g='"+gi+"' value='"+i+"'"+checked+"> "+htmlEscape(t.name)+
+                    " <span style='color:#888'>("+htmlEscape(t.type)+")</span></label>");
+            }
+            h.push("</div>");
+        });
+        h.push("</div>");
+        $("#tpTrkChooser").remove();
+        $(document.body).append(h.join(""));
+        $("#tpTrkChooser .tpTrkAll, #tpTrkChooser .tpTrkNone").click(function(ev) {
+            ev.preventDefault();
+            var on = $(this).hasClass("tpTrkAll");
+            $("#tpTrkChooser .tpTrkCheck[data-g='"+this.getAttribute("data-g")+"']").prop("checked", on);
+        });
+        $("#tpTrkChooser").dialog({width: 650, maxHeight: window.innerHeight-100, modal: true,
+            close: function() { $(this).dialog("destroy").remove(); },
+            buttons: {
+                "OK": function() {
+                    var urls = [];
+                    $("#tpTrkChooser .tpTrkCheck:checked").each(function() { urls.push(gTrk.tracks[parseInt(this.value)].url); });
+                    $(this).dialog("close");
+                    trkSetShown(urls);
+                },
+                "Cancel": function() { $(this).dialog("close"); }
+            }});
+    }
+
+    function trkSetShown(urls) {
+        /* show exactly the hub tracks with these urls, keep the gene track */
+        gTrk.shown = urls;
+        trkStoreSet("shown|"+db.name, urls);
+        var browser = gTrk.browser;
+        if (!browser)
+            return;
+        var loaded = {};
+        for (var track of browser.findTracks(function(tr) { return tr.config && tr.config.url; })) {
+            var url = track.config.url;
+            if (!gTrk.tracks.some(function(t) { return t.url===url; }))
+                continue; // the gene track
+            if (urls.indexOf(url)===-1)
+                browser.removeTrack(track);
+            else
+                loaded[url] = true;
+        }
+        var colors = trkClusterColors();
+        var configs = gTrk.tracks.filter(function(t) { return urls.indexOf(t.url)!==-1 && !loaded[t.url]; })
+            .map(function(t) { return trkIgvConfig(t, colors); });
+        if (configs.length!==0)
+            browser.loadTrackList(configs);
+        trkStatus(urls.length+" of "+gTrk.tracks.length+" tracks shown");
     }
 
     function onXenaButtonClick(ev) {
@@ -13658,11 +14196,21 @@ var cellbrowser = function() {
                 guessed = (sampleField!==null);
             }
             let compCands = propEnumFields(2, 20).filter(function(f) { return f.name!==groupField && f.name!==sampleField; });
-            let compareField = propFirstMatch(compCands, cPropCompareRes) || (compCands.length ? compCands[0].name : null);
-            // a perturbation dataset: compare each perturbation with the controls
+            // QC fields (lowQC, doublet calls) are a poor default, use them only if there is nothing else
+            let nonQc = compCands.filter(function(f) { return !cPropQcRe.test(f.name) && !cPropQcRe.test(f.label || ""); });
+            let compareField = propFirstMatch(compCands, cPropCompareRes) ||
+                (nonQc.length ? nonQc[0].name : (compCands.length ? compCands[0].name : null));
+            // a perturbation dataset: compare each perturbation with the controls. The field is the one in
+            // the dataset config or, without one, the field with the fewest values that has guide controls
             let pertInfo = db.conf.perturbationField ? db.findMetaInfo(db.conf.perturbationField) : null;
-            if (pertInfo && pertInfo.type==="enum" && pertInfo.name!==groupField && pertInfo.name!==sampleField &&
-                    pertInfo.valCounts && pertInfo.valCounts.length >= 2 && pertInfo.valCounts.length <= cPropMaxCompare)
+            let pertOk = function(f) {
+                return f && f.type==="enum" && f.name!==groupField && f.name!==sampleField &&
+                    f.valCounts && f.valCounts.length >= 2 && f.valCounts.length <= cPropMaxCompare;
+            };
+            if (!pertOk(pertInfo))
+                pertInfo = propEnumFields(3, cPropMaxCompare).filter(function(f) { return pertOk(f) && propHasGuideControls(f); })
+                    .sort(function(a, b) { return a.valCounts.length - b.valCounts.length; })[0];
+            if (pertOk(pertInfo))
                 compareField = pertInfo.name;
             gProp = {"dataset": db.name, "groupField": groupField, "compareField": compareField, "sampleField": sampleField,
                 "guessed": guessed, "transform": "logit", "orient": "group", "onlySel": false,
@@ -13821,7 +14369,8 @@ var cellbrowser = function() {
             "<p><b>Without a replicate field</b>, or when the compared field changes within a donor (e.g. cell cycle phase), there are no p-values. ",
             "The table then shows the pooled proportions and the observed/expected ratio. A test on the cell counts would treat every cell as ",
             "independent, but cells of one donor are not, and the p-values would be far too small.</p>",
-            "<p><b>Fields with more than "+cPropFewValues+" values</b>, e.g. the targets of a CRISPR screen: every value is compared with a ",
+            "<p><b>Fields with more than "+cPropFewValues+" values, or a perturbation field</b> (one with control guides such as NonTarget or SafeTarget), ",
+            "e.g. the targets of a CRISPR screen: every value is compared with a ",
             "reference, the control values (guessed from names like Non_target or Safe_target) or all other cells. ",
             "If the values change within each sample (cells with different targets in the same animal), the test is paired: in every sample ",
             "with at least "+cPropMinPairCells+" cells on both sides, it takes the proportion of each group among the value's cells minus ",
@@ -13834,6 +14383,7 @@ var cellbrowser = function() {
             "one value, propeller compares the samples with the value against the reference samples. ",
             "The FDR is computed over all values and groups together. Values with fewer cells than the minimum are listed in the table, ",
             "but not tested.</p>",
+            "<p>In the replicated mode, groups with fewer than "+cPropMinGroupCells+" cells are shown but not tested.</p>",
             "<p>Things to check before trusting a result:</p>",
             "<ul><li>The plot uses only the cell annotations, not the expression matrix.</li>",
             "<li>The proportions mean something only if the cells were not subsampled per cluster, sorted or enriched for some populations, ",
@@ -13888,7 +14438,7 @@ var cellbrowser = function() {
         let runId = gProp.runId = (gProp.runId || 0) + 1;
         Promise.all(names.map(function(n) { return promiseMeta(n); })).then(function(infos) {
             if (runId!==gProp.runId) return; // the settings changed while loading
-            if (infos[1].valCounts.length <= cPropFewValues) {
+            if (!propUseRefMode(infos[1])) {
                 gProp.res = propCompute(infos[0], infos[1], infos.length > 2 ? infos[2] : null);
                 propDraw();
                 return;
@@ -14036,8 +14586,14 @@ var cellbrowser = function() {
         if (minN===2)
             res.warnings.push("Low power: some compared values have only 2 samples.");
         try {
-            // only the groups that have cells, e.g. with "only the selected cells", count for the statistics
-            let present = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0; });
+            // only the groups with enough cells are tested. With a few cells, the 0.5 pseudocount of the logit
+            // decides the result, and a group of 10 cells can come out as the top hit.
+            let present = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] >= cPropMinGroupCells; });
+            let small = [...Array(G).keys()].filter(function(g) { return res.groupTotals[g] > 0 && res.groupTotals[g] < cPropMinGroupCells; });
+            res.untested = new Set(small);
+            if (small.length > 0)
+                res.warnings.push(small.length+(small.length===1 ? " group has" : " groups have")+" fewer than "+cPropMinGroupCells+
+                    " cells and "+(small.length===1 ? "was" : "were")+" not tested: "+small.map(function(g) { return res.groupLabels[g]; }).join(", "));
             let sub = res.counts.map(function(row) { return present.map(function(g) { return row[g]; }); });
             let st = cbStats.propeller(sub, res.levelOfSample, {"transform": gProp.transform, "pseudocount": 0.5});
             if (st && !st.error) {
@@ -14173,6 +14729,8 @@ var cellbrowser = function() {
     }
 
     var cPropTopGroups = 20; // with more groups, only the ones with the strongest effect are shown
+    var cPropMaxStack = 40;  // the composition view stacks up to this many groups before it merges the rest
+    var cPropMinGroupCells = 20; // replicated mode: groups with fewer cells are shown but not tested
 
     function propGroupEffect(res, g, levels) {
         /* how strongly the composition of group g differs, larger = stronger: the p-value if there is one,
@@ -14195,14 +14753,16 @@ var cellbrowser = function() {
     function propShownGroups(res, allGroups, levels) {
         /* all groups or, if there are many, the strongest ones plus the ones the user added. Fills the note above the chart. */
         let note = $("#tpPropTopNote");
-        if (allGroups.length <= cPropTopGroups) {
+        // the composition view stacks the groups, so leaving some out hides part of every bar: allow more there
+        let maxShown = (gProp.orient==="level") ? cPropMaxStack : cPropTopGroups;
+        if (allGroups.length <= maxShown) {
             note.empty().removeAttr("data-key");
             return allGroups;
         }
         let eff = {};
         for (let g of allGroups) eff[g] = propGroupEffect(res, g, levels);
         let sorted = allGroups.slice().sort(function(a, b) { return eff[b] - eff[a]; });
-        let shown = sorted.slice(0, cPropTopGroups);
+        let shown = sorted.slice(0, maxShown);
         let names = res.groupInfo.valCounts.map(function(v) { return String(v[0]); });
         let added = [];
         for (let name of (gProp.gAdd || [])) {
@@ -14212,10 +14772,10 @@ var cellbrowser = function() {
         }
         let groupName = res.groupInfo.label || res.groupInfo.name;
         let how = (res.mode==="A" && res.stats) ? "lowest p-value" : "largest observed/expected ratio";
-        let text = "Showing the "+cPropTopGroups+" of "+allGroups.length.toLocaleString("en-US")+" values of "+htmlEscape(groupName)+
+        let text = "Showing the "+maxShown+" of "+allGroups.length.toLocaleString("en-US")+" values of "+htmlEscape(groupName)+
             " with the strongest effect ("+how+")"+(added.length ? " and "+added.length+" that you added" : "")+". ";
         // the search box is built once for these settings, so it stays open while the user adds values
-        let key = [res.groupInfo.name, res.compInfo.name, res.sampleInfo ? res.sampleInfo.name : "", gProp.onlySel, gProp.transform].join("|");
+        let key = [res.groupInfo.name, res.compInfo.name, res.sampleInfo ? res.sampleInfo.name : "", gProp.onlySel, gProp.transform, maxShown].join("|");
         if (note.attr("data-key")===key) {
             $("#tpPropTopText").html(text);
             return shown.concat(added);
@@ -14225,7 +14785,7 @@ var cellbrowser = function() {
             "<button id='tpPropGroupSearchBtn'>Search other values...</button>"+
             "<div id='tpPropGroupSearchWrap' style='margin-top:4px; max-width:700px"+(added.length ? "" : "; display:none")+"'>"+
             "<select id='tpPropGroupAdd' multiple></select></div>");
-        let others = sorted.slice(cPropTopGroups);
+        let others = sorted.slice(maxShown);
         localSelectize($("#tpPropGroupAdd"), {
             plugins: ["remove_button"], maxOptions: 200, placeholder: "Type to search the other values of "+groupName,
             options: others.map(function(g) {
@@ -14271,7 +14831,8 @@ var cellbrowser = function() {
         let rows = [];
         for (let gi=0; gi < groups.length; gi++) {
             let g = groups[gi];
-            let row = {"g": g, "label": res.groupLabels[g], "n": res.groupTotals[g], "unstable": res.groupTotals[g] < 0.02*res.total};
+            let row = {"g": g, "label": res.groupLabels[g], "n": res.groupTotals[g], "unstable": res.groupTotals[g] < 0.02*res.total,
+                "untested": !!(res.untested && res.untested.has(g))};
             if (res.mode==="A") {
                 row.vals = levels.map(function(l, li) { return res.meanProps[li][g]; });
                 if (res.stats && res.stats.groups[g]) {
@@ -14325,11 +14886,15 @@ var cellbrowser = function() {
             h.push("<tr class='tpPropRow' data-g='"+r.g+"' style='cursor:pointer'>");
             for (let col of cols) {
                 let v = getVal(r, col), txt;
-                if (col.key==="label") txt = htmlEscape(v)+(r.unstable ? " <span style='color:#a60' title='Less than 2% of all cells: proportions of small groups are unreliable'>(unstable)</span>" : "");
+                if (col.key==="label") txt = htmlEscape(v)+
+                    (r.untested ? " <span style='color:#a60' title='Fewer than "+cPropMinGroupCells+" cells: not tested'>(not tested)</span>" :
+                    (r.unstable ? " <span style='color:#a60' title='Less than 2% of all cells: proportions of small groups are unreliable'>(unstable)</span>" : ""));
                 else if (col.key==="p" || col.key==="padj") txt = propFmtP(v);
                 else if (col.pct) txt = (100*v).toFixed(1);
                 else if (col.key==="n") txt = v.toLocaleString("en-US");
-                else txt = (v===undefined || isNaN(v)) ? "" : v.toFixed(2);
+                else if (col.key==="ratio" && v===Infinity)
+                    txt = "<span title='The group has no cells in the samples of one of the compared values, so the ratio has no finite value'>&infin;</span>";
+                else txt = (v===undefined || isNaN(v) || !isFinite(v)) ? "" : v.toFixed(2);
                 h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+txt+"</td>");
             }
             if (res.mode==="A") h.push("<td style='padding:2px 8px; border-bottom:1px solid #eee'>"+res.nPerLevel.join(" / ")+"</td>");
@@ -14461,13 +15026,40 @@ var cellbrowser = function() {
     var cPropMaxPicks = 40;       // values in the bar chart, at most
     var cPropPageSize = 100;      // table rows per page
     var cPropEps = 0.001;         // added to both proportions of the log2 ratio, so 0 does not give -Infinity
-    var cPropControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|controls?$|ctrls?$|ntc?$|scrambl|wild[-_ ]?type|wt$|untreated$|vehicle$|dmso$|mock$)/i;
+    // control value names. A value that lists several guides ("NonTarget2|Tcf4_2") is a control only if every guide is one.
+    var cPropControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|neg[-_ ]?backbone|e?gfp$|controls?$|ctrls?$|ntc?$|scrambl|wild[-_ ]?type|wt$|untreated$|vehicle$|dmso$|mock$)/i;
+    // the subset that only occurs in CRISPR screens: a field with one of these is compared with its controls
+    var cPropGuideControlRe = /^(non[-_ ]?target|safe[-_ ]?target|neg(ative)?[-_ ]?(control|ctrl)|neg[-_ ]?backbone|ntc?$|scrambl)/i;
+    var cPropGuideSepRe = /\s*[|,;+]\s*/;
+    var cPropQcRe = /qc|doublet|singlet|demux|^keep$|filter|^pass/i;
     var cPropIgnoreRe = /^(unassigned|multiple|multiplets?|doublets?|unknown|undetermined|ambiguous|none|na|n\/a|nan|null|)$/i;
 
+    function propIsControlName(name, re) {
+        /* true if name, or every guide of a name like "NonTarget1|NonTarget2", matches re */
+        let parts = String(name).split(cPropGuideSepRe);
+        return parts.every(function(p) { return re.test(p); });
+    }
+
+    function propHasGuideControls(info) {
+        /* true if a value of the field is a CRISPR control guide, e.g. NonTarget1 or SafeTarget */
+        return info.valCounts.some(function(v) { return propIsControlName(v[0], cPropGuideControlRe); });
+    }
+
+    function propUseRefMode(info) {
+        /* compare every value with a reference (the controls) instead of the normal bar chart: with many values,
+         * or with 3 or more values in a perturbation field. With 2 values the normal chart is the same comparison. */
+        let n = info.valCounts.length;
+        if (n > cPropFewValues)
+            return true;
+        if (n < 3)
+            return false;
+        return info.name===db.conf.perturbationField || propHasGuideControls(info);
+    }
+
     function propIsMany() {
-        /* true if the compared field has too many values for the normal bar chart */
+        /* true if the compared field is shown as comparisons with a reference, not as the normal bar chart */
         let info = gProp.compareField ? db.findMetaInfo(gProp.compareField) : null;
-        return !!info && info.valCounts.length > cPropFewValues;
+        return !!info && !!info.valCounts && propUseRefMode(info);
     }
 
     function propValueNames(info) {
@@ -14478,7 +15070,7 @@ var cellbrowser = function() {
         /* the indexes of the values with these names or, if names is null, of the values whose name matches re */
         let out = [];
         propValueNames(info).forEach(function(name, i) {
-            if (names ? names.indexOf(name)!==-1 : re.test(name))
+            if (names ? names.indexOf(name)!==-1 : propIsControlName(name, re))
                 out.push(i);
         });
         return out;
@@ -14963,6 +15555,7 @@ var cellbrowser = function() {
         let how = res.hasP ? "lowest p-value" : "largest ratio";
         $("#tpPropTopText").html(gProp.picksUser ?
             "Showing the "+(gProp.picks || []).length+" values of "+compName+" that you chose, of "+res.nTested.toLocaleString("en-US")+" tested." :
+            res.nTested <= cPropDefaultPicks ? "Showing all "+res.nTested.toLocaleString("en-US")+" tested values of "+compName+"." :
             "Showing the "+Math.min(cPropDefaultPicks, res.nTested)+" of "+res.nTested.toLocaleString("en-US")+" values of "+compName+
             " with the strongest effect ("+how+"). Type in the box below to add others.");
     }
@@ -16097,6 +16690,17 @@ var cellbrowser = function() {
     var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpOpenImgButton", "tpHeatButton",
         "tpOpenExprButton", "tpOpenPropButton", "tpOpenCmpButton", "tpClusterMarkersBtn", "tpOpenDatasetButton"];
 
+    function toolBarCollapseOrder() {
+        /* the order in which toolbar buttons move into the 'More' menu. When the Genome Browser button opens
+         * the genome tracks panel, it is hidden late, after Compare datasets. */
+        var order = cToolBarCollapseOrder.slice();
+        if (trkAvailable()) {
+            order.splice(order.indexOf("tpOpenGenome"), 1);
+            order.splice(order.indexOf("tpOpenCmpButton")+1, 0, "tpOpenGenome");
+        }
+        return order;
+    }
+
     function toolBarOverflows(toolBar) {
         /* true if a visible toolbar element extends past the left edge of the legend bar */
         var limit = window.innerWidth - legendBarWidth;
@@ -16115,20 +16719,21 @@ var cellbrowser = function() {
         var moreList = getById("tpToolBarMoreList");
         if (!toolBar || !moreButton || !moreList)
             return;
+        var order = toolBarCollapseOrder();
 
         moreList.style.display = "none";
         moreList.innerHTML = "";
         moreButton.style.display = "none";
-        for (var i = 0; i < cToolBarCollapseOrder.length; i++) {
-            var el = getById(cToolBarCollapseOrder[i]);
+        for (var i = 0; i < order.length; i++) {
+            var el = getById(order[i]);
             if (el) el.style.display = "";
         }
         if (!toolBarOverflows(toolBar))
             return;
 
         moreButton.style.display = "";
-        for (i = 0; i < cToolBarCollapseOrder.length; i++) {
-            el = getById(cToolBarCollapseOrder[i]);
+        for (i = 0; i < order.length; i++) {
+            el = getById(order[i]);
             if (!el) continue;
             el.style.display = "none";
             if (!toolBarOverflows(toolBar))
@@ -16140,7 +16745,7 @@ var cellbrowser = function() {
         var kids = toolBar.children;
         for (i = 0; i < kids.length; i++) {
             var kid = kids[i];
-            if (kid.style.display==="none" && cToolBarCollapseOrder.indexOf(kid.id)!==-1)
+            if (kid.style.display==="none" && order.indexOf(kid.id)!==-1)
                 htmls.push("<li><a href='#' data-target='"+kid.id+"'>"+kid.innerHTML+"</a></li>");
         }
         moreList.innerHTML = htmls.join("");
@@ -16216,7 +16821,9 @@ var cellbrowser = function() {
 
         //var nextLeft = 220;
         if (db.conf.hubUrl!==undefined) {
-            htmls.push('<a target=_blank href="#" id="tpOpenGenome" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show sequencing read coverage and gene expression on UCSC Genome Browser" data-placement="bottom">Genome Browser</a>');
+            var genomeTitle = trkAvailable() ? "Show or hide this dataset's genome tracks in a panel under the plot" :
+                "Show sequencing read coverage and gene expression on UCSC Genome Browser";
+            htmls.push('<a target=_blank href="#" id="tpOpenGenome" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="'+genomeTitle+'" data-placement="bottom">Genome Browser</a>');
             //nextLeft += 155;
             // no IGV button here, to save space: 'Open in IGV' is in the Info & Download dialog
         }
@@ -17180,6 +17787,12 @@ var cellbrowser = function() {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
         }
+        if (db.conf.hubUrl!==undefined && cbIgvEnabled()) {
+            htmls.push("<div style='margin:12px 0 8px'><b>Genome tracks</b></div>");
+            if (trkAvailable())
+                htmls.push("<button id='tpToolsTrk' style='width:100%; margin-bottom:6px'>"+trkToggleLabel()+"</button>");
+            htmls.push("<a id='tpToolsUcsc' target=_blank href='"+htmlEscape(makeHubUrl(null))+"'>Open on UCSC Genome Browser</a>");
+        }
         htmls.push("</div>");
         htmls.push("</div>"); // tpToolsTab
 
@@ -17231,6 +17844,8 @@ var cellbrowser = function() {
         $("#tpToolsProp").click(function() { openPropView(); });
         $("#tpToolsCmp").click(function() { openComparePicker(); });
         $("#tpToolsDe").click(deOpen);
+        $("#tpToolsTrk").click(onGenomeButtonClick);
+        $("#tpToolsUcsc").click(openGenomeBrowser);
 
         $('.tpGeneBarCell').click( onGeneClick );
         $('#tpChangeGenes').click( onChangeGenesClick );

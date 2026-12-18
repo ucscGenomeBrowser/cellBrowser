@@ -24,4 +24,6 @@ do
     rsync --delete -avp $inDir/ $outDir/
 done
 rsync --delete -avp /usr/local/apache/htdocs-cells/genes/ /usr/local/apache/htdocs-cells-beta/genes/
+# the cbGenes files and marker databases; without this they only reached cells-beta when someone ran "cbPush downloads"
+rsync --delete -avp /usr/local/apache/htdocs-cells/downloads/ /usr/local/apache/htdocs-cells-beta/downloads/
 cbUpgrade -o /usr/local/apache/htdocs-cells-beta/

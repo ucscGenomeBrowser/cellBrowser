@@ -3,7 +3,7 @@ anywhere else than on our internal compute systems.
 
 ## Scripts run by otto's crontab
 
-updateNewsSec, cbPingHidden and tabulate_facets.pl run from otto's crontab
+updateNewsSec, cbPingHidden, cbIgvGenes and tabulate_facets.pl run from otto's crontab
 (kent/src/hg/utils/otto/otto.crontab). Cron runs an installed copy in
 /hive/data/inside/cells/scripts, not anyone's checkout. To change what cron runs,
 commit and push the fix, then run this in your checkout's ucsc/ directory:

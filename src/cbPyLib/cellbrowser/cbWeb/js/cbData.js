@@ -1612,18 +1612,20 @@ function CbDbFile(url) {
     }
 
     this.getGeneInfoAtac = function(geneId) {
-        /* in atac mode: given geneId, return an object with .sym, .chrom and .chromStart */
+        /* in atac mode: given geneId, return an object with .sym, .chrom, .chromStart (the TSS) and
+         * .geneStart/.geneEnd (the whole gene) */
         var geneTss = self.geneToTss[geneId];
         // geneLoc is [chrom, tss, geneIds], see indexGenesAtac()
         var geneChrom = geneTss[0];
         var tssStart = geneTss[1];
         var geneIdx = geneTss[2];
         // geneLocs is [start, end, strand, geneIdAndSymbol], see indexGenesAtac()
-        var sym = self.geneLocs[geneChrom][geneIdx][3];
+        var geneLoc = self.geneLocs[geneChrom][geneIdx];
+        var sym = geneLoc[3];
         // backwards compatibility: gene names can include symbols
         if (sym.indexOf("|")!==-1)
             sym = sym.split("|")[1];
-        return {"chrom" : geneChrom, "chromStart":tssStart, "sym":sym}; 
+        return {"chrom" : geneChrom, "chromStart":tssStart, "sym":sym, "geneStart":geneLoc[0], "geneEnd":geneLoc[1]};
     }
 
     this.getCellIdMeta = function() {
