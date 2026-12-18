@@ -6418,6 +6418,8 @@ var cellbrowser = function() {
             onDone();
             trkShowLocus(trkLocusOf(locusStr));
             trkMarkPeaks(locusStr);
+            if (db.isAtacMode())
+                peakListSetStatus(locusStr);
 
             // update the "recent genes" div
             for (var i = 0; i < gRecentGenes.length; i++) {
@@ -10065,18 +10067,21 @@ var cellbrowser = function() {
             //prefix = "-";
         //let rangeStr = prefix+chrom+"|"+start+"|"+end;
         let rangeStr = peakListSerialize();
+        if (trkIsOpen())
+            gTrk.noMove = true; // the peak is in the list, so it is already in or next to the panel's view
         if (rangeStr==="")
             colorByNothing();
         else
             colorByLocus(rangeStr);
     }
 
-    function peakListShowRanges(chrom, foundRanges, searchStart) {
-        /* load a list of ranges (arrays of [start, end] into the peak list box */
+    function peakListShowRanges(chrom, foundRanges, searchStart, byPos) {
+        /* load a list of ranges (arrays of [start, end] into the peak list box. The label is the distance from
+         * searchStart, or with byPos, the position of the peak. */
         var htmls = [];
         var i = 0;
         if (foundRanges.length === 0) {
-            htmls.push("No peaks around this gene");
+            htmls.push(byPos ? "No peaks in this region" : "No peaks around this gene");
         }
         else
             for (let rangeInfo of foundRanges) {
@@ -10084,7 +10089,7 @@ var cellbrowser = function() {
                 let foundEnd = rangeInfo[1];
                 //let label = chrom+":"+foundStart+"-"+foundEnd;
                 let dist = foundStart-searchStart;
-                let label = prettySeqDist(dist, true);
+                let label = byPos ? foundStart.toLocaleString("en-US") : prettySeqDist(dist, true);
                 let regLen = foundEnd-foundStart;
                 if (regLen!==0)
                     label += ", "+(foundEnd-foundStart)+" bp long";
@@ -10199,6 +10204,9 @@ var cellbrowser = function() {
         /* update the peak list box with all peaks close to a gene's TSS */
         var peaksInView = db.findRangesByGene(geneId);
         var gene = db.getGeneInfoAtac(geneId);
+        $("#tpPeakListNote").remove();
+        if (gTrk)
+            gTrk.listKey = null; // the list is the gene's again, the next pan in the panel replaces it
         peakListShowTitle(gene.sym, gene.chrom, gene.chromStart);
         peakListShowRanges(gene.chrom, peaksInView.ranges, gene.chromStart);
         changeUrl({"locusGene":geneId});
@@ -11101,6 +11109,7 @@ var cellbrowser = function() {
         gTrk.browser = browser;
         gTrk.lastWidth = getById("tpTrkPane").offsetWidth;
         browser.on("trackclick", trkOnTrackClick);
+        browser.on("locuschange", trkOnLocusChange);
         // igv.js does not pass the click event to trackclick, so remember the shift key at mousedown
         getById("tpTrkIgv").addEventListener("mousedown", function(ev) { gTrk.shift = ev.shiftKey; }, true);
         trkMarkPeaks(gTrkColorLocus);
@@ -11148,8 +11157,52 @@ var cellbrowser = function() {
                 gTrk.noMove = false; // the user clicked a peak in the panel: do not move the view
                 return;
             }
-            gTrk.browser.search(locus).catch(function() {});
+            // the peak list follows the panel only when the user moves it, see trkOnLocusChange()
+            gTrk.progMove = true;
+            gTrk.browser.search(locus).catch(function() {}).finally(function() {
+                setTimeout(function() { if (gTrk) gTrk.progMove = false; }, 200);
+            });
         }
+    }
+
+    var cTrkMaxListPeaks = 200; // the peak list follows the panel up to this many peaks in view
+
+    function trkOnLocusChange() {
+        /* ATAC mode: the user panned or zoomed the panel. After a short pause, show the peaks in view in the
+         * peak list. Moves that the Cell Browser made (a gene was picked) keep the gene's peak list. */
+        if (!db.isAtacMode() || !gTrk || !gTrk.browser || gTrk.progMove)
+            return;
+        clearTimeout(gTrk.listTimer);
+        gTrk.listTimer = setTimeout(trkSyncPeakList, 300);
+    }
+
+    function trkSyncPeakList() {
+        if (!trkIsOpen() || !gTrk.browser || !db.peakOffsets || !getById("tpPeakList"))
+            return;
+        var frame = gTrk.browser.referenceFrameList[0];
+        var chrom = frame.chr;
+        var start = Math.max(0, Math.round(frame.start));
+        var end = Math.round(frame.end!==undefined ? frame.end : frame.start + frame.bpPerPixel*getById("tpTrkIgv").offsetWidth);
+        var key = chrom+":"+start+"-"+end;
+        if (key===gTrk.listKey)
+            return;
+        gTrk.listKey = key;
+        var ranges = (db.peakOffsets[chrom] || []).filter(function(r) { return r[1] > start && r[0] < end; });
+        if (ranges.length > cTrkMaxListPeaks) {
+            var note = getById("tpPeakListNote");
+            if (!note) {
+                note = document.createElement("div");
+                note.id = "tpPeakListNote";
+                note.style.cssText = "font-size:90%; font-style:italic; margin:2px 0";
+                getById("tpPeakList").before(note);
+            }
+            note.textContent = prettyNumber(ranges.length)+" peaks in the genome tracks view, zoom in to list them here.";
+            return;
+        }
+        $("#tpPeakListNote").remove();
+        peakListShowTitle(null, chrom, start, end);
+        peakListShowRanges(chrom, ranges, start, true);
+        peakListSetStatus(gTrkColorLocus || "");
     }
 
     function trkShowGeneRegion(gene) {
