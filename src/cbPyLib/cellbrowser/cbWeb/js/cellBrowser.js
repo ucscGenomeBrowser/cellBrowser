@@ -5751,6 +5751,7 @@ var cellbrowser = function() {
     }
     
     function colorByMetaField(fieldName, doneLoad) {
+        trkMarkPeaks(null);
         /* load the meta data for a field, setup the colors, send it all to the renderer and call doneLoad. if doneLoad is undefined, redraw everything  */
 
         function onMetaArrLoaded(metaArr, metaInfo) {
@@ -6416,6 +6417,7 @@ var cellbrowser = function() {
             renderer.hideFlipbook();
             onDone();
             trkShowLocus(trkLocusOf(locusStr));
+            trkMarkPeaks(locusStr);
 
             // update the "recent genes" div
             for (var i = 0; i < gRecentGenes.length; i++) {
@@ -10709,6 +10711,7 @@ var cellbrowser = function() {
 
     var gTrk = null;           // {open, height, browser, tracks (all of the hub), shown (urls), noMove}
     var gTrkLocus = null;      // the last gene or peak region, where the panel opens
+    var gTrkColorLocus = null; // the gene or peaks the cells are colored by, for shift-click and the highlights
     var cTrkTypes = ["bigWig", "bigBed", "bigNarrowPeak", "bigGenePred"]; // hub track types the panel shows
     var cTrkMaxDefault = 12;   // tracks shown when the panel opens for a dataset for the first time
     var cTrkMinHeight = 120;
@@ -10921,16 +10924,59 @@ var cellbrowser = function() {
     }
 
     function trkDefaultTracks(tracks, clusterColors) {
-        /* urls of the tracks to show for a dataset the user has not chosen tracks for yet: the signal tracks
-         * of the first composite that has tracks named like the clusters, or else the first signal tracks */
+        /* urls of the tracks to show for a dataset the user has not chosen tracks for yet: the first few
+         * feature tracks (peaks and the like), then the signal tracks of the first composite that has tracks
+         * named like the clusters, or else the first signal tracks */
+        var feats = tracks.filter(function(t) { return t.type!=="bigWig"; }).slice(0, 3);
         var sig = tracks.filter(function(t) { return t.type==="bigWig"; });
         var matched = sig.filter(function(t) { return trkMatchCluster(t.name, clusterColors)!==null; });
         var pick = sig;
         if (matched.length!==0)
             pick = matched.filter(function(t) { return t.group===matched[0].group; });
+        pick = feats.concat(pick);
         if (pick.length===0)
             pick = tracks;
         return pick.slice(0, cTrkMaxDefault).map(function(t) { return t.url; });
+    }
+
+    function trkPeakTrack() {
+        /* ATAC mode: igv.js config of a track with the peaks of the dataset's matrix, so the peaks can be
+         * clicked even if the hub has no peak file. null in gene mode. */
+        if (!db.isAtacMode() || !db.peakOffsets)
+            return null;
+        var features = [];
+        for (var chrom in db.peakOffsets)
+            for (var r of db.peakOffsets[chrom])
+                features.push({chr: chrom, start: r[0], end: r[1]});
+        return {name: "Peaks in this dataset", type: "annotation", features: features, displayMode: "COLLAPSED",
+            height: 25, color: "#444", order: -0.5, cbPeaks: true};
+    }
+
+    function trkPeaksOf(locusStr) {
+        /* the peaks of a colorByLocus() value, as "chr|start|end" strings, or [] if it is not peaks */
+        if (!locusStr)
+            return [];
+        return locusStr.split("+").filter(function(p) { return /^[^|]+\|\d+\|\d+$/.test(p); });
+    }
+
+    function trkMarkPeaks(locusStr) {
+        /* the cells are colored by locusStr (null: by an annotation). Highlight the peaks in the panel. */
+        gTrkColorLocus = locusStr;
+        if (!trkIsOpen() || !gTrk.browser)
+            return;
+        var browser = gTrk.browser;
+        try {
+            browser.clearROIs();
+            var features = trkPeaksOf(locusStr).map(function(p) {
+                var f = p.split("|");
+                return {chr: f[0], start: parseInt(f[1]), end: parseInt(f[2])};
+            });
+            if (features.length!==0)
+                Promise.resolve(browser.loadROI([{name: "Colored by", color: "rgba(255, 140, 0, 0.25)", features: features}]))
+                    .catch(function(e) { console.log("Could not highlight the peaks: "+e.message); });
+        } catch (e) {
+            console.log("Could not highlight the peaks: "+e.message);
+        }
     }
 
     function trkIgvConfig(t, clusterColors) {
@@ -11031,6 +11077,9 @@ var cellbrowser = function() {
             showCenterGuide: false, showCursorGuide: true};
         if (geneTrack)
             conf.tracks.push(geneTrack);
+        var peakTrack = trkPeakTrack();
+        if (peakTrack)
+            conf.tracks.push(peakTrack);
         for (var t of tracks)
             if (gTrk.shown.indexOf(t.url)!==-1)
                 conf.tracks.push(trkIgvConfig(t, colors));
@@ -11052,10 +11101,15 @@ var cellbrowser = function() {
         gTrk.browser = browser;
         gTrk.lastWidth = getById("tpTrkPane").offsetWidth;
         browser.on("trackclick", trkOnTrackClick);
+        // igv.js does not pass the click event to trackclick, so remember the shift key at mousedown
+        getById("tpTrkIgv").addEventListener("mousedown", function(ev) { gTrk.shift = ev.shiftKey; }, true);
+        trkMarkPeaks(gTrkColorLocus);
+        var hint = db.isAtacMode() ? "Click a peak to color the "+gSampleDesc+"s by it, shift-click to add or remove peaks." :
+            (geneTrack ? "Click a gene to color the "+gSampleDesc+"s by it." : "");
         if (tracks.length===0)
-            trkStatus("The track hub has no bigWig or bigBed files for "+ucscDb+".");
+            trkStatus((peakTrack ? "" : "The track hub has no bigWig or bigBed files for "+ucscDb+". ")+hint);
         else
-            trkStatus(gTrk.shown.length+" of "+tracks.length+" tracks shown");
+            trkStatus(gTrk.shown.length+" of "+tracks.length+" hub tracks shown. "+hint);
     }
 
     function trkLocusOf(locusStr) {
@@ -11107,15 +11161,20 @@ var cellbrowser = function() {
     }
 
     function trkOnTrackClick(track, popupData, genomicLocation) {
-        /* ATAC mode: clicking a track colors the cells by the peak at that position. The igv.js popup is
-         * shown as usual. */
-        if (!db.isAtacMode() || genomicLocation===undefined || !gTrk.browser)
+        /* clicking a track colors the cells. ATAC mode: by the peak at that position, on the dataset's peak track
+         * only by a peak under the mouse, elsewhere by one at most 1 kbp away. Shift-click adds the peak to the
+         * peaks the cells are colored by, or removes it. Gene mode: clicking a gene in the gene track colors by
+         * the gene. Returns false to suppress the igv.js popup when the click colored the cells. */
+        if (genomicLocation===undefined || !gTrk.browser)
             return undefined;
+        if (!db.isAtacMode())
+            return trkOnGeneClick(track, popupData);
         var chrom = gTrk.browser.referenceFrameList[0].chr;
         if (!db.peakOffsets || !db.peakOffsets[chrom])
             return undefined;
         var pos = Math.round(genomicLocation);
-        var best = null, bestDist = 1000; // a peak at most 1 kbp away
+        var onPeakTrack = track && track.config && track.config.cbPeaks;
+        var best = null, bestDist = onPeakTrack ? 1 : 1000;
         for (var r of db.peakOffsets[chrom]) {
             var dist = (pos < r[0]) ? r[0]-pos : (pos > r[1] ? pos-r[1] : 0);
             if (dist < bestDist) {
@@ -11125,8 +11184,39 @@ var cellbrowser = function() {
         }
         if (best===null)
             return undefined;
+        var peak = chrom+"|"+best[0]+"|"+best[1];
+        var locus = peak;
+        if (gTrk.shift) {
+            var peaks = trkPeaksOf(gTrkColorLocus);
+            var idx = peaks.indexOf(peak);
+            if (idx===-1)
+                peaks.push(peak);
+            else if (peaks.length > 1)
+                peaks.splice(idx, 1);
+            locus = peaks.join("+");
+        }
         gTrk.noMove = true;
-        colorByLocus(chrom+"|"+best[0]+"|"+best[1]);
+        colorByLocus(locus);
+        return false;
+    }
+
+    function trkOnGeneClick(track, popupData) {
+        /* gene mode: a click on a gene in the gene track colors the cells by the gene */
+        if (!track || !track.config || track.config.order!==-1 || !Array.isArray(popupData))
+            return undefined;
+        for (var item of popupData) {
+            if (!item || typeof item!=="object" || !item.value)
+                continue;
+            var name = String(item.value).replace(/<[^>]*>/g, "").trim();
+            if (!/^(name|gene|symbol)/i.test(String(item.name || "")))
+                continue;
+            var ids = db.findGenesExact(name);
+            if (ids.length===0)
+                continue;
+            gTrk.noMove = true;
+            colorByLocus(ids[0]);
+            return false;
+        }
         return undefined;
     }
 
