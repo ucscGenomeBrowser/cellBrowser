@@ -781,6 +781,7 @@ button { line-height: 12px }
 
 /* for links in the open dataset dialog */
 .ui-widget-content .tab-content a { color: blue !important; text-decoration: underline; }
+#tpToolsUcsc { color: blue; text-decoration: underline; } /* jQuery UI makes links in the sidebar tabs plain text */
 
 /* make bootstrap look more like jquery tabs */
 .nav-tabs > li.active > a { 

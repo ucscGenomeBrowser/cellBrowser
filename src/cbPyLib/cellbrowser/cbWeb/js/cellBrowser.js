@@ -9931,7 +9931,20 @@ var cellbrowser = function() {
     }
 
     function onGenomeButtonClick(ev) {
-        /* run when the user clicks the 'genome browser' button */
+        /* run when the user clicks the 'genome browser' button: show or hide the genome tracks panel, or where
+         * that is not available, open the UCSC Genome Browser. The panel links to the Genome Browser itself. */
+        if (trkAvailable()) {
+            if (trkIsOpen())
+                trkClose();
+            else
+                trkOpen();
+            return false;
+        }
+        return openGenomeBrowser();
+    }
+
+    function openGenomeBrowser() {
+        /* open the dataset's track hub on the UCSC Genome Browser, at the gene the plot is colored by */
         let actSym = null;
         if (gLegend.type==="expr")
             actSym = gLegend.geneSym;
@@ -9955,8 +9968,14 @@ var cellbrowser = function() {
         if (!hubUrl || hubUrl.indexOf("/")===-1 || hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
             return null;
         if (hubUrl.startsWith("http"))
-            return hubUrl;
+            return httpsUrl(hubUrl);
         return cbUtil.absDataUrl([hubConf.name, hubUrl]);
+    }
+
+    function httpsUrl(url) {
+        /* an http:// URL as https://. Some older datasets have hubUrl="http://cells.ucsc.edu/...", which the
+         * browser blocks on an https page (mixed content). */
+        return url.replace(/^http:\/\//, "https://");
     }
 
     function igvLinkAttrs(hubConf) {
@@ -10057,7 +10076,7 @@ var cellbrowser = function() {
                 continue;
             var name = (st.shortLabel || st.track).replace(/,/g, " ");
             var parent = st.parent ? st.parent.split(/\s+/)[0] : "";
-            tracks.push({url:new URL(st.bigDataUrl, baseUrl).href, name:name, type:type,
+            tracks.push({url:httpsUrl(new URL(st.bigDataUrl, baseUrl).href), name:name, type:type,
                 color:st.color || null, group:labels[parent] || parent});
         }
     }
@@ -10264,6 +10283,11 @@ var cellbrowser = function() {
         return gTrk!==null && gTrk.open;
     }
 
+    function trkToggleLabel() {
+        /* text of the Tools tab button that shows or hides the panel */
+        return (trkIsOpen() ? "Hide" : "Show")+" genome tracks";
+    }
+
     function trkPaneHeight() {
         /* height of the panel, 0 if it is closed. resizeDivs() makes the plot smaller by this much. */
         return trkIsOpen() ? gTrk.height : 0;
@@ -10371,6 +10395,7 @@ var cellbrowser = function() {
         gTrk.lastWidth = null;
         trkBuildPane();
         changeUrl({"tracks":"1"});
+        $("#tpToolsTrk").text(trkToggleLabel());
         resizeDivs();
         trkStatus("Loading...");
         var dsName = db.name;
@@ -10396,6 +10421,7 @@ var cellbrowser = function() {
         if (!keepUrl)
             changeUrl({"tracks":null});
         resizeDivs();
+        $("#tpToolsTrk").text(trkToggleLabel());
     }
 
     function trkOnDatasetChange() {
@@ -16588,8 +16614,19 @@ var cellbrowser = function() {
     }
 
     // toolbar buttons that move into the 'More' menu when the window is too narrow, in this order
-    var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpTrkButton", "tpOpenImgButton", "tpHeatButton",
+    var cToolBarCollapseOrder = ["tpOpenXena", "tpOpenGenome", "tpOpenImgButton", "tpHeatButton",
         "tpOpenExprButton", "tpOpenPropButton", "tpOpenCmpButton", "tpClusterMarkersBtn", "tpOpenDatasetButton"];
+
+    function toolBarCollapseOrder() {
+        /* the order in which toolbar buttons move into the 'More' menu. When the Genome Browser button opens
+         * the genome tracks panel, it is hidden late, after Compare datasets. */
+        var order = cToolBarCollapseOrder.slice();
+        if (trkAvailable()) {
+            order.splice(order.indexOf("tpOpenGenome"), 1);
+            order.splice(order.indexOf("tpOpenCmpButton")+1, 0, "tpOpenGenome");
+        }
+        return order;
+    }
 
     function toolBarOverflows(toolBar) {
         /* true if a visible toolbar element extends past the left edge of the legend bar */
@@ -16609,20 +16646,21 @@ var cellbrowser = function() {
         var moreList = getById("tpToolBarMoreList");
         if (!toolBar || !moreButton || !moreList)
             return;
+        var order = toolBarCollapseOrder();
 
         moreList.style.display = "none";
         moreList.innerHTML = "";
         moreButton.style.display = "none";
-        for (var i = 0; i < cToolBarCollapseOrder.length; i++) {
-            var el = getById(cToolBarCollapseOrder[i]);
+        for (var i = 0; i < order.length; i++) {
+            var el = getById(order[i]);
             if (el) el.style.display = "";
         }
         if (!toolBarOverflows(toolBar))
             return;
 
         moreButton.style.display = "";
-        for (i = 0; i < cToolBarCollapseOrder.length; i++) {
-            el = getById(cToolBarCollapseOrder[i]);
+        for (i = 0; i < order.length; i++) {
+            el = getById(order[i]);
             if (!el) continue;
             el.style.display = "none";
             if (!toolBarOverflows(toolBar))
@@ -16634,7 +16672,7 @@ var cellbrowser = function() {
         var kids = toolBar.children;
         for (i = 0; i < kids.length; i++) {
             var kid = kids[i];
-            if (kid.style.display==="none" && cToolBarCollapseOrder.indexOf(kid.id)!==-1)
+            if (kid.style.display==="none" && order.indexOf(kid.id)!==-1)
                 htmls.push("<li><a href='#' data-target='"+kid.id+"'>"+kid.innerHTML+"</a></li>");
         }
         moreList.innerHTML = htmls.join("");
@@ -16710,12 +16748,12 @@ var cellbrowser = function() {
 
         //var nextLeft = 220;
         if (db.conf.hubUrl!==undefined) {
-            htmls.push('<a target=_blank href="#" id="tpOpenGenome" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show sequencing read coverage and gene expression on UCSC Genome Browser" data-placement="bottom">Genome Browser</a>');
+            var genomeTitle = trkAvailable() ? "Show or hide this dataset's genome tracks in a panel under the plot" :
+                "Show sequencing read coverage and gene expression on UCSC Genome Browser";
+            htmls.push('<a target=_blank href="#" id="tpOpenGenome" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="'+genomeTitle+'" data-placement="bottom">Genome Browser</a>');
             //nextLeft += 155;
             // no IGV button here, to save space: 'Open in IGV' is in the Info & Download dialog
         }
-        if (trkAvailable())
-            htmls.push('<button id="tpTrkButton" class="gradientBackground ui-button ui-widget ui-corner-all" style="margin-left: 3px; margin-top:3px; height: 24px; border-radius:3px; padding-top:3px" title="Show or hide the genome tracks of this dataset in a panel under the plot" data-placement="bottom">Genome Tracks</button>');
 
         var xenaId = db.conf.xenaId;
         if (xenaId!==undefined) {
@@ -16753,7 +16791,6 @@ var cellbrowser = function() {
         $('#tpOpenXena').click(onXenaButtonClick);
 
         $('#tpOpenGenome').click(onGenomeButtonClick);
-        $('#tpTrkButton').click(function() { if (trkIsOpen()) trkClose(); else trkOpen(); });
 
         activateTooltip('.tpIconButton');
         activateTooltip('#tpOpenUcsc');
@@ -17677,6 +17714,12 @@ var cellbrowser = function() {
             htmls.push("<div style='margin:12px 0 8px'><b>Differential expression</b></div>");
             htmls.push("<button id='tpToolsDe' style='width:100%'>Compare two populations&hellip;</button>");
         }
+        if (db.conf.hubUrl!==undefined && cbIgvEnabled()) {
+            htmls.push("<div style='margin:12px 0 8px'><b>Genome tracks</b></div>");
+            if (trkAvailable())
+                htmls.push("<button id='tpToolsTrk' style='width:100%; margin-bottom:6px'>"+trkToggleLabel()+"</button>");
+            htmls.push("<a id='tpToolsUcsc' target=_blank href='"+htmlEscape(makeHubUrl(null))+"'>Open on UCSC Genome Browser</a>");
+        }
         htmls.push("</div>");
         htmls.push("</div>"); // tpToolsTab
 
@@ -17728,6 +17771,8 @@ var cellbrowser = function() {
         $("#tpToolsProp").click(function() { openPropView(); });
         $("#tpToolsCmp").click(function() { openComparePicker(); });
         $("#tpToolsDe").click(deOpen);
+        $("#tpToolsTrk").click(onGenomeButtonClick);
+        $("#tpToolsUcsc").click(openGenomeBrowser);
 
         $('.tpGeneBarCell').click( onGeneClick );
         $('#tpChangeGenes').click( onChangeGenesClick );
