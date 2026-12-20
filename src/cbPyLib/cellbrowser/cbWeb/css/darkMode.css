@@ -1593,3 +1593,9 @@ th[role=columnheader]:not(.no-sort):after {
 .hasTooltip > svg {
   filter: invert(1);
 }
+/* genome tracks panel: igv.js draws on white canvases with fixed colors, so it is inverted like the dots
+   canvas. hue-rotate turns the track colors back to about their hue. */
+#tpTrkPane { background: #000; border-top-color: #3a3a3a; color: #ccc; }
+#tpTrkResizer { background: #2a2a2a; }
+.tpTrkDim { color: #999; }
+#tpTrkIgv { filter: invert(1) hue-rotate(180deg); }

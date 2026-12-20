@@ -3268,6 +3268,7 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
         ofh.write("\n")
         missGeneIds = set()
         symFixed = set()
+        idFixed = set()
         for row in rows:
             row[2] = "%0.5E" % row[2] # limit score to 5 digits
             geneId = row[0]
@@ -3286,13 +3287,18 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
                     # the marker file may be using symbols against an
                     # accession-keyed matrix -- translate rather than drop
                     altId = symToMatrixId.get(geneId)
-                    if altId is None:
+                    if altId is not None:
+                        symFixed.add(geneId)
+                    elif row[1] in matrixGeneIds:
+                        # "id|symbol" markers against a symbol-keyed matrix, e.g. gtex8
+                        altId = row[1]
+                        idFixed.add(geneId)
+                    else:
                         missGeneIds.add(geneId)
                         continue
                     row[0] = altId
                     if not row[1]:
                         row[1] = geneId
-                    symFixed.add(geneId)
 
             ofh.write("\t".join(row))
             ofh.write("\n")
@@ -3302,6 +3308,10 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
                 "matrix is keyed by accession. They were matched up automatically. "
                 "Consider rewriting the marker file to use the matrix identifiers." %
                 (filename, clusterName, len(symFixed)))
+
+        if len(idFixed)!=0:
+            logging.info("%s, cluster '%s': %d marker genes are not in the matrix under their ID but under "
+                "their symbol, the symbol is used." % (filename, clusterName, len(idFixed)))
 
         if len(missGeneIds)!=0:
             # Losing EVERY gene is never a data quirk, it means the marker file
@@ -3639,7 +3649,7 @@ def hubLocalFiles(hubFname):
                     addFile(genomesDir, val)
     return found, missing
 
-def checkCopyHub(inDir, hubUrl, outDir):
+def checkCopyHub(inDir, hubUrl, outDir, confKey="hubUrl"):
     """ For a relative hubUrl: make sure that the hub exists, and copy hub.txt and all files it
     refers to into the output directory if they are missing or older there. Aborts if the hub file
     is neither in the input nor in the output directory. Absolute URLs are not checked, and neither are
@@ -3650,12 +3660,12 @@ def checkCopyHub(inDir, hubUrl, outDir):
     outHub = os.path.normpath(join(outDir, hubUrl))
     if not isfile(inHub):
         if isfile(outHub):
-            logging.warning("hubUrl=%s: %s does not exist, but the output directory has %s. "
-                "Not checking the track hub files." % (hubUrl, inHub, outHub))
+            logging.warning("%s=%s: %s does not exist, but the output directory has %s. "
+                "Not checking the track hub files." % (confKey, hubUrl, inHub, outHub))
             return
-        errAbort("hubUrl=%s in cellbrowser.conf: the track hub file %s does not exist, and it is also not in "
+        errAbort("%s=%s in cellbrowser.conf: the track hub file %s does not exist, and it is also not in "
             "the output directory as %s. Fix the path, it is relative to the directory of cellbrowser.conf." % \
-            (hubUrl, inHub, outHub))
+            (confKey, hubUrl, inHub, outHub))
 
     inFnames, missing = hubLocalFiles(inHub)
     inHubDir, outHubDir = dirname(inHub), dirname(outHub)
@@ -5282,6 +5292,7 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
     checkConfig(inConf, isTopLevel)
     # before anything is written, so a wrong hubUrl does not leave a half-converted dataset behind
     checkCopyHub(inDir, inConf.get("hubUrl"), datasetDir)
+    checkCopyHub(inDir, inConf.get("igvHubUrl"), datasetDir, "igvHubUrl")
 
     inMatrixFname = getExprMatrixFname(inConf)
 
@@ -5377,7 +5388,7 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
 
     # a few settings are passed through to the Javascript as they are
     for tag in ["shortLabel", "radius", "alpha", "priority", "tags", "sampleDesc", "featDesc", "geneLabel",
-        "clusterField", "defColorField", "xenaPhenoId", "xenaId", "hubUrl", "showLabels", "ucscDb",
+        "clusterField", "defColorField", "xenaPhenoId", "xenaId", "hubUrl", "igvHubUrl", "showLabels", "ucscDb",
         "unit", "violinField", "visibility", "coordLabel", "lineWidth", "hideDataset", "hideDownload",
         "metaBarWidth", "supplFiles", "defQuantPal", "defCatPal", "clusterPngDir", "wrangler", "shepherd",
         "binStrategy", "split", "display",

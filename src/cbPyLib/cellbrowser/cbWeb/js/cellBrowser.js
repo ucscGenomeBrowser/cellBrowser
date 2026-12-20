@@ -10359,9 +10359,9 @@ var cellbrowser = function() {
 
             var fullUrl = null;
             if (hubUrl.indexOf("/")===-1) {
-                // no slash -> it's not a URL at all but just a track name (e.g. "tabulamuris")
-                var trackName = hubUrl;
-                fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?"+trackName+"=full&genome="+ucscDb;
+                // no slash -> it's not a URL at all but track names, e.g. "tabulamuris" or "gtexGeneV8,gtexCov"
+                var trackArgs = hubUrl.split(",").map(function(t) { return encodeURIComponent(t.trim())+"=full"; });
+                fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?"+trackArgs.join("&")+"&genome="+ucscDb;
             } else {
                 // it's a url to a hub.txt file: either relative or absolute
                 if (!hubUrl.startsWith("http")) {
@@ -10725,6 +10725,9 @@ var cellbrowser = function() {
     var cTrkMinHeight = 120;
     var cTrkDefHeight = 300;
     var cTrkDownload = "https://hgdownload.soe.ucsc.edu";
+    // hgBlat returns the JSON that igv.js expects, but it sends no Access-Control-Allow-Origin header, so the
+    // browser blocks the answer and igv.js shows an error
+    var cTrkBlatUrl = "https://genome.ucsc.edu/cgi-bin/hgBlat?output=json&type=DNA";
     // the gene annotation track of each assembly is listed in genes/igv/tracks.json, written by ucsc/cbIgvGenes:
     // one transcript per gene, so the track stays thin, and MANE for hg38. Loaded once per page.
     var gTrkGeneManifest = null;
@@ -10741,7 +10744,16 @@ var cellbrowser = function() {
     function trkAvailable() {
         /* the panel can be shown for the current dataset */
         return cbIgvEnabled() && db!==null && db.conf && db.conf.metaFields && db.conf.ucscDb &&
-            hubTxtUrl(loadedHubConf())!==null;
+            trkHubUrl()!==null;
+    }
+
+    function trkHubUrl() {
+        /* the hub.txt of the panel: igvHubUrl, for a dataset whose hubUrl is not a hub but UCSC tracks, e.g. gtex8
+         * has the native GTEx tracks for the Genome Browser and a hub with the files of one of them for the panel.
+         * Else the hubUrl, or null if that is not a hub.txt. */
+        if (db.conf.igvHubUrl)
+            return hubTxtUrl({hubUrl:db.conf.igvHubUrl, name:db.name});
+        return hubTxtUrl(loadedHubConf());
     }
 
     function trkIsOpen() {
@@ -10787,25 +10799,26 @@ var cellbrowser = function() {
         el.style.top = top+"px";
         el.style.width = width+"px";
         el.style.height = height+"px";
+        // igv.js redraws on window resize by itself, but it can run before the pane got its new width. igv.js 3
+        // has no resize(): an exception here stopped resizeDivs() before it moved the legend and the plot.
         if (gTrk.browser && gTrk.lastWidth!==width) {
             gTrk.lastWidth = width;
-            gTrk.browser.resize();
+            gTrk.browser.layoutChange().catch(function(e) { console.log("igv.js layoutChange: "+e.message); });
         }
     }
 
     function trkBuildPane() {
         $("#tpTrkPane").remove();
         var h = [];
-        h.push("<div id='tpTrkPane' style='position:absolute; display:flex; flex-direction:column; background:white; "+
-            "border-top:1px solid #bbb; z-index:10'>");
-        h.push("<div id='tpTrkResizer' title='Drag to change the height of the tracks panel' "+
-            "style='flex:none; height:6px; cursor:row-resize; background:#e4e4e4'></div>");
+        // colors are in cellBrowser.css and darkMode.css
+        h.push("<div id='tpTrkPane'>");
+        h.push("<div id='tpTrkResizer' title='Drag to change the height of the tracks panel'></div>");
         h.push("<div style='flex:none; padding:3px 6px; font-size:13px; display:flex; align-items:center; gap:8px'>");
-        h.push("<b>Genome tracks</b><span style='color:#666'>"+htmlEscape(db.conf.ucscDb)+"</span>");
+        h.push("<b>Genome tracks</b><span class='tpTrkDim'>"+htmlEscape(db.conf.ucscDb)+"</span>");
         h.push("<button id='tpTrkChoose' class='ui-button ui-widget ui-corner-all' style='padding:1px 8px' "+
             "title='Choose the tracks to show from this dataset&apos;s track hub'>Tracks...</button>");
         h.push("<a id='tpTrkUcsc' target=_blank href='"+htmlEscape(makeHubUrl(null))+"'>Open on UCSC Genome Browser</a>");
-        h.push("<span id='tpTrkStatus' style='color:#666'></span>");
+        h.push("<span id='tpTrkStatus' class='tpTrkDim'></span>");
         h.push("<span style='flex:1'></span>");
         h.push("<a href='#' id='tpTrkClose' title='Close the tracks panel' style='font-size:16px; text-decoration:none'>&#x2715;</a>");
         h.push("</div>");
@@ -10933,14 +10946,27 @@ var cellbrowser = function() {
 
     function trkDefaultTracks(tracks, clusterColors) {
         /* urls of the tracks to show for a dataset the user has not chosen tracks for yet: the first few
-         * feature tracks (peaks and the like), then the signal tracks of the first composite that has tracks
-         * named like the clusters, or else the first signal tracks */
+         * feature tracks (peaks and the like), then the signal tracks of the composite with the most tracks
+         * named like the clusters, or else the first signal tracks. The composite is usually per sample or per
+         * tissue, its tracks the cell types. Not the first composite with a match: in
+         * the fetal-chromatin-atlas hub, the kidney got two of the Adrenal composite's tracks, which comes
+         * first and also has "Myeloid cells". */
         var feats = tracks.filter(function(t) { return t.type!=="bigWig"; }).slice(0, 3);
         var sig = tracks.filter(function(t) { return t.type==="bigWig"; });
         var matched = sig.filter(function(t) { return trkMatchCluster(t.name, clusterColors)!==null; });
         var pick = sig;
-        if (matched.length!==0)
-            pick = matched.filter(function(t) { return t.group===matched[0].group; });
+        if (matched.length!==0) {
+            var counts = {};
+            var bestGroup = matched[0].group;
+            for (var t of matched) {
+                counts[t.group] = (counts[t.group] || 0) + 1;
+                if (counts[t.group] > counts[bestGroup])
+                    bestGroup = t.group;
+            }
+            // all of the composite, also tracks whose names differ a little from the cluster names
+            // ("Stromal cells unsure" for "Stromal cells?")
+            pick = sig.filter(function(t) { return t.group===bestGroup; });
+        }
         pick = feats.concat(pick);
         if (pick.length===0)
             pick = tracks;
@@ -11061,7 +11087,7 @@ var cellbrowser = function() {
 
         var tracks;
         try {
-            tracks = await hubIgvTracks(hubTxtUrl(loadedHubConf()), ucscDb);
+            tracks = await hubIgvTracks(trkHubUrl(), ucscDb);
         } catch (e) {
             if (stillWanted())
                 trkStatus("Could not read the track hub: "+e.message);
@@ -11081,8 +11107,15 @@ var cellbrowser = function() {
         var geneTrack = await trkGeneTrack(ucscDb);
         if (!stillWanted())
             return;
-        var conf = {reference: trkReference(ucscDb), locus: trkDefaultLocus(geneTrack!==null), tracks: [],
-            showCenterGuide: false, showCursorGuide: true};
+        // igv.js finds a gene name with the gene track only once the track is loaded, so a gene is searched
+        // for after the start. Before, igv.js had asked igv.org for it.
+        var locus = trkDefaultLocus(geneTrack!==null);
+        var isPos = /^[^:]+:[\d,]+-[\d,]+$/.test(locus);
+        var conf = {reference: trkReference(ucscDb), locus: (isPos ? locus : "chr1"), tracks: [],
+            showCenterGuide: false, showCursorGuide: true,
+            // nothing goes to igv.org: not its genome list (the reference above is complete), not gene names
+            // that the gene track cannot find (search:false, these just fail), not BLAT from igv's menus
+            loadDefaultGenomes: false, search: false, blatServerURL: cTrkBlatUrl};
         if (geneTrack)
             conf.tracks.push(geneTrack);
         var peakTrack = trkPeakTrack();
@@ -11112,6 +11145,8 @@ var cellbrowser = function() {
         browser.on("locuschange", trkOnLocusChange);
         // igv.js does not pass the click event to trackclick, so remember the shift key at mousedown
         getById("tpTrkIgv").addEventListener("mousedown", function(ev) { gTrk.shift = ev.shiftKey; }, true);
+        if (!isPos)
+            trkShowLocus(locus);
         trkMarkPeaks(gTrkColorLocus);
         var hint = db.isAtacMode() ? "Click a peak to color the "+gSampleDesc+"s by it, shift-click to add or remove peaks." :
             (geneTrack ? "Click a gene to color the "+gSampleDesc+"s by it." : "");
