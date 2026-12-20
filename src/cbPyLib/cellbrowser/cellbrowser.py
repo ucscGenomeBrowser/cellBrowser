@@ -3649,11 +3649,17 @@ def hubLocalFiles(hubFname):
                     addFile(genomesDir, val)
     return found, missing
 
-def checkCopyHub(inDir, hubUrl, outDir, confKey="hubUrl"):
-    """ For a relative hubUrl: make sure that the hub exists, and copy hub.txt and all files it
-    refers to into the output directory if they are missing or older there. Aborts if the hub file
-    is neither in the input nor in the output directory. Absolute URLs are not checked, and neither are
-    values without a slash: these are track names on genome.ucsc.edu, see makeHubUrl() in cellBrowser.js """
+def checkCopyHub(inDir, hubUrls, outDir, confKey="hubUrl"):
+    """ hubUrls is a comma-separated list. For each relative hub path: make sure that the hub exists, and copy
+    hub.txt and all files it refers to into the output directory if they are missing or older there. Aborts if
+    the hub file is neither in the input nor in the output directory. Absolute URLs are not checked, and neither
+    are values without a slash: these are track names on genome.ucsc.edu, see makeHubUrl() in cellBrowser.js """
+    if not hubUrls or "genome.ucsc.edu/s/" in hubUrls:
+        return
+    for hubUrl in hubUrls.split(","):
+        checkCopyOneHub(inDir, hubUrl.strip(), outDir, confKey)
+
+def checkCopyOneHub(inDir, hubUrl, outDir, confKey):
     if not hubUrl or "/" not in hubUrl or "://" in hubUrl or hubUrl.startswith("/"):
         return
     inHub = os.path.normpath(join(inDir, hubUrl))

@@ -10357,24 +10357,10 @@ var cellbrowser = function() {
                 return "";
             }
 
-            var fullUrl = null;
-            if (hubUrl.indexOf("/")===-1) {
-                // no slash -> it's not a URL at all but track names, e.g. "tabulamuris" or "gtexGeneV8,gtexCov"
-                var trackArgs = hubUrl.split(",").map(function(t) { return encodeURIComponent(t.trim())+"=full"; });
-                fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?"+trackArgs.join("&")+"&genome="+ucscDb;
-            } else {
-                // it's a url to a hub.txt file: either relative or absolute
-                if (!hubUrl.startsWith("http")) {
-                    // relative URL to a hub.txt file -> make absolute now.
-                    // hgTracks fetches this itself, so it has to be fully
-                    // qualified, and it has to point at the data tree (which
-                    // cb.conf dataRoot may put on another host) rather than at
-                    // whatever directory served this page.
-                    hubUrl = cbUtil.absDataUrl([hubConf.name, hubUrl]);
-                }
-                // URL is an absolute link to a hub.txt URL
-                fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?hubUrl="+hubUrl+"&genome="+ucscDb;
-            }
+            // hub.txt files and native track names, any number of each, e.g. "hub/hub.txt" or "gtexGeneV8,gtexCov"
+            var args = hubTxtUrls(hubConf).map(function(url) { return "hubUrl="+encodeURIComponent(url); });
+            args = args.concat(hubTrackNames(hubConf).map(function(t) { return encodeURIComponent(t)+"=full"; }));
+            var fullUrl = "https://genome.ucsc.edu/cgi-bin/hgTracks?"+args.join("&")+"&genome="+ucscDb;
 
             if (geneSym && !geneSym.startsWith("atac-")) {
                 // ATAC peaks are "chr8|71497881|71498280", several joined with "+". The Genome Browser
@@ -10425,15 +10411,27 @@ var cellbrowser = function() {
         return {hubUrl:db.conf.hubUrl, ucscDb:db.conf.ucscDb, name:db.name};
     }
 
-    function hubTxtUrl(hubConf) {
-        /* return the absolute URL of the hub.txt file, or null if hubUrl is not a hub.txt URL
-         * but a track name or a UCSC session link */
+    function hubUrlParts(hubConf) {
+        /* hubUrl is a UCSC session link, or a comma-separated list of hub.txt files and native track names: the
+         * hub.txt files have a slash */
         var hubUrl = hubConf.hubUrl;
-        if (!hubUrl || hubUrl.indexOf("/")===-1 || hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
-            return null;
-        if (hubUrl.startsWith("http"))
-            return httpsUrl(hubUrl);
-        return cbUtil.absDataUrl([hubConf.name, hubUrl]);
+        if (!hubUrl || hubUrl.indexOf("genome.ucsc.edu/s/")!==-1)
+            return [];
+        return hubUrl.split(",").map(function(s) { return s.trim(); }).filter(function(s) { return s!==""; });
+    }
+
+    function hubTxtUrls(hubConf) {
+        /* return the absolute URLs of the hub.txt files in hubUrl. A relative path is relative to the dataset
+         * directory, and is made absolute here because the Genome Browser and IGV fetch it themselves, from the
+         * data tree, which cb.conf dataRoot may put on another host. */
+        return hubUrlParts(hubConf).filter(function(s) { return s.indexOf("/")!==-1; }).map(function(s) {
+            return s.startsWith("http") ? httpsUrl(s) : cbUtil.absDataUrl([hubConf.name, s]);
+        });
+    }
+
+    function hubTrackNames(hubConf) {
+        /* return the native genome.ucsc.edu track names in hubUrl, e.g. "tabulaMuris" */
+        return hubUrlParts(hubConf).filter(function(s) { return s.indexOf("/")===-1; });
     }
 
     function httpsUrl(url) {
@@ -10444,7 +10442,7 @@ var cellbrowser = function() {
 
     function igvLinkAttrs(hubConf) {
         /* return the data- attributes that the IGV click handler needs */
-        return "data-hub='"+encodeURIComponent(hubTxtUrl(hubConf))+"' data-db='"+encodeURIComponent(hubConf.ucscDb)+"'";
+        return "data-hub='"+encodeURIComponent(hubTxtUrls(hubConf).join(" "))+"' data-db='"+encodeURIComponent(hubConf.ucscDb)+"'";
     }
 
     function htmlAddHubLinks(htmls, desc, dsName) {
@@ -10459,7 +10457,7 @@ var cellbrowser = function() {
 
         htmls.push("<b>Genome browser tracks: </b>");
         htmls.push("<a target=_blank href='"+makeHubUrl(null, hubConf)+"'>Open on UCSC Genome Browser</a>");
-        if (hubTxtUrl(hubConf)!==null) {
+        if (hubTxtUrls(hubConf).length!==0) {
             htmls.push(" | <a href='#' class='tpIgvLink' "+igvLinkAttrs(hubConf)+
                 " title='Load the bigWig/bigBed files of this dataset into IGV Desktop on your computer'>Open in IGV</a>");
             htmls.push(" <span class='tpIgvNote' style='color:#666'>(IGV Desktop must be running)</span>");
@@ -10543,6 +10541,14 @@ var cellbrowser = function() {
             tracks.push({url:httpsUrl(new URL(st.bigDataUrl, baseUrl).href), name:name, type:type,
                 color:st.color || null, group:labels[parent] || parent});
         }
+    }
+
+    async function hubsIgvTracks(hubUrls, ucscDb) {
+        /* the tracks of all hubs, one after the other */
+        var tracks = [];
+        for (var hubUrl of hubUrls)
+            tracks = tracks.concat(await hubIgvTracks(hubUrl, ucscDb));
+        return tracks;
     }
 
     async function hubIgvTracks(hubUrl, ucscDb) {
@@ -10663,7 +10669,7 @@ var cellbrowser = function() {
         /* user clicked an 'Open in IGV' link or button: load the hub, send its files to IGV Desktop */
         ev.preventDefault();
         var el = $(ev.currentTarget);
-        var hubUrl = decodeURIComponent(el.attr("data-hub"));
+        var hubUrls = decodeURIComponent(el.attr("data-hub")).split(" ");
         var ucscDb = decodeURIComponent(el.attr("data-db"));
         // the status goes into the note next to the link, if there is one, or into a dialog
         var noteEl = el.nextAll(".tpIgvNote").first();
@@ -10675,7 +10681,7 @@ var cellbrowser = function() {
         var tracks = null;
         setStatus("(loading track list...)");
         try {
-            tracks = await hubIgvTracks(hubUrl, ucscDb);
+            tracks = await hubsIgvTracks(hubUrls, ucscDb);
         } catch (e) {
             setStatus("(IGV Desktop must be running)");
             igvShowHelpDialog(null, ucscDb, null, "Could not read the track hub: "+e.message);
@@ -10744,16 +10750,16 @@ var cellbrowser = function() {
     function trkAvailable() {
         /* the panel can be shown for the current dataset */
         return cbIgvEnabled() && db!==null && db.conf && db.conf.metaFields && db.conf.ucscDb &&
-            trkHubUrl()!==null;
+            trkHubUrls().length!==0;
     }
 
-    function trkHubUrl() {
-        /* the hub.txt of the panel: igvHubUrl, for a dataset whose hubUrl is not a hub but UCSC tracks, e.g. gtex8
-         * has the native GTEx tracks for the Genome Browser and a hub with the files of one of them for the panel.
-         * Else the hubUrl, or null if that is not a hub.txt. */
+    function trkHubUrls() {
+        /* the hub.txt files of the panel: igvHubUrl, for a dataset whose hubUrl is not a hub but UCSC tracks, e.g.
+         * gtex8 has the native GTEx tracks for the Genome Browser and a hub with the files of one of them for the
+         * panel. Else the hub.txt files in hubUrl. */
         if (db.conf.igvHubUrl)
-            return hubTxtUrl({hubUrl:db.conf.igvHubUrl, name:db.name});
-        return hubTxtUrl(loadedHubConf());
+            return hubTxtUrls({hubUrl:db.conf.igvHubUrl, name:db.name});
+        return hubTxtUrls(loadedHubConf());
     }
 
     function trkIsOpen() {
@@ -11087,7 +11093,7 @@ var cellbrowser = function() {
 
         var tracks;
         try {
-            tracks = await hubIgvTracks(trkHubUrl(), ucscDb);
+            tracks = await hubsIgvTracks(trkHubUrls(), ucscDb);
         } catch (e) {
             if (stillWanted())
                 trkStatus("Could not read the track hub: "+e.message);
