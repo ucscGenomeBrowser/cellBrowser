@@ -191,6 +191,22 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         overflow: auto;
 }
 
+/* "Sign in" in the title bar of the dataset dialog, which covers the menu bar */
+.tpDlgAccount { position: absolute; top: 50%; transform: translateY(-50%); font-weight: normal; font-size: 13px;
+    display: flex; align-items: center; gap: 8px; }
+/* signed out: an outlined pill that fills in on hover */
+a.tpDlgSignIn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 12px 3px 10px; border: 1px solid #337ab7;
+    border-radius: 14px; background: white; color: #337ab7; font-weight: 600; line-height: 18px; text-decoration: none;
+    transition: background 0.15s, color 0.15s; }
+a.tpDlgSignIn:hover, a.tpDlgSignIn:focus { background: #337ab7; color: white; text-decoration: none; outline: none; }
+.tpDlgAccountIcon { display: block; }
+/* signed in: a round initial, the name, and a quiet "Sign out" */
+.tpDlgAvatar { width: 22px; height: 22px; border-radius: 50%; background: #337ab7; color: white; font-size: 12px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; }
+.tpDlgAccountName { font-weight: 600; color: #333; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.tpDlgSignOut { color: #666; padding-left: 8px; border-left: 1px solid #ccc; text-decoration: none; }
+a.tpDlgSignOut:hover { color: #337ab7; text-decoration: underline; }
+
 /* a flex item can shrink, so a dot plot with many genes was squeezed to the window width and its
  * right side cut off. Keep its full width so #tpExprViewPlot can scroll sideways instead. */
 #tpExprViewPlot > svg {

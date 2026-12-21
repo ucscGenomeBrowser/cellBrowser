@@ -2520,6 +2520,18 @@ var cellbrowser = function() {
         $(".ui-dialog-content").dialog("close"); // close the last dialog box
 
         showDialogBox(htmls, title, {width: winWidth, height:winHeight, buttons: buttons, noClose: noDatasetLoaded});
+        // the dialog covers the menu bar and its "Sign in", e.g. on the home page: offer it in the title bar
+        if (cbLoginEnabled()) {
+            let titleBar = $("#tpDialog").closest(".ui-dialog").find(".ui-dialog-titlebar");
+            titleBar.append("<span id='tpDlgAccount' class='tpDlgAccount' style='right:"+(noDatasetLoaded ? 12 : 44)+"px'></span>");
+            // the login dialog replaces this one: come back here when it is closed, signed in or not
+            titleBar.on("click", "#tpDlgSignIn", function(ev) {
+                ev.preventDefault();
+                showLoginDialog("signin", function() { openDatasetDialog(openDsInfo, selName); });
+            });
+            titleBar.on("click", "#tpDlgSignOut", function(ev) { ev.preventDefault(); cbSignOut(); });
+            refreshDlgAccount();
+        }
         // the back button handler needs to know which collection the dialog shows
         if (!onlyInfo)
             $("#tpDialog").attr("data-coll", openDsInfo.name);
@@ -4532,8 +4544,29 @@ var cellbrowser = function() {
         });
     }
 
+    function refreshDlgAccount() {
+        /* the "Sign in" link in the title bar of the dataset dialog, see openDatasetDialog() */
+        var el = $("#tpDlgAccount");
+        if (el.length === 0)
+            return;
+        // a person outline, drawn in the text color
+        var icon = "<svg class='tpDlgAccountIcon' viewBox='0 0 16 16' width='14' height='14' aria-hidden='true'>"+
+            "<circle cx='8' cy='5' r='3' fill='none' stroke='currentColor' stroke-width='1.6'/>"+
+            "<path d='M2.5 14.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5' fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round'/></svg>";
+        if (isLoggedIn()) {
+            var who = gCbUser.display_name || gCbUser.email || "";
+            el.html("<span class='tpDlgAvatar'></span><span class='tpDlgAccountName'></span>"+
+                "<a href='#' id='tpDlgSignOut' class='tpDlgSignOut'>Sign out</a>");
+            // .text(): the name and email are user-controlled
+            el.find(".tpDlgAvatar").text(who.charAt(0).toUpperCase());
+            el.find(".tpDlgAccountName").text(who).attr("title", gCbUser.email || "");
+        } else
+            el.html("<a href='#' id='tpDlgSignIn' class='tpDlgSignIn'>"+icon+"<span>Sign in</span></a>");
+    }
+
     function refreshAuthUi() {
         /* set the account menu label + dropdown to match gCbUser */
+        refreshDlgAccount();
         var label = $("#tpAccountLabel");
         var menu = $("#tpAccountDropdown");
         if (label.length === 0 || menu.length === 0)
@@ -4751,8 +4784,9 @@ var cellbrowser = function() {
             window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
     }
 
-    function showLoginDialog(initialTab) {
-        /* modal with three tabs: Sign In, Create Account, Forgot Password */
+    function showLoginDialog(initialTab, onClose) {
+        /* modal with three tabs: Sign In, Create Account, Forgot Password. onClose: optional, called when
+         * the dialog is closed. It replaces any other dialog, e.g. the dataset dialog, which can reopen there. */
         var htmls = [];
 
         htmls.push("<style>"
@@ -4807,6 +4841,9 @@ var cellbrowser = function() {
 
         var buttons = [{ text: "Close", click: function() { $(this).dialog("close"); } }];
         showDialogBox(htmls, "Cell Browser Account", { width: 420, buttons: buttons });
+        if (onClose)
+            // after the close is done: onClose can open the next dialog, which removes this one
+            $("#tpDialog").on("dialogclose", function() { setTimeout(onClose, 0); });
 
         $(".tpAuthTab").click(function() { authShowTab($(this).data("pane")); });
 
