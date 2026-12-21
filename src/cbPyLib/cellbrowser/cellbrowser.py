@@ -4262,7 +4262,8 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
         return
     # same fallback cbData.js's getDefaultColorField() uses: clusterField is old-dataset
     # backwards-compat, most datasets only set defColorField
-    clusterField = outConf.get("clusterField") or outConf.get("defColorField")
+    # the meta.tsv header, e.g. "Tissue Type|SMTS"; the cache records the name the browser uses, "TissueType"
+    clusterField = inConf.get("clusterField") or inConf.get("defColorField")
     quickGenes = outConf.get("quickGenes")
     if not clusterField or not quickGenes:
         return
@@ -4361,7 +4362,7 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
 
     outFname = join(datasetDir, "dotplotCache.json")
     with open(outFname, "w") as ofh:
-        json.dump({"clusterField": clusterField, "genes": cache}, ofh)
+        json.dump({"clusterField": confFieldName(clusterField), "genes": cache}, ofh)
     outConf["dotplotCache"] = "dotplotCache.json"
     logging.info("Wrote dot plot cache for %d genes to %s" % (len(cache), outFname))
 
@@ -4480,7 +4481,7 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
         hasLabels = True
         clusterLabelField = inConf["labelField"]
         labelVec, labelVals = parseTsvColumn(outMeta, clusterLabelField)
-        outConf["labelField"] = clusterLabelField
+        outConf["labelField"] = confFieldName(clusterLabelField)
 
     outFnames = []
     coordConf = []
@@ -4581,7 +4582,8 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
         coordConf.append( coordInfo )
 
     outConf["coords"] = coordConf
-    copyConf(inConf, outConf, "labelField")
+    if "labelField" in inConf:
+        outConf["labelField"] = confFieldName(inConf["labelField"])
     copyConf(inConf, outConf, "useTwoBytes")
     copyConf(inConf, outConf, "useRaw")
     return outFnames, labelVals
@@ -4782,6 +4784,14 @@ def getFileVersion(fname):
     data["mtime"] = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(getmtime(fname)))
     return data
 
+def confFieldName(fieldName):
+    """ a meta.tsv column header like 'Tissue Type|SMTS' (label|description) as the field name that the
+    frontend knows, 'TissueType'. Since the headers are no longer stripped at the "|", a labelField given as the
+    full header reached dataset.json unchanged and the browser could not find the field. """
+    if fieldName is None or "|" not in fieldName:
+        return fieldName
+    return sanitizeName(fieldName.split("|")[0])
+
 def checkFieldNames(outConf, fieldNames, validFieldNames, metaConf, labelField):
     " make sure that all fieldNames in outConf are valid field names. errAbort is not. "
     for fn in fieldNames:
@@ -4847,6 +4857,9 @@ def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     labelField = outConf.get("labelField")
     checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField", "sampleField"], validFieldNames, \
             fieldConf, labelField)
+    for fn in ["violinField", "clusterField", "defColorField", "labelField", "sampleField"]:
+        if fn in outConf:
+            outConf[fn] = confFieldName(outConf[fn])
 
     useLongLongMeta = indexMeta(finalMetaFname, metaIdxFname)
     if useLongLongMeta:
@@ -5406,6 +5419,9 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
         "facets", "multiModal", "showHeatmap", "perturbationField", "sampleField",
         ]:
         copyConf(inConf, outConf, tag)
+    for tag in ["clusterField", "defColorField", "violinField", "sampleField"]:
+        if tag in outConf:
+            outConf[tag] = confFieldName(outConf[tag])
 
     checkSampleField(outConf)
 
