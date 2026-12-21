@@ -11067,14 +11067,25 @@ var cellbrowser = function() {
         if (urls===null || !gTrk.browser)
             return;
         try {
-            await trkSetShown(urls, true);
+            await trkSetShown(trkWithTranscripts(urls), true);
         } catch (e) {
             console.log("Could not change the tracks: "+e);
         }
     }
 
+    function trkWithTranscripts(urls) {
+        /* the default tracks: RNA-seq gets the transcripts track too */
+        var tx = gTrk.tracks.filter(function(t) { return t.igvConf; });
+        if (db.isAtacMode() || tx.length===0)
+            return urls;
+        return [tx[0].url].concat(urls);
+    }
+
     function trkShownStatus() {
-        var msg = gTrk.shown.length+" of "+gTrk.tracks.length+" hub tracks shown";
+        /* counts only the hub's tracks, not the transcripts */
+        var hub = gTrk.tracks.filter(function(t) { return !t.igvConf; });
+        var nShown = hub.filter(function(t) { return gTrk.shown.indexOf(t.url)!==-1; }).length;
+        var msg = nShown+" of "+hub.length+" hub tracks shown";
         if (gTrk.byExpr)
             msg += ", where "+gLegend.geneSym+" is highest first";
         return msg+".";
@@ -11124,6 +11135,8 @@ var cellbrowser = function() {
         /* igv.js track config for a hub track. Tracks named like a cluster get the cluster's color. order: the
          * position among the hub tracks, optional */
         var cluster = trkMatchCluster(t.name, clusterColors);
+        if (t.igvConf)
+            return Object.assign({}, t.igvConf);
         var conf = {name: t.name, url: t.url};
         if (order!==undefined)
             conf.order = order;
@@ -11145,9 +11158,8 @@ var cellbrowser = function() {
         return conf;
     }
 
-    async function trkGeneTrack(ucscDb) {
-        /* igv.js config of the gene annotation track, or null if there is none for this assembly or the list
-         * of gene tracks cannot be read. The tracks are just as useful without it. */
+    async function trkGeneManifest() {
+        /* genes/igv/tracks.json, {} if it cannot be read */
         if (gTrkGeneManifest===null) {
             var manUrl = cbUtil.absDataUrl(["genes", "igv", "tracks.json"]);
             gTrkGeneManifest = fetch(manUrl, {cache: "no-cache"}).then(function(resp) {
@@ -11159,14 +11171,36 @@ var cellbrowser = function() {
                 return {};
             });
         }
-        var gt = (await gTrkGeneManifest)[ucscDb];
-        if (!gt)
+        return gTrkGeneManifest;
+    }
+
+    async function trkGeneTrack(ucscDb) {
+        /* igv.js config of the gene annotation track, or null if there is none for this assembly or the list
+         * of gene tracks cannot be read. The tracks are just as useful without it. */
+        var gt = (await trkGeneManifest())[ucscDb];
+        if (!gt || !(gt.url || gt.file))
             return null;
         // a file name is relative to the manifest, a URL is used as it is
         var url = gt.url || cbUtil.absDataUrl(["genes", "igv", gt.file]);
         var trix = gt.url ? gt.trix : cbUtil.absDataUrl(["genes", "igv", gt.trix]);
         return {name: gt.name, type: "annotation", format: "bigbed", url: url, trixURL: trix,
             labelField: gt.labelField || "name", displayMode: "COLLAPSED", height: 40, color: "#0c0c78", order: -1};
+    }
+
+    async function trkTranscriptTrack(ucscDb) {
+        /* the track with all transcripts, as an entry of gTrk.tracks so the chooser lists it, or null. Shown
+         * squished for RNA-seq, with every exon of any transcript, e.g. an alternative exon behind a small bump
+         * of the GTEx coverage that the one-transcript gene track does not have. Squished has no labels, collapsed
+         * repeated the gene name under every transcript. The track grows with the transcripts, up to maxHeight. */
+        var gt = (await trkGeneManifest())[ucscDb];
+        var tx = gt ? gt.transcripts : null;
+        if (!tx)
+            return null;
+        var url = tx.url || cbUtil.absDataUrl(["genes", "igv", tx.file]);
+        // no color: the transcripts are colored by type, coding blue, non-coding green, pseudogenes pink
+        var conf = {name: tx.name, type: "annotation", format: "bigbed", url: url, labelField: tx.labelField || "name",
+            displayMode: "SQUISHED", autoHeight: true, minHeight: 20, maxHeight: 150, order: -0.9, cbTranscripts: true};
+        return {name: tx.name, url: url, type: "bigBed", group: "Gene annotation", igvConf: conf};
     }
 
     function trkReference(ucscDb) {
@@ -11206,7 +11240,10 @@ var cellbrowser = function() {
         if (!stillWanted())
             return;
         tracks = tracks.filter(function(t) { return cTrkTypes.indexOf(t.type)!==-1; });
-        gTrk.tracks = tracks;
+        var txTrack = await trkTranscriptTrack(ucscDb);
+        if (!stillWanted())
+            return;
+        gTrk.tracks = (txTrack ? [txTrack] : []).concat(tracks);
 
         var colors = trkClusterColors();
         var shown = trkStoreGet("shown|"+dsName);
@@ -11223,8 +11260,9 @@ var cellbrowser = function() {
             gTrk.byExpr = (shown!==null);
             if (shown===null)
                 shown = trkDefaultTracks(tracks, colors);
+            shown = trkWithTranscripts(shown);
         }
-        gTrk.shown = shown.filter(function(url) { return tracks.some(function(t) { return t.url===url; }); });
+        gTrk.shown = shown.filter(function(url) { return gTrk.tracks.some(function(t) { return t.url===url; }); });
 
         var geneTrack = await trkGeneTrack(ucscDb);
         if (!stillWanted())
@@ -11243,7 +11281,7 @@ var cellbrowser = function() {
         var peakTrack = trkPeakTrack();
         if (peakTrack)
             conf.tracks.push(peakTrack);
-        for (var t of tracks)
+        for (var t of gTrk.tracks)
             if (gTrk.shown.indexOf(t.url)!==-1)
                 conf.tracks.push(trkIgvConfig(t, colors, gTrk.byExpr ? gTrk.shown.indexOf(t.url)+1 : undefined));
         if (!stillWanted())
@@ -11500,7 +11538,7 @@ var cellbrowser = function() {
                 remove.push(track);
             else {
                 loaded[url] = true;
-                if (byExpr)
+                if (byExpr && !track.config.cbTranscripts) // the transcripts track stays on top
                     track.order = urls.indexOf(url)+1;
             }
         }
