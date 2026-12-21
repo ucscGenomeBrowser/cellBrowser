@@ -6416,7 +6416,9 @@ var cellbrowser = function() {
             buildLegendBar();
             renderer.hideFlipbook();
             onDone();
-            trkShowLocus(trkLocusOf(locusStr));
+            // swap the tracks before moving, igv.js throws errors if tracks are removed while it loads a region
+            var trkLocus = trkLocusOf(locusStr);
+            trkFollowGene().finally(function() { trkShowLocus(trkLocus); });
             trkMarkPeaks(locusStr);
             if (db.isAtacMode())
                 peakListSetStatus(locusStr);
@@ -10979,6 +10981,105 @@ var cellbrowser = function() {
         return pick.slice(0, cTrkMaxDefault).map(function(t) { return t.url; });
     }
 
+    function trkNormName(s) {
+        return String(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    }
+
+    function trkExprField(tracks) {
+        /* {metaInfo, trackVal: {url: value index}}: the annotation field whose values are the names of the most
+         * signal tracks, e.g. TissueTypeDetailed in gtex8, one coverage track per tissue, or the clusters in
+         * zebrafish-neural-atac. null if no field names at least two tracks. */
+        var best = null;
+        for (var metaInfo of db.conf.metaFields) {
+            if (metaInfo.type!=="enum" || metaInfo.isCustom || !metaInfo.valCounts || metaInfo.valCounts.length > 1000)
+                continue;
+            var valIdx = {};
+            metaInfo.valCounts.forEach(function(vc, i) { valIdx[trkNormName(vc[0])] = i; });
+            // only the composite with the most matches: zebrafish-neural-atac has one per age, same track names
+            var matched = tracks.filter(function(t) { return t.type==="bigWig" && valIdx[trkNormName(t.name)]!==undefined; });
+            var counts = {};
+            var bestGroup = null;
+            for (var t of matched) {
+                counts[t.group] = (counts[t.group] || 0) + 1;
+                if (bestGroup===null || counts[t.group] > counts[bestGroup])
+                    bestGroup = t.group;
+            }
+            var trackVal = {};
+            var n = 0;
+            for (var t of matched)
+                if (t.group===bestGroup) {
+                    trackVal[t.url] = valIdx[trkNormName(t.name)];
+                    n++;
+                }
+            if (n >= 2 && (best===null || n > best.n))
+                best = {metaInfo: metaInfo, trackVal: trackVal, n: n};
+        }
+        return best;
+    }
+
+    async function trkTracksByExpr(tracks) {
+        /* urls of the signal tracks named like an annotation value, those with the highest mean expression of
+         * the gene the cells are colored by first, e.g. the GTEx tissues where the gene is highest. null in
+         * ATAC mode, if the cells are not colored by a gene or if no field matches the track names. */
+        if (db.isAtacMode() || gLegend.type!=="expr" || !gLegend.exprVec)
+            return null;
+        if (gTrk.exprField===undefined || gTrk.exprField.ds!==db.name) {
+            var field = trkExprField(tracks);
+            gTrk.exprField = {ds: db.name, field: field};
+        }
+        var ef = gTrk.exprField.field;
+        if (ef===null)
+            return null;
+        if (!ef.metaArr)
+            ef.metaArr = await new Promise(function(resolve, reject) {
+                db.loadMetaVec(ef.metaInfo, resolve, null, {}, db.conf.binStrategy, reject);
+            });
+        var expr = gLegend.exprVec;
+        var metaArr = ef.metaArr;
+        var valCount = ef.metaInfo.valCounts.length;
+        var sums = new Float64Array(valCount);
+        var counts = new Uint32Array(valCount);
+        for (var i=0; i<expr.length; i++) {
+            sums[metaArr[i]] += expr[i];
+            counts[metaArr[i]]++;
+        }
+        function mean(url) {
+            var v = ef.trackVal[url];
+            return counts[v]===0 ? -Infinity : sums[v]/counts[v];
+        }
+        var urls = Object.keys(ef.trackVal);
+        urls.sort(function(a, b) { return mean(b)-mean(a); });
+        return urls.slice(0, cTrkMaxDefault);
+    }
+
+    async function trkFollowGene() {
+        /* the cells are now colored by another gene: unless the user has chosen the tracks, show the ones where
+         * this gene is highest. Never rejects. */
+        if (!trkIsOpen() || !gTrk.browser || !gTrk.tracks || Array.isArray(trkStoreGet("shown|"+db.name)))
+            return;
+        var urls;
+        try {
+            urls = await trkTracksByExpr(gTrk.tracks);
+        } catch (e) {
+            console.log("Could not sort the tracks by expression: "+e);
+            return;
+        }
+        if (urls===null || !gTrk.browser)
+            return;
+        try {
+            await trkSetShown(urls, true);
+        } catch (e) {
+            console.log("Could not change the tracks: "+e);
+        }
+    }
+
+    function trkShownStatus() {
+        var msg = gTrk.shown.length+" of "+gTrk.tracks.length+" hub tracks shown";
+        if (gTrk.byExpr)
+            msg += ", where "+gLegend.geneSym+" is highest first";
+        return msg+".";
+    }
+
     function trkPeakTrack() {
         /* ATAC mode: igv.js config of a track with the peaks of the dataset's matrix, so the peaks can be
          * clicked even if the hub has no peak file. null in gene mode. */
@@ -11019,10 +11120,13 @@ var cellbrowser = function() {
         }
     }
 
-    function trkIgvConfig(t, clusterColors) {
-        /* igv.js track config for a hub track. Tracks named like a cluster get the cluster's color. */
+    function trkIgvConfig(t, clusterColors, order) {
+        /* igv.js track config for a hub track. Tracks named like a cluster get the cluster's color. order: the
+         * position among the hub tracks, optional */
         var cluster = trkMatchCluster(t.name, clusterColors);
         var conf = {name: t.name, url: t.url};
+        if (order!==undefined)
+            conf.order = order;
         if (t.type==="bigWig") {
             conf.type = "wig";
             conf.format = "bigwig";
@@ -11106,8 +11210,20 @@ var cellbrowser = function() {
 
         var colors = trkClusterColors();
         var shown = trkStoreGet("shown|"+dsName);
-        if (!Array.isArray(shown))
-            shown = trkDefaultTracks(tracks, colors);
+        gTrk.byExpr = false;
+        if (!Array.isArray(shown)) {
+            try {
+                shown = await trkTracksByExpr(tracks);
+            } catch (e) {
+                console.log("Could not sort the tracks by expression: "+e);
+                shown = null;
+            }
+            if (!stillWanted())
+                return;
+            gTrk.byExpr = (shown!==null);
+            if (shown===null)
+                shown = trkDefaultTracks(tracks, colors);
+        }
         gTrk.shown = shown.filter(function(url) { return tracks.some(function(t) { return t.url===url; }); });
 
         var geneTrack = await trkGeneTrack(ucscDb);
@@ -11129,7 +11245,7 @@ var cellbrowser = function() {
             conf.tracks.push(peakTrack);
         for (var t of tracks)
             if (gTrk.shown.indexOf(t.url)!==-1)
-                conf.tracks.push(trkIgvConfig(t, colors));
+                conf.tracks.push(trkIgvConfig(t, colors, gTrk.byExpr ? gTrk.shown.indexOf(t.url)+1 : undefined));
         if (!stillWanted())
             return;
 
@@ -11159,7 +11275,7 @@ var cellbrowser = function() {
         if (tracks.length===0)
             trkStatus((peakTrack ? "" : "The track hub has no bigWig or bigBed files for "+ucscDb+". ")+hint);
         else
-            trkStatus(gTrk.shown.length+" of "+tracks.length+" hub tracks shown. "+hint);
+            trkStatus(trkShownStatus()+" "+hint);
     }
 
     function trkLocusOf(locusStr) {
@@ -11363,29 +11479,50 @@ var cellbrowser = function() {
             }});
     }
 
-    function trkSetShown(urls) {
-        /* show exactly the hub tracks with these urls, keep the gene track */
+    async function trkSetShown(urls, byExpr) {
+        /* show exactly the hub tracks with these urls, keep the gene track. byExpr: urls is not the user's
+         * choice but the tracks where the gene is highest, in this order. */
         gTrk.shown = urls;
-        trkStoreSet("shown|"+db.name, urls);
+        gTrk.byExpr = !!byExpr;
+        if (!byExpr)
+            trkStoreSet("shown|"+db.name, urls);
         var browser = gTrk.browser;
         if (!browser)
             return;
+        trkStatus(trkShownStatus());
         var loaded = {};
+        var remove = [];
         for (var track of browser.findTracks(function(tr) { return tr.config && tr.config.url; })) {
             var url = track.config.url;
             if (!gTrk.tracks.some(function(t) { return t.url===url; }))
                 continue; // the gene track
             if (urls.indexOf(url)===-1)
-                browser.removeTrack(track);
-            else
+                remove.push(track);
+            else {
                 loaded[url] = true;
+                if (byExpr)
+                    track.order = urls.indexOf(url)+1;
+            }
         }
         var colors = trkClusterColors();
         var configs = gTrk.tracks.filter(function(t) { return urls.indexOf(t.url)!==-1 && !loaded[t.url]; })
-            .map(function(t) { return trkIgvConfig(t, colors); });
+            .map(function(t) { return trkIgvConfig(t, colors, byExpr ? urls.indexOf(t.url)+1 : undefined); });
         if (configs.length!==0)
-            browser.loadTrackList(configs);
-        trkStatus(urls.length+" of "+gTrk.tracks.length+" tracks shown");
+            await browser.loadTrackList(configs); // also sorts the tracks by their order
+        if (browser!==gTrk.browser)
+            return;
+        // igv.js 3.2.5 starts a layoutChange() after each removed track without waiting for it. Its redraw of
+        // the tracks with the same scale then finds a track removed meanwhile and throws. So no redraws while
+        // removing, one at the end.
+        browser.layoutChange = function() { return Promise.resolve(); };
+        try {
+            for (var tr of remove)
+                browser.removeTrack(tr);
+        } finally {
+            delete browser.layoutChange; // the method of igv.js's class again
+        }
+        browser.reorderTracks();
+        await browser.layoutChange();
     }
 
     function onXenaButtonClick(ev) {
