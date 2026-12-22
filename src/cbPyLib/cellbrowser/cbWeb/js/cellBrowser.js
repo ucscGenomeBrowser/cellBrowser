@@ -9541,8 +9541,9 @@ var cellbrowser = function() {
     }
 
 
-    function activateCombobox(id, widthPx) {
-        var opts = {inherit_select_classes: true, disable_search_threshold: 10};
+    function activateCombobox(id, widthPx, alwaysSearch) {
+        /* alwaysSearch: show the search box even when there are fewer than 10 options */
+        var opts = {inherit_select_classes: true, disable_search_threshold: alwaysSearch ? 0 : 10};
         if (widthPx != null) opts.width = widthPx;
         $('#'+id).chosen(opts);
     }
@@ -9563,11 +9564,11 @@ var cellbrowser = function() {
         return maxW;
     }
 
-    function activateComboboxFixedWidth(id) {
+    function activateComboboxFixedWidth(id, alwaysSearch) {
         /* Activate chosen and permanently lock container to the longest option width.
            Uses a !important CSS rule so no subsequent chosen:updated or flex reflow can override it. */
         var w = measureLongestOptionPx(id);
-        activateCombobox(id, w);
+        activateCombobox(id, w, alwaysSearch);
         var rule = '#' + id + '_chosen { width: ' + w + 'px !important; min-width: ' + w + 'px !important; }';
         var styleEl = document.createElement('style');
         styleEl.textContent = rule;
@@ -12084,12 +12085,13 @@ var cellbrowser = function() {
 
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
+        let legHtmls = []; // the legend, see exprLegendSet()
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
         let violinRows = null; // violin mode: the stats of each row and gene, also for the hover box
         let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
         if (plotType==="heat") {
             plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
-            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+            legendHeight = plotScaleLegend(legHtmls, 1, 1, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
         } else if (plotType==="violin") {
             violinRows = exprData._origRowIdx.map(function(origIdx) {
@@ -12099,18 +12101,24 @@ var cellbrowser = function() {
                 });
             });
             plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
-            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+            legendHeight = plotScaleLegend(legHtmls, 1, 1, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
                 "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
         } else {
             plotDotCircles(htmls, syms, rowLabels, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, maxDotSize, colorPal, cellCounts, avgMin, avgMax);
-            legendHeight = plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
+            legendHeight = plotLegend(legHtmls, avgMin, avgMax, 1, 1, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
         }
 
-        let chartWidth = leftPad+rowLabelWidth+(colWidth*colCount)+legendWidth+cellCountColWidth+1; // +1 because the legend box can be 2 pixels wide
-        let chartHeight = topPad+colLabelHeight+Math.max(legendHeight, rowCount*rowHeight);
+        // the legend is not part of the plot: it is in the column right of the plot, which does not scroll,
+        // so it is never cut off on a narrow screen. Export SVG puts it back at legendMinX, see exprSvgWithLegend().
+        exprLegendSet("<svg id='tpExprLegendSvg' xmlns='http://www.w3.org/2000/svg' width='"+(legendWidth+2)+
+            "' height='"+(legendHeight+2)+"'>"+legHtmls.join("")+"</svg>");
 
-        htmls.unshift("<svg id='tpExprDotPlot' xmlns='http://www.w3.org/2000/svg' height='"+chartHeight+"' width='"+chartWidth+"'>");
+        let chartWidth = legendMinX;
+        let chartHeight = topPad+colLabelHeight+rowCount*rowHeight+4;
+
+        htmls.unshift("<svg id='tpExprDotPlot' xmlns='http://www.w3.org/2000/svg' height='"+chartHeight+"' width='"+chartWidth+
+            "' data-legend-x='"+legendMinX+"' data-legend-y='"+(topPad+colLabelHeight)+"'>");
 
         // used for mouseover later. They are drawn over the dots, so they must not take the mouse,
         // or the dot gets a mouseout, the lines go away, it gets a mouseover again: flicker
@@ -12381,6 +12389,8 @@ var cellbrowser = function() {
             plotEl.classList.add("tpExprStale");
         else
             plotEl.innerHTML = ""; // first load or an error message: nothing worth keeping
+        if (!hasPlot)
+            exprLegendSet("");
         let div = document.createElement("div");
         div.id = "tpExprStatus";
         div.className = "tpExprStatus tpExprStatusIndet" + (hasPlot ? " tpExprStatusOver" : "");
@@ -12938,6 +12948,12 @@ var cellbrowser = function() {
             return;
         header.inert = isBusy; // no clicks and no keyboard focus
         header.classList.toggle("tpExprBusy", isBusy);
+        // the order buttons above the plot, too
+        let bar = getById("tpExprPlotBar");
+        if (bar) {
+            bar.inert = isBusy;
+            bar.classList.toggle("tpExprBusy", isBusy);
+        }
     }
 
     function exprStatusThen(step, func, onError) {
@@ -12982,6 +12998,7 @@ var cellbrowser = function() {
             htmls.push("<button id='tpExprLoadRetry'>Try again</button>");
             htmls.push("</div>");
             plotEl.innerHTML = htmls.join("");
+            exprLegendSet("");
             $("#tpExprLoadErrorDetails").text("Details: "+msg);
             $("#tpExprLoadRetry").click(onRetry);
         }
@@ -13181,7 +13198,15 @@ var cellbrowser = function() {
     }
 
     function onEscapeCloseExprView(e) {
-        if(e.keyCode == 27) closeExprView(); 
+        /* Escape closes an open "Select" list first, and only then the window */
+        if (e.keyCode !== 27)
+            return;
+        let openPanels = $(".tpExprFilterPanel:visible");
+        if (openPanels.length !== 0) {
+            openPanels.hide();
+            return;
+        }
+        closeExprView();
     }
 
     var SUBSPLIT_MAX_VALUES = 20; // fields with more distinct values than this are hidden from the
@@ -13220,38 +13245,74 @@ var cellbrowser = function() {
     }
 
     function populateExprFilterPanel(panelId, btnId, labels, key, offLabels) {
-        /* fill a filter dropdown panel with checkboxes for each label. key: the field(s) the labels
-         * come from. If it is the same as last time, the unchecked labels stay unchecked.
-         * offLabels: optional, the labels to uncheck */
+        /* fill a "Select" dropdown panel: a search box, then a checkbox for each label. key: the field(s)
+         * the labels come from. If it is the same as last time, the unchecked labels stay unchecked and
+         * the search text stays. offLabels: optional, the labels to uncheck */
         var panel = getById(panelId);
         if (!panel) return;
+        var sameKey = (key!==undefined && panel._key===key);
         if (offLabels===undefined || offLabels===null)
-            offLabels = (key!==undefined && panel._key===key) ? exprFilterOffLabels(panelId) : [];
+            offLabels = sameKey ? exprFilterOffLabels(panelId) : [];
+        var query = sameKey ? (panel._query || "") : "";
         panel._labels = labels.slice();
         panel._key = key;
+        panel._query = query;
         var htmls = [];
+        htmls.push('<input type="search" class="tpExprFilterSearch" id="'+panelId+'Search" placeholder="Search" autocomplete="off">');
         var allOn = labels.every(function(l) { return offLabels.indexOf(l)===-1; });
-        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll"'+(allOn ? ' checked' : '')+'> Select all</label></div>');
+        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll"'+(allOn ? ' checked' : '')+'> '+
+            '<span id="'+panelId+'SelectAllLabel">Select all</span></label></div>');
         for (var i = 0; i < labels.length; i++) {
             var isOn = offLabels.indexOf(labels[i])===-1;
             htmls.push('<div class="tpExprFilterItem"><label><input type="checkbox" class="tpExprFilterCheck" data-panel="'+panelId+'" data-idx="'+i+'"'+(isOn ? ' checked' : '')+'> '+labels[i]+'</label></div>');
         }
+        htmls.push('<div class="tpExprFilterNone" id="'+panelId+'None" style="display:none">No matches</div>');
         panel.innerHTML = htmls.join("");
         updateExprFilterBtnText(panelId, btnId, labels.length);
 
-        getById(panelId+'SelectAll').addEventListener('change', function() {
+        var searchEl = getById(panelId+'Search');
+        var selectAllEl = getById(panelId+'SelectAll');
+        var shownBoxes = function() {
+            /* the checkboxes that match the search */
+            return Array.prototype.filter.call(panel.querySelectorAll('.tpExprFilterCheck'), function(b) {
+                return b.closest('.tpExprFilterItem').style.display!=="none"; });
+        };
+        var syncSelectAll = function() {
+            /* "Select all" is checked when all labels that match the search are checked */
+            var shown = shownBoxes();
+            selectAllEl.checked = shown.length > 0 && shown.every(function(b) { return b.checked; });
+        };
+        var applySearch = function() {
+            var q = searchEl.value.trim().toLowerCase();
+            panel._query = searchEl.value;
+            var count = 0;
+            panel.querySelectorAll('.tpExprFilterItem').forEach(function(item) {
+                var show = (q==="" || item.textContent.toLowerCase().indexOf(q)!==-1);
+                item.style.display = show ? "" : "none";
+                if (show) count++;
+            });
+            getById(panelId+'SelectAllLabel').textContent = (q==="") ? "Select all" : "Select all matches";
+            getById(panelId+'None').style.display = (count===0) ? "" : "none";
+            syncSelectAll();
+        };
+        searchEl.value = query;
+        applySearch();
+        searchEl.addEventListener('input', applySearch);
+        searchEl.addEventListener('keydown', function(ev) {
+            if (ev.key==="Enter")
+                ev.preventDefault(); // nothing to submit
+        });
+
+        selectAllEl.addEventListener('change', function() {
             var checked = this.checked;
-            var boxes = panel.querySelectorAll('.tpExprFilterCheck');
-            boxes.forEach(function(b) { b.checked = checked; });
+            shownBoxes().forEach(function(b) { b.checked = checked; });
             updateExprFilterBtnText(panelId, btnId, labels.length);
             onExprFilterChange();
         });
         panel.querySelectorAll('.tpExprFilterCheck').forEach(function(box) {
             box.addEventListener('change', function() {
-                var total = labels.length;
-                var checkedCount = panel.querySelectorAll('.tpExprFilterCheck:checked').length;
-                getById(panelId+'SelectAll').checked = (checkedCount === total);
-                updateExprFilterBtnText(panelId, btnId, total);
+                syncSelectAll();
+                updateExprFilterBtnText(panelId, btnId, labels.length);
                 onExprFilterChange();
             });
         });
@@ -13606,6 +13667,7 @@ var cellbrowser = function() {
             exprStatusEnd();
             if (plotEl)
                 plotEl.innerHTML = "<div style='padding:10px; color:#666'>"+text+"</div>";
+            exprLegendSet("");
         };
         let metaArr = exprData.metaData.arr;
         let rowCount = exprData.metaData.valCounts.length;
@@ -13984,7 +14046,7 @@ var cellbrowser = function() {
     function exprHideRow(exprData, origRowIdx) {
         /* the user clicked the x next to a row label of the dot plot: hide this row */
         if (!exprData._rowPrimaryIdx) {
-            // no subsplit: uncheck it in the 'Filter by' panel, which can show it again
+            // no subsplit: uncheck it in the 'Select' panel, which can show it again
             let panelId = "tpExprSplitFilterPanel";
             let panel = getById(panelId);
             let box = panel ? panel.querySelector(".tpExprFilterCheck[data-idx='"+origRowIdx+"']") : null;
@@ -14083,6 +14145,35 @@ var cellbrowser = function() {
             buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
     }
 
+    function exprLegendSet(html) {
+        /* show the legend of the gene expression plot in the column right of the plot. "" removes it. */
+        let el = getById("tpExprLegend");
+        if (el)
+            el.innerHTML = html;
+    }
+
+    function exprSvgWithLegend(svgEl) {
+        /* a copy of the plot svg with the legend at the place where it was before it moved to the
+         * column right of the plot: next to the plot, at the top of the first row */
+        let svgCopy = svgEl.cloneNode(true);
+        let legSvg = getById("tpExprLegendSvg");
+        if (!legSvg)
+            return svgCopy;
+        let x = parseFloat(svgEl.getAttribute("data-legend-x")) || 0;
+        let y = parseFloat(svgEl.getAttribute("data-legend-y")) || 0;
+        let legW = parseFloat(legSvg.getAttribute("width"));
+        let legH = parseFloat(legSvg.getAttribute("height"));
+        let g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        g.setAttribute("transform", "translate("+(x-1)+", "+(y-1)+")");
+        g.innerHTML = legSvg.innerHTML;
+        svgCopy.appendChild(g);
+        svgCopy.setAttribute("width", Math.max(parseFloat(svgEl.getAttribute("width")), x+legW));
+        svgCopy.setAttribute("height", Math.max(parseFloat(svgEl.getAttribute("height")), y+legH));
+        svgCopy.removeAttribute("data-legend-x");
+        svgCopy.removeAttribute("data-legend-y");
+        return svgCopy;
+    }
+
     function onExprExportSvgClick() {
         /* save the currently drawn dot plot as a standalone SVG file */
         let svgEl = document.getElementById("tpExprDotPlot");
@@ -14091,7 +14182,7 @@ var cellbrowser = function() {
             return;
         }
         // the x icons to remove genes and hide rows are only for the screen
-        let svgCopy = svgEl.cloneNode(true);
+        let svgCopy = exprSvgWithLegend(svgEl);
         for (let el of svgCopy.querySelectorAll(".tpExprUiOnly"))
             el.remove();
         let svgText = new XMLSerializer().serializeToString(svgCopy);
@@ -16568,26 +16659,21 @@ var cellbrowser = function() {
 
         htmls.push("<div id='tpExprViewHeader'>");
 
+        // two groups of controls side by side: what to plot, and how to split it into rows
+        htmls.push("<div class='tpExprGroup'><div class='tpExprGroupTitle'>Plot</div>");
+
         // Row -1: plot type
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push("<label for='tpExprPlotType' style='margin-left:6px; margin-right:6px; margin-bottom:0'>Plot type</label>");
         buildComboBox(htmls, "tpExprPlotType", [["dot", "Dot plot"], ["violin", "Violin plot"], ["heat", "Heatmap"]],
             ["dot", "violin", "heat"].indexOf(gExprPlotType), "Plot type", 150);
         htmls.push("<span id='tpExprViolinNote' style='display:none; margin-left:8px; color:#777; font-size:13px'></span>");
-        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
-            "to each other: hierarchical clustering with optimal leaf ordering'>Order by similarity</button>");
-        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' style='margin-left:6px' title='Show the rows in their original order "+
-            "and the genes in the order in which they were added'>Reset order</button>");
-        htmls.push("<span id='tpExprExportRow' style='margin-left:30px'>");
-        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot as a vector image'>Export SVG</button>");
-        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot' style='margin-left:6px'>Export TSV</button>");
-        htmls.push("</span>");
         htmls.push("</div>");
 
-        // Row 0: perturbation filter (only shown for perturbation datasets)
+        // Row 0: perturbation selection (only shown for perturbation datasets)
         if (db.conf.perturbationField) {
             htmls.push("<div class='tpExprHeaderRow' id='tpExprPerturbRow'>");
-            htmls.push('<label for="tpExprPerturbCombo">Filter by perturbation</label>');
+            htmls.push('<label for="tpExprPerturbCombo">Select perturbation</label>');
             htmls.push('<select id="tpExprPerturbCombo" placeholder="All cells"></select>');
             htmls.push('<span id="tpExprPerturbCount" style="font-size:14px;color:#555;margin-left:6px"></span>');
             htmls.push("</div>"); // tpExprHeaderRow row0
@@ -16597,11 +16683,14 @@ var cellbrowser = function() {
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprLabel" for="tpGeneExprGeneCombo">Show expression of </label>');
         htmls.push('<select style="width:250px" id="tpGeneExprGeneCombo" placeholder="Gene" class="tpCombo"></select>');
-        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn" style="margin-left: 6px">Add multiple genes</button>');
+        htmls.push("<span class='tpExprBtnPair'>");
+        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn">Add multiple genes</button>');
         // favorite genes are gene symbols, they do not make sense for ATAC peaks
         if (!db.peakOffsets)
-            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset" style="margin-left: 6px">Load all favorite genes</button>');
+            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset">Load all favorite genes</button>');
+        htmls.push("</span>");
         htmls.push("</div>"); // tpExprHeaderRow row1
+        htmls.push("</div>"); // tpExprGroup "Plot"
 
         // try to use the current color field, but you cannot split on a number, so fall back to the default color field
         let metaName = getActiveColorField();
@@ -16622,19 +16711,17 @@ var cellbrowser = function() {
             }
         }
 
+        htmls.push("<div class='tpExprGroup'><div class='tpExprGroupTitle'>Rows</div>");
         // Row 2: split by + filter
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprMetaLabel" for="tpGeneExprMetaCombo">Split by cell annotation</label>');
         buildMetaFieldCombo(htmls, "tpGeneExprMetaComboBox", "tpGeneExprMetaCombo", 0, metaName, "noNums");
         htmlAddInfoIcon(htmls, "Expression data can only be split by categorical fields. Numerical fields are not shown here.");
-        htmls.push("<label class='tpExprFilterLabel' id='tpExprSplitFilterLabel' for='tpExprSplitFilterBtn' style='display:none'>Filter by</label>");
+        htmls.push("<label class='tpExprFilterLabel' id='tpExprSplitFilterLabel' for='tpExprSplitFilterBtn' style='display:none'>Select</label>");
         htmls.push("<div class='tpExprFilterWrap'>");
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
-        htmls.push("<button id='tpExprRename' class='tpExprBtn' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
-            "The new names are saved as a custom annotation field.'>Rename labels</button>");
-        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
         htmls.push("</div>"); // tpExprHeaderRow row2
 
         // Row 3: subsplit by + filter
@@ -16644,16 +16731,45 @@ var cellbrowser = function() {
         htmlAddInfoIcon(htmls, "Fields with more than "+SUBSPLIT_MAX_VALUES+" values are not shown here: each row "+
             "in the plot is one combination of the split field and the subsplit field, so a high-value-count "+
             "field like a per-sample or per-mouse ID would multiply into an unusably long list of mostly-empty rows.");
-        htmls.push("<label class='tpExprFilterLabel' id='tpExprSubsplitFilterLabel' for='tpExprSubsplitFilterBtn' style='display:none'>Filter by</label>");
+        htmls.push("<label class='tpExprFilterLabel' id='tpExprSubsplitFilterLabel' for='tpExprSubsplitFilterBtn' style='display:none'>Select</label>");
         htmls.push("<div class='tpExprFilterWrap'>");
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSubsplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSubsplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
         htmls.push("</div>"); // tpExprHeaderRow row3
+        htmls.push("</div>"); // tpExprGroup "Rows"
 
         htmls.push("</div>"); //tpExprViewHeader
 
+        // the plot scrolls, the column on its right does not: the legend and the buttons for the
+        // plot stay in view however wide or long the plot is
+        htmls.push("<div id='tpExprBody'>");
+        htmls.push("<div id='tpExprMain'>");
+        // a toolbar right above the plot, for the buttons that change the plot itself. It does not scroll.
+        htmls.push("<div id='tpExprPlotBar'>");
+        htmls.push("<span class='tpExprBarLabel'>Order rows and genes</span>");
+        htmls.push("<span class='tpExprBtnPair'>");
+        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' title='Sort the rows and the genes so that similar ones are next "+
+            "to each other: hierarchical clustering with optimal leaf ordering'>By similarity</button>");
+        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' title='Show the rows in their original order "+
+            "and the genes in the order in which they were added'>Original order</button>");
+        htmls.push("</span>");
+        // these change the row labels and which rows are shown
+        htmls.push("<span class='tpExprBarSep'></span>");
+        htmls.push("<button id='tpExprRename' class='tpExprBtn' title='Rename or merge the values of this annotation. "+
+            "The new names are saved as a custom annotation field.'>Rename labels</button>");
+        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none' title='Show the rows again that were hidden with the x next to their name or that are not selected'>Show all</button>");
+        htmls.push("</div>"); // tpExprPlotBar
         htmls.push('<div id="tpExprViewPlot"></div>'); // empty div, will be filled later
+        htmls.push("</div>"); // tpExprMain
+        htmls.push("<div id='tpExprSide'>");
+        htmls.push("<div id='tpExprLegend'></div>"); // filled by buildExprDotplot
+        htmls.push("<div class='tpExprSideRow tpExprBtnPair' id='tpExprExportRow'>");
+        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot and its legend as a vector image'>Export SVG</button>");
+        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot'>Export TSV</button>");
+        htmls.push("</div>");
+        htmls.push("</div>"); // tpExprSide
+        htmls.push("</div>"); // tpExprBody
 
         htmls.push("</div>"); //tpExprViewContent
         htmls.push("</div>"); //tpExprView
@@ -16664,8 +16780,9 @@ var cellbrowser = function() {
 
         activateGeneCombo("tpGeneExprGeneCombo", onGeneExprGeneComboChange);
 
-        activateComboboxFixedWidth("tpGeneExprMetaCombo");
-        activateComboboxFixedWidth("tpGeneExprSubsplitCombo");
+        // both field lists can be searched, like the "Select" lists, however short they are
+        activateComboboxFixedWidth("tpGeneExprMetaCombo", true);
+        activateComboboxFixedWidth("tpGeneExprSubsplitCombo", true);
         activateComboboxFixedWidth("tpExprPlotType");
         syncSubsplitCombo();
 
@@ -16680,7 +16797,7 @@ var cellbrowser = function() {
             var perturbProbe = document.createElement('span');
             perturbProbe.style.cssText = 'position:absolute;left:-9999px;top:-9999px;visibility:hidden;font-size:14px;white-space:nowrap;padding:0 32px 0 8px';
             document.body.appendChild(perturbProbe);
-            var perturbW = 120;
+            var perturbW = 170; // the same width as the other dropdowns, wider only for long names
             for (var pi2 = 0; pi2 < perturbOpts.length; pi2++) {
                 perturbProbe.textContent = perturbOpts[pi2].text;
                 if (perturbProbe.offsetWidth > perturbW) perturbW = perturbProbe.offsetWidth;
@@ -16753,6 +16870,8 @@ var cellbrowser = function() {
             var wrap = $(this).parent();
             var panel = wrap.find('.tpExprFilterPanel');
             panel.toggle();
+            if (panel.is(":visible"))
+                panel.find('.tpExprFilterSearch').trigger("focus");
         });
         $(document).on('click', function(ev) {
             if (!$(ev.target).closest('.tpExprFilterWrap').length) {

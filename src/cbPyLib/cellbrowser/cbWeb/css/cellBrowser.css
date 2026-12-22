@@ -172,7 +172,7 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
 .tpExprBtn { height: 25px; font-size: 14px; border: 1px solid #ccc; background: #f6f6f6; color: #333; cursor: pointer; padding: 0 10px; border-radius: 3px; white-space: nowrap; }
 .tpExprBtn:hover { background: #e9e9e9; border-color: #adadad; }
 .tpExprFilterBtn { height: 25px; font-size: 14px; border: 1px solid #ccc; background: white; cursor: pointer; padding: 0 8px; border-radius: 3px; }
-.tpExprFilterPanel { position: absolute; top: 27px; left: 0; background: white; border: 1px solid #ccc; border-radius: 3px; z-index: 10001; padding: 4px 8px; max-height: 220px; overflow-y: auto; min-width: 150px; box-shadow: 0 2px 6px rgba(0,0,0,0.15); }
+.tpExprFilterPanel { position: absolute; top: 27px; left: 0; background: white; border: 1px solid #ccc; border-radius: 3px; z-index: 10001; padding: 4px 8px; max-height: 300px; overflow-y: auto; min-width: 150px; box-shadow: 0 2px 6px rgba(0,0,0,0.15); }
 .tpExprFilterItem label { display: block; padding: 1px 0; cursor: pointer; white-space: nowrap; font-size: 13px; }
 .tpExprFilterAll { border-bottom: 1px solid #eee; margin-bottom: 4px; padding-bottom: 3px; font-size: 13px; }
 #tpGeneExprSubsplitLabel { margin-left: 6px; margin-right: 6px; margin-bottom: 0; }
@@ -188,8 +188,99 @@ section { font-weight: bold; padding-top: 5px; padding-bottom: 5px }
         padding-top:10px;
         flex: 1;
         min-height: 0;
+        min-width: 0;
         overflow: auto;
 }
+
+/* the plot on the left, scrolling; on the right a column that does not scroll with it: the order
+ * buttons, the legend and the export buttons, so they are always in view */
+#tpExprBody {
+        display: flex;
+        flex-direction: row;
+        flex: 1;
+        min-height: 0;
+}
+#tpExprSide {
+        flex-shrink: 0;
+        width: 256px;
+        padding: 10px 4px 0 12px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+}
+.tpExprSideRow { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* the plot is only as wide as it needs to be, so the legend column sits right next to it instead
+ * of at the far right of the window. A wider plot still shrinks to the window and scrolls. */
+#tpExprMain { display: flex; flex-direction: column; flex: 0 1 auto; min-width: 0; min-height: 0; }
+#tpExprSide { padding-left: 20px; padding-right: 8px; width: auto; }
+/* the meta field dropdowns sit in a wrapper with 2px of padding, which put them 2px right of the others */
+#tpExprViewHeader #tpGeneExprMetaComboBox, #tpExprViewHeader #tpGeneExprSubsplitComboBox { padding-left: 0 !important; }
+
+/* one look for every control in the plots window: the first label of each row is a fixed-width
+ * column, so all dropdowns start at the same place; all dropdowns have the same width; dropdowns
+ * and buttons share the 25px height, 14px font, #ccc border and 3px corners */
+#tpExprViewHeader .tpExprHeaderRow > label:first-child {
+        flex: 0 0 136px;
+        margin: 0 !important;
+        font-size: 14px;
+}
+
+/* the controls in two groups, "Plot" and "Rows", side by side; on a narrow window the second group
+ * goes below the first */
+#tpExprViewHeader { display: flex; flex-wrap: wrap; align-items: flex-start; row-gap: 14px; column-gap: 32px; padding: 2px 6px 12px 6px; }
+.tpExprGroup { display: flex; flex-direction: column; gap: 6px; }
+#tpExprViewHeader .tpExprGroup + .tpExprGroup .tpExprHeaderRow > label:first-child { flex-basis: 160px; }
+.tpExprBarSep { width: 1px; height: 18px; background: #ddd; margin: 0 4px; }
+.tpExprGroupTitle { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: #888; margin-bottom: 2px; }
+#tpExprViewHeader .tpExprGroup .tpExprHeaderRow { flex-basis: auto; }
+
+/* the toolbar right above the plot, set apart from the controls by a line */
+#tpExprPlotBar { display: flex; align-items: center; gap: 10px; padding: 12px 0 10px 6px; }   /* bottom padding: the plot scrollbar starts below the buttons, not against them */
+/* the plot right below the order buttons; the legend starts lower, next to the plot, not the buttons */
+#tpExprMain { align-items: flex-start; }   /* the plot is only as wide as its content, so its scrollbar sits next to the dots, not under the toolbar buttons */
+#tpExprMain > #tpExprViewPlot { padding-top: 0; max-width: 100%; padding-right: 8px; scrollbar-gutter: stable; }
+/* a margin, not padding: the column scrolls, and its scroll bar should start at the legend */
+#tpExprSide { padding-top: 0; margin-top: 48px; }   /* legend top level with the plot top, below the toolbar */
+#tpExprBody { border-top: 1px solid #e3e3e3; }
+#tpExprPlotBar.tpExprBusy { opacity: 0.5; pointer-events: none; }
+.tpExprBarLabel { font-weight: bold; font-size: 14px; color: #333; }
+
+/* every button: one height and the same 12px of space left and right of its text, so no button has
+ * extra empty space on its sides */
+#tpExprView .tpExprBtn { height: 25px; padding: 0 12px; }
+.tpExprBtnPair { display: inline-flex; gap: 6px; }
+#tpExprViewHeader .chosen-container,
+#tpExprViewHeader .selectize-control { width: 170px !important; }
+#tpExprViewHeader .chosen-single,
+#tpExprViewHeader .selectize-input,
+#tpExprView .tpExprFilterBtn {
+        border: 1px solid #ccc !important;
+        border-radius: 3px !important;
+        background: white !important;
+        box-shadow: none !important;
+        color: #333;
+        font-size: 14px;
+}
+#tpExprViewHeader .chosen-default { color: #777; }
+#tpExprView .tpExprFilterBtn { padding: 0 12px; white-space: nowrap; }
+#tpExprView .tpExprFilterBtn:hover,
+#tpExprViewHeader .chosen-single:hover,
+#tpExprViewHeader .selectize-input:hover { border-color: #adadad !important; }
+#tpExprView .tpExprBtn, #tpExprView .tpExprFilterBtn { font-family: inherit; line-height: 23px; }
+/* the labels in the middle of a row, "Select", and the buttons after a dropdown: same spacing */
+#tpExprViewHeader .tpExprFilterLabel { margin-left: 6px; }
+
+/* the search box at the top of a "Select" list */
+.tpExprFilterSearch { display: block; width: 100%; min-width: 180px; box-sizing: border-box; height: 26px; margin: 2px 0 6px 0;
+    padding: 2px 6px; font-size: 13px; border: 1px solid #ccc; border-radius: 3px; }
+.tpExprFilterSearch:focus { border-color: #337ab7; outline: none; }
+/* stays at the top when a long list is scrolled */
+.tpExprFilterSearch { position: sticky; top: -4px; z-index: 1; background: white; }
+.tpExprFilterNone { color: #888; font-size: 13px; padding: 2px 0; }
+/* bootstrap makes every label bold; the list items are values, like the options of a dropdown */
+.tpExprFilterPanel label { font-weight: normal; margin-bottom: 0; }
 
 /* "Sign in" in the title bar of the dataset dialog, which covers the menu bar */
 .tpDlgAccount { position: absolute; top: 50%; transform: translateY(-50%); font-weight: normal; font-size: 13px;
