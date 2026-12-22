@@ -1599,3 +1599,6 @@ th[role=columnheader]:not(.no-sort):after {
 #tpTrkResizer { background: #2a2a2a; }
 .tpTrkDim { color: #999; }
 #tpTrkIgv { filter: invert(1) hue-rotate(180deg); }
+
+.tpGeneSetGroup { color: #999; }
+.tpGeneSetActive { background: #2a3140; }

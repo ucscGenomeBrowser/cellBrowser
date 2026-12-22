@@ -4776,6 +4776,62 @@ def readQuickGenes(inConf, geneToSym, matrixSyms, matrixGeneIds, geneToSymFromMa
     outConf["quickGenes"] = quickGenes
     logging.info("Read %d quick genes from %s" % (len(quickGenes), fname))
 
+def readGeneSets(inConf, matrixSyms, matrixGeneIds, outConf):
+    """ read the geneSets file of cellbrowser.conf into outConf["geneSets"], a list of {name, src, genes}, for
+    the gene set scores of the Genes tab. A .gmt file has one set per line: name, description, genes, all
+    tab-separated. Any other file has two columns, set name and gene, one gene per line, tab- or
+    comma-separated, an optional header line. Genes that are not in the matrix are kept, the browser skips them,
+    but a set without any gene in the matrix is dropped. """
+    if not inConf.get("geneSets"):
+        return
+    fname = getAbsPath(inConf, "geneSets")
+    if not isfile(fname):
+        errAbort("cellbrowser.conf: the geneSets file %s does not exist" % fname)
+
+    sets = OrderedDict() # name -> (description, [genes])
+    isGmt = fname.lower().endswith(".gmt")
+    for lineNo, line in enumerate(openFile(fname)):
+        line = line.rstrip("\r\n")
+        if line.strip()=="" or line.startswith("#"):
+            continue
+        if isGmt:
+            fs = line.split("\t")
+            if len(fs) < 3:
+                logging.warn("%s line %d: a GMT line needs a name, a description and genes, skipped" % (fname, lineNo+1))
+                continue
+            name, desc, genes = fs[0].strip(), fs[1].strip(), fs[2:]
+        else:
+            fs = line.split("\t") if "\t" in line else line.split(",")
+            if len(fs) < 2:
+                logging.warn("%s line %d: needs two columns, set name and gene, skipped" % (fname, lineNo+1))
+                continue
+            name, desc, genes = fs[0].strip(), "", fs[1:2]
+        genes = [g.strip() for g in genes if g.strip()!=""]
+        if name=="" or len(genes)==0:
+            continue
+        if name not in sets:
+            sets[name] = (desc, [])
+        sets[name][1].extend(genes)
+
+    # the browser finds genes by symbol or ID, ignoring case
+    known = set([str(g).lower() for g in (matrixSyms or [])]) | set([str(g).lower() for g in (matrixGeneIds or [])])
+    known |= set([str(g).split("|")[0].lower() for g in (matrixGeneIds or [])])
+    out = []
+    for i, (name, (desc, genes)) in enumerate(sets.items()):
+        found = [g for g in genes if g.lower() in known]
+        if len(found)==0:
+            # the first line of a two-column file is usually a header, like "set<tab>gene"
+            isHeader = (not isGmt and i==0 and len(genes)==1)
+            if not isHeader:
+                logging.warn("geneSets: none of the %d genes of the set '%s' are in the matrix, set skipped" % (len(genes), name))
+            continue
+        if len(found) < len(genes):
+            logging.info("geneSets: %d of %d genes of the set '%s' are in the matrix" % (len(found), len(genes), name))
+        out.append(OrderedDict([("name", name), ("src", desc), ("genes", genes)]))
+
+    outConf["geneSets"] = out
+    logging.info("Read %d gene sets from %s" % (len(out), fname))
+
 def getFileVersion(fname):
     data = {}
     data["fname"] = fname
@@ -5402,6 +5458,8 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
         geneToSymFromMatrix=geneToSymFromMatrix)
 
     readQuickGenes(inConf, geneToSym, matrixSyms, matrixGeneIds, geneToSymFromMatrix, datasetDir, outConf)
+
+    readGeneSets(inConf, matrixSyms, matrixGeneIds, outConf)
 
     copyBackgroundImages(inDir, inConf, outConf, datasetDir)
 

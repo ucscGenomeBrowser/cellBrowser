@@ -1198,3 +1198,9 @@ th[role=columnheader]:not(.no-sort):hover:after {
 #tpTrkPane { position: absolute; display: flex; flex-direction: column; background: white; border-top: 1px solid #bbb; z-index: 10; }
 #tpTrkResizer { flex: none; height: 6px; cursor: row-resize; background: #e4e4e4; }
 .tpTrkDim { color: #666; }
+
+/* Gene sets in the Genes tab */
+.tpGeneSetGroup { font-size: 11px; color: #666; margin-top: 4px; }
+.tpGeneSetItem { padding: 1px 0 1px 6px; }
+.tpGeneSetItem .tpGeneSetEdit, .tpGeneSetItem .tpGeneSetDel { font-size: 11px; color: #888; }
+.tpGeneSetActive { background: #e8eef8; font-weight: bold; }

@@ -4392,6 +4392,14 @@ var cellbrowser = function() {
         return (v === "on" || v === "true" || v === "1" || v === "yes");
     }
 
+    function cbGeneSetsEnabled() {
+        /* Gene set scores, gated behind "showGeneSets" in cb.conf, off by default */
+        if (gClientConf === null)
+            return false;
+        var v = (gClientConf["showGeneSets"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
     function cbPropCmpEnabled() {
         /* Are the Proportion plot and Compare datasets tools turned on for this
          * site? Gated behind the "showPropCompare" flag in cb.conf, like
@@ -5248,6 +5256,8 @@ var cellbrowser = function() {
         var fields = db.getMetaFields().filter(function(f) { return f.type!=="uniqueString"; });
         var defField = (gLegend.type==="meta" && gLegend.metaInfo) ? gLegend.metaInfo.name : db.conf.labelField;
         var defLoci = (gLegend.type==="expr" && gLegend.geneSym) ? gLegend.geneSym : "";
+        if (gLegend.type==="expr" && gLegend.geneSet)
+            defLoci = gLegend.geneSet.ids.map(function(id) { return db.getGeneInfo(id).sym; }).join(" ");
         var example = (db.conf.quickGenes || []).slice(0, 3).map(function(qg) { return qg[0].split("|").pop(); });
 
         var htmls = [];
@@ -5822,9 +5832,9 @@ var cellbrowser = function() {
         }
 
         if (fieldName===defaultMetaField)
-           changeUrl({"meta":null, "gene":null});
+           changeUrl({"meta":null, "gene":null, "geneSet":null});
         else
-           changeUrl({"meta":fieldName, "gene":null});
+           changeUrl({"meta":fieldName, "gene":null, "geneSet":null});
 
         db.conf.activeColorField = fieldName;
 
@@ -6366,7 +6376,9 @@ var cellbrowser = function() {
             prefix = myRend.coords.coordInfo.shortLabel+": ";
 
         let labelStr;
-        if (gLegend.type==="expr")
+        if (gLegend.type==="expr" && gLegend.geneSet)
+            labelStr = prefix+gLegend.geneSet.name;
+        else if (gLegend.type==="expr")
             labelStr = prefix+gLegend.geneSym;
         else
             labelStr = prefix+gLegend.metaInfo.label;
@@ -6379,29 +6391,35 @@ var cellbrowser = function() {
         myRend.setWatermark(waterLabel);
     }
 
-    function colorByLocus(locusStr, onDone, locusLabel) {
+    function colorByLocus(locusStr, onDone, locusLabel, geneSet) {
         /* colorByLocus aka colorByGene: color by a gene or peak, load the
          * array into the renderer and call onDone or just redraw peak can be
          * in format: +chr1:1-1000
          * gene can be in format: geneSym or geneSym=geneId
+         * geneSet: optional, see colorByGeneSet(): locusStr is then the genes of the set, joined with "+", and
+         * the cells are colored by the mean of their z-scores instead of the sum
          * */
         if (onDone===undefined || onDone===null)
             onDone = function() { renderer.drawDots(); };
 
-        function gotGeneVec(exprArr, decArr, locusStr, geneDesc, binInfo) {
+        function gotGeneVec(exprArr, decArr, locusStr, geneDesc, binInfo, usedCount) {
             /* called when the expression vector has been loaded and binning is done */
             if (decArr===null)
                 return;
             if(DEBUG) console.log("Received expression vector, for "+locusStr+", desc: "+geneDesc);
             // update the URL and possibly the gene combo box
-            if (locusStr.indexOf("|") > -1) {
+            if (geneSet)
+                changeUrl({"geneSet":geneSetUrlVal(geneSet), "gene":null, "meta":null, "locus":null});
+            else if (locusStr.indexOf("|") > -1) {
                 if (locusStr.length < 600)
                     // this is rare, so just completely skip this URL change now
-                    changeUrl({"locus":locusStr, "meta":null});
+                    changeUrl({"locus":locusStr, "meta":null, "geneSet":null});
             } else
-                changeUrl({"gene":locusStr, "meta":null});
+                changeUrl({"gene":locusStr, "meta":null, "geneSet":null});
 
             var colors = makeLegendExpr(locusStr, geneDesc, binInfo, exprArr, decArr);
+            if (geneSet)
+                geneSetLegend(geneSet, usedCount);
 
             renderer.setColorArr(decArr);
             renderer.setColors(colors);
@@ -6422,6 +6440,10 @@ var cellbrowser = function() {
             trkMarkPeaks(locusStr);
             if (db.isAtacMode())
                 peakListSetStatus(locusStr);
+            if (geneSetsAvailable())
+                geneSetsBuild(); // the set the cells are colored by is highlighted
+            if (geneSet)
+                return; // gene sets are not added to the recent genes, clicking these would color by the sum
 
             // update the "recent genes" div
             for (var i = 0; i < gRecentGenes.length; i++) {
@@ -6474,7 +6496,8 @@ var cellbrowser = function() {
 
         if(DEBUG) console.log("Loading gene expression vector for "+locusStr);
 
-        db.loadExprAndDiscretize(locusStr, gotGeneVec, onProgress, db.conf.binStrategy);
+        db.loadExprAndDiscretize(locusStr, gotGeneVec, onProgress, db.conf.binStrategy, undefined,
+            geneSet ? "zmean" : undefined);
 
     }
 
@@ -6628,6 +6651,11 @@ var cellbrowser = function() {
                changeUrl({"gene":null});
                activateTab("gene");
            }
+           else if (getVar("geneSet")!==undefined && geneSetsAvailable() && geneSetFromUrl(getVar("geneSet"))!==null) {
+               colorType = "geneSet";
+               colorBy = geneSetFromUrl(getVar("geneSet"));
+               activateTab("gene");
+           }
            else if (getVar("gene")!==undefined) {
                colorType = "gene";
                colorBy = getVar("gene");
@@ -6666,6 +6694,8 @@ var cellbrowser = function() {
            if (colorType==="locus") {
                colorByLocus(colorBy, onDone);
                peakListSetStatus(colorBy);
+           } else if (colorType==="geneSet") {
+               colorByGeneSet(colorBy, onDone);
            } else {
                // must be gene then
                var geneId = db.mustFindOneGeneExact(colorBy);
@@ -6854,7 +6884,7 @@ var cellbrowser = function() {
                    $("#splitJoinBox").prop("checked", true);
                    //buildWatermark();
                    //renderer.drawDots();
-                   changeUrl({"layout":null, "meta":null, "gene":null});
+                   changeUrl({"layout":null, "meta":null, "gene":null, "geneSet":null});
                    renderer.drawDots();
                } else if (getVar("split") === "1") {
                    activateSplit();
@@ -8427,6 +8457,12 @@ var cellbrowser = function() {
             colorAllBtn.show().off("click").on("click", (function(genes) {
                 return function() { colorByMultiGenes(genes, genes); };
             })(resolvedGenes.slice()));
+            $("#tpMarkerBrowseScore").show().off("click").on("click", (function(genes) {
+                return function() {
+                    let src = markerBrowseFavSrc(item);
+                    colorByGeneSet({"name": src[1], "genes": genes, "src": src[0]+": "+src[1]});
+                };
+            })(resolvedGenes.slice()));
             $("#tpMarkerBrowseAddFav").text("Add to favorite genes").show().off("click").on("click", (function(genes) {
                 return function() {
                     let added = favGenesAdd(genes, false, markerBrowseFavSrc(item));
@@ -8451,6 +8487,7 @@ var cellbrowser = function() {
             })(resolvedGenes.slice()));
         } else {
             colorAllBtn.hide();
+            $("#tpMarkerBrowseScore").hide();
             $("#tpMarkerBrowseAddFav").hide();
             $("#tpMarkerBrowseReplaceFav").hide();
         }
@@ -8520,6 +8557,10 @@ var cellbrowser = function() {
             "flex:1 1 100%'>Select a cell type to view its marker genes.</div>");
         htmls.push("<button id='tpMarkerBrowseColorAll' class='tpButton' " +
             "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Color by sum of all below</button>");
+        if (geneSetsAvailable())
+            htmls.push("<button id='tpMarkerBrowseScore' class='tpButton' " +
+                "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none' " +
+                "title='Color by the mean z-score of these genes, see Gene sets in the Genes tab'>Color by gene set score</button>");
         htmls.push("<button id='tpMarkerBrowseAddFav' class='tpButton' " +
             "style='font-size:13px; padding:2px 8px; white-space:nowrap; display:none'>Add to favorite genes</button>");
         htmls.push("<button id='tpMarkerBrowseReplaceFav' class='tpButton' " +
@@ -9134,7 +9175,7 @@ var cellbrowser = function() {
          * else two genes or two fields */
         var cands = [];
         if (!db.isAtacMode()) {
-            if (gLegend.type==="expr" && gLegend.geneSym) {
+            if (gLegend.type==="expr" && gLegend.geneSym && !gLegend.geneSet) {
                 var spec = twoValParseSpec("gene:"+gLegend.geneSym);
                 if (spec)
                     cands.push(spec);
@@ -11087,7 +11128,7 @@ var cellbrowser = function() {
         var nShown = hub.filter(function(t) { return gTrk.shown.indexOf(t.url)!==-1; }).length;
         var msg = nShown+" of "+hub.length+" hub tracks shown";
         if (gTrk.byExpr)
-            msg += ", where "+gLegend.geneSym+" is highest first";
+            msg += ", where "+(gLegend.geneSet ? "the score of "+gLegend.geneSet.name : gLegend.geneSym)+" is highest first";
         return msg+".";
     }
 
@@ -18122,6 +18163,348 @@ var cellbrowser = function() {
         return true;
     }
 
+    // ---- Gene sets: color the cells by a score of several genes, the mean of their z-scores (cbData.js,
+    // combine "zmean"), so a highly expressed gene does not outweigh the others as in a sum. Sets come from the
+    // dataset (geneSets in cellbrowser.conf), from the user (kept like the favorite genes: in this browser and,
+    // when signed in, with the account), from a cell type in the marker databases or from the top genes of a
+    // cluster's marker table. Not in ATAC mode. Behind showGeneSets in cb.conf. ----
+
+    var cGeneSetsKey = "cbGeneSets"; // [{name, genes: [symbols], src}]
+    var cGeneSetMax = 500;           // more genes than this are not scored, each one is a separate download
+    var cGeneSetMaxValues = 2e8;     // and not more genes than make this many values: 31 genes for 6.3 million cells
+    var cGeneSetTopMarkers = 20;     // genes of a cluster's marker table used for a set
+
+    function geneSetsAvailable() {
+        return cbGeneSetsEnabled() && db!==null && db.conf && db.conf.metaFields!==undefined && !db.isAtacMode();
+    }
+
+    function geneSetsClean(sets) {
+        /* only the sets with a name and genes, as {name, genes, src} */
+        if (!Array.isArray(sets))
+            return [];
+        let out = [];
+        for (let gs of sets) {
+            if (!gs || typeof gs.name!=="string" || gs.name.trim()==="" || !Array.isArray(gs.genes))
+                continue;
+            let genes = gs.genes.filter(function(g) { return typeof g==="string" && g!==""; });
+            if (genes.length===0)
+                continue;
+            out.push({"name": gs.name.trim(), "genes": genes, "src": (typeof gs.src==="string") ? gs.src : ""});
+        }
+        return out;
+    }
+
+    function geneSetsLoad() {
+        /* the user's gene sets from localStorage */
+        try {
+            return geneSetsClean(JSON.parse(localStorage.getItem(cGeneSetsKey)));
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function geneSetsSave(sets) {
+        /* write the user's gene sets to localStorage, and to the account when signed in. false if that failed. */
+        try {
+            localStorage.setItem(cGeneSetsKey, JSON.stringify(geneSetsClean(sets)));
+        } catch (e) {
+            return false;
+        }
+        favChanged("geneSets");
+        return true;
+    }
+
+    function geneSetsOfDataset() {
+        /* the sets that came with the dataset, from cellbrowser.conf */
+        return geneSetsClean(db.conf.geneSets);
+    }
+
+    var gGeneSetSyns = null; // {syns: db.geneSyns it was made from, map: lower-case name -> first gene ID}
+
+    function geneSetFindGene(name) {
+        /* the gene ID for a symbol or ID, like db.findGenesExact(name)[0], or undefined. A map made once per
+         * dataset: findGenesExact goes through all synonyms for every gene. */
+        if (gGeneSetSyns===null || gGeneSetSyns.syns!==db.geneSyns) {
+            let map = new Map();
+            for (let row of (db.geneSyns || []))
+                if (!map.has(row[0]))
+                    map.set(row[0], row[1]);
+            gGeneSetSyns = {"syns": db.geneSyns, "map": map};
+        }
+        return gGeneSetSyns.map.get(String(name).toLowerCase());
+    }
+
+    function geneSetMaxGenes() {
+        return Math.max(10, Math.min(cGeneSetMax, Math.floor(cGeneSetMaxValues/db.conf.sampleCount)));
+    }
+
+    function geneSetResolve(genes) {
+        /* {ids, missing}: the gene IDs of this dataset for symbols or IDs, and the names not found */
+        let ids = [];
+        let missing = [];
+        let seen = Object.create(null);
+        for (let g of genes) {
+            let id = geneSetFindGene(g);
+            let found = id===undefined ? [] : [id];
+            if (found.length===0) {
+                missing.push(g);
+                continue;
+            }
+            if (found[0] in seen)
+                continue;
+            seen[found[0]] = true;
+            ids.push(found[0]);
+        }
+        return {"ids": ids, "missing": missing};
+    }
+
+    function geneSetSyms(ids) {
+        return ids.map(function(id) { return db.getGeneInfo(id).sym; });
+    }
+
+    function colorByGeneSet(set, onDone) {
+        /* color the cells by the score of a gene set {name, genes, src, isDataset}. genes are symbols or IDs,
+         * those not in the dataset are skipped. */
+        let res = geneSetResolve(set.genes);
+        if (res.ids.length===0) {
+            alert("None of the genes of the set '"+set.name+"' are in this dataset.");
+            return;
+        }
+        let ids = res.ids.slice(0, geneSetMaxGenes());
+        let gs = {"name": set.name, "genes": set.genes, "src": set.src || "", "isDataset": set.isDataset===true,
+            "ids": ids, "missing": res.missing, "cut": res.ids.length-ids.length};
+        colorByLocus(ids.join("+"), onDone, null, gs);
+    }
+
+    function geneSetLegend(gs, usedCount) {
+        /* the legend title of a gene set, after makeLegendExpr() */
+        let plural = getGeneLabelPlural().toLowerCase();
+        gLegend.geneSet = gs;
+        gLegend.title = "Gene set: "+htmlEscape(gs.name);
+        let sub = "Mean z-score of "+usedCount+" "+(usedCount===1 ? getGeneLabel().toLowerCase() : plural);
+        let notUsed = [];
+        if (gs.missing.length!==0)
+            notUsed.push(gs.missing.length+" not in the dataset");
+        if (gs.cut!==0)
+            notUsed.push(gs.cut+" over the limit of "+geneSetMaxGenes()+" for this dataset");
+        if (usedCount < gs.ids.length)
+            notUsed.push((gs.ids.length-usedCount)+" without variation");
+        if (notUsed.length!==0)
+            sub += " ("+notUsed.join(", ")+")";
+        gLegend.subTitle = sub;
+        gLegend.titleHover = htmlEscape(geneSetSyms(gs.ids).join(" "));
+    }
+
+    function geneSetUrlVal(gs) {
+        /* the geneSet= URL value: "ds:" and the name for a set of the dataset, otherwise the name, ":" and the
+         * genes, or null if that would make the URL too long */
+        if (gs.isDataset)
+            return "ds:"+gs.name;
+        let val = gs.name+":"+geneSetSyms(gs.ids).join("+");
+        return val.length > 700 ? null : val;
+    }
+
+    function geneSetFromUrl(val) {
+        /* the gene set of a geneSet= URL value, or null */
+        if (val.startsWith("ds:")) {
+            let name = val.slice(3);
+            let found = geneSetsOfDataset().filter(function(gs) { return gs.name===name; });
+            return found.length===0 ? null : Object.assign({"isDataset": true}, found[0]);
+        }
+        let i = val.lastIndexOf(":");
+        if (i < 1)
+            return null;
+        let genes = val.slice(i+1).split("+").filter(function(g) { return g!==""; });
+        return genes.length===0 ? null : {"name": val.slice(0, i), "genes": genes};
+    }
+
+    function geneSetIsSaved(gs) {
+        /* is a set with this name and these genes among the user's sets? */
+        let syms = geneSetSyms(gs.ids).join(" ").toLowerCase();
+        return geneSetsLoad().some(function(x) {
+            return x.name===gs.name && geneSetSyms(geneSetResolve(x.genes).ids).join(" ").toLowerCase()===syms;
+        });
+    }
+
+    function geneSetItemHtml(gs, kind, idx) {
+        /* one line of the gene set list: the name, the gene count in this dataset, for the user's sets edit and
+         * delete */
+        let res = geneSetResolve(gs.genes);
+        let cur = gLegend ? gLegend.geneSet : null;
+        let isActive = cur && cur.name===gs.name && (kind==="ds")===cur.isDataset;
+        let tip = (gs.src ? htmlEscape(gs.src)+"<br>" : "")+res.ids.length+" of "+gs.genes.length+" in this dataset: "+
+            htmlEscape(geneSetSyms(res.ids).slice(0, 30).join(" "))+(res.ids.length > 30 ? " ..." : "");
+        let h = "<div class='tpGeneSetItem"+(isActive ? " tpGeneSetActive" : "")+"' data-kind='"+kind+"' data-idx='"+idx+"'>";
+        h += "<a class='link tpGeneSetName hasTooltip' title='"+htmlEscape(tip)+"'>"+htmlEscape(gs.name)+"</a>";
+        h += " <span class='tpHint'>("+res.ids.length+")</span>";
+        if (kind==="mine")
+            h += " <a class='link tpGeneSetEdit' title='Edit this set'>edit</a>"+
+                 " <a class='link tpGeneSetDel' title='Delete this set'>delete</a>";
+        h += "</div>";
+        return h;
+    }
+
+    function geneSetsBuild() {
+        /* (re)build the "Gene sets" section of the Genes tab */
+        if ($("#tpGeneSetsBox").length===0)
+            return;
+        let plural = getGeneLabelPlural().toLowerCase();
+        let mine = geneSetsLoad();
+        let dsSets = geneSetsOfDataset();
+        let help = "Color the "+gSampleDesc+"s by a score of several "+plural+": each "+getGeneLabel().toLowerCase()+
+            " is scaled to mean 0 and standard deviation 1 over all "+gSampleDesc+"s, then the mean of these is "+
+            "taken, so a highly expressed "+getGeneLabel().toLowerCase()+" does not outweigh the others. "+
+            "Your own sets are the same for all datasets and are saved in this web browser, and with your account "+
+            "when you are signed in. Sets can also be made from a cell type in the marker databases or from the "+
+            "top "+plural+" of a cluster's marker table.";
+
+        let h = [];
+        h.push("<div style='margin-top:8px' id='tpGeneSets_title'>");
+        h.push("<div style='display:inline; padding-left:3px; font-weight:bold'>Gene sets</div>");
+        h = htmlAddInfoIcon(h, help);
+        h.push("<button id='tpGeneSetNew' style='margin-left:6px; font-size:12px; padding:0 6px'>New</button>");
+        if (mine.length!==0)
+            h.push("<button id='tpGeneSetExport' style='margin-left:4px; font-size:12px; padding:0 6px' "+
+                "title='Download your gene sets as a GMT file'>Export</button>");
+        h.push("</div>");
+        h.push("<div id='tpGeneSets' style='padding-left:3px'>");
+
+        let cur = gLegend ? gLegend.geneSet : null;
+        if (cur && !cur.isDataset && !geneSetIsSaved(cur))
+            h.push("<div class='tpHint'>Colored by '"+htmlEscape(cur.name)+"'. <a class='link' id='tpGeneSetSaveCur'>Save this set</a></div>");
+
+        if (dsSets.length!==0) {
+            h.push("<div class='tpGeneSetGroup'>From this dataset</div>");
+            dsSets.forEach(function(gs, i) { h.push(geneSetItemHtml(gs, "ds", i)); });
+        }
+        h.push("<div class='tpGeneSetGroup'>My gene sets</div>");
+        if (mine.length===0)
+            h.push("<div class='tpHint'>None yet. Click New to make one.</div>");
+        mine.forEach(function(gs, i) { h.push(geneSetItemHtml(gs, "mine", i)); });
+        h.push("</div>");
+
+        $("#tpGeneSetsBox").html(h.join(""));
+        $("#tpGeneSetNew").click(function() { geneSetEdit(null, -1); });
+        $("#tpGeneSetExport").click(geneSetsExport);
+        $("#tpGeneSetSaveCur").click(function() {
+            geneSetEdit({"name": cur.name, "genes": geneSetSyms(cur.ids), "src": cur.src}, -1);
+        });
+        $("#tpGeneSets .tpGeneSetName").click(function() {
+            let item = $(this).closest(".tpGeneSetItem");
+            let idx = parseInt(item.attr("data-idx"));
+            if (item.attr("data-kind")==="ds")
+                colorByGeneSet(Object.assign({"isDataset": true}, geneSetsOfDataset()[idx]));
+            else
+                colorByGeneSet(geneSetsLoad()[idx]);
+        });
+        $("#tpGeneSets .tpGeneSetEdit").click(function() {
+            let idx = parseInt($(this).closest(".tpGeneSetItem").attr("data-idx"));
+            geneSetEdit(geneSetsLoad()[idx], idx);
+        });
+        $("#tpGeneSets .tpGeneSetDel").click(function() {
+            let idx = parseInt($(this).closest(".tpGeneSetItem").attr("data-idx"));
+            let sets = geneSetsLoad();
+            if (!sets[idx] || !confirm("Delete the gene set '"+sets[idx].name+"'?"))
+                return;
+            sets.splice(idx, 1);
+            geneSetsSave(sets);
+            geneSetsBuild();
+        });
+        activateTooltip("#tpGeneSetsBox .hasTooltip");
+    }
+
+    function geneSetEdit(set, idx) {
+        /* dialog to make a new set (idx -1, set null or prefilled) or to change the user's set number idx */
+        let plural = getGeneLabelPlural().toLowerCase();
+        let h = [];
+        h.push("<p>Name: <input id='tpGeneSetNameInput' type='text' style='width:70%'></p>");
+        h.push("<p>"+getGeneLabelPlural()+", separated by spaces or commas, or one per line:</p>");
+        h.push("<textarea id='tpGeneSetGenesInput' style='width:100%; height:220px'></textarea>");
+        h.push("<p id='tpGeneSetStatus' class='tpHint'></p>");
+        let title = idx===-1 ? "New gene set" : "Edit gene set";
+
+        function readForm() {
+            // every word is a gene, unlike geneNamesFromText(), which takes only the first word of a line
+            let genes = $("#tpGeneSetGenesInput").val().split(/[\s,;]+/).filter(function(g) { return g!==""; });
+            return {"name": $("#tpGeneSetNameInput").val().trim(), "genes": genes,
+                "src": set ? set.src || "" : ""};
+        }
+        function updateStatus() {
+            let f = readForm();
+            if (f.genes.length===0) {
+                $("#tpGeneSetStatus").text("");
+                return;
+            }
+            let res = geneSetResolve(f.genes);
+            let msg = res.ids.length+" of "+f.genes.length+" "+plural+" are in this dataset.";
+            if (res.missing.length!==0)
+                msg += " Not found: "+res.missing.slice(0, 20).join(", ")+(res.missing.length > 20 ? ", ..." : "");
+            $("#tpGeneSetStatus").text(msg);
+        }
+
+        let buttons = [
+            {"text": "Color by score", "click": function() {
+                let f = readForm();
+                if (f.genes.length===0)
+                    return;
+                $(this).dialog("close");
+                colorByGeneSet({"name": f.name || "Unnamed set", "genes": f.genes, "src": f.src});
+            }},
+            {"text": "Save", "click": function() {
+                let f = readForm();
+                if (f.name==="" || f.genes.length===0) {
+                    alert("Please enter a name and at least one "+getGeneLabel().toLowerCase()+".");
+                    return;
+                }
+                let sets = geneSetsLoad();
+                let other = sets.findIndex(function(x, i) { return x.name===f.name && i!==idx; });
+                if (other!==-1 && !confirm("There is already a set '"+f.name+"'. Replace it?"))
+                    return;
+                if (idx!==-1 && sets[idx])
+                    sets[idx] = f;
+                else
+                    sets.push(f);
+                if (other!==-1)
+                    sets.splice(other, 1);
+                if (!geneSetsSave(sets)) {
+                    alert("Could not save the gene set: this web browser does not allow this page to store data.");
+                    return;
+                }
+                $(this).dialog("close");
+                colorByGeneSet(f);
+            }},
+            {"text": "Cancel", "click": function() { $(this).dialog("close"); }}
+        ];
+        showDialogBox(h, title, {"width": 600, "buttons": buttons});
+        if (set) {
+            $("#tpGeneSetNameInput").val(set.name);
+            $("#tpGeneSetGenesInput").val(set.genes.join("\n"));
+        }
+        $("#tpGeneSetGenesInput").on("input", updateStatus);
+        updateStatus();
+    }
+
+    function geneSetsExport() {
+        /* download the user's gene sets as a GMT file: per line the name, a description, the genes, tab-separated */
+        let lines = geneSetsLoad().map(function(gs) {
+            let clean = function(x) { return String(x).replace(/[\t\r\n]+/g, " "); };
+            return [clean(gs.name), clean(gs.src || "Cell Browser gene set")].concat(gs.genes.map(clean)).join("\t");
+        });
+        let blob = new Blob([lines.join("\n")+"\n"], {type: "text/plain;charset=utf-8"});
+        saveAs(blob, "cellBrowserGeneSets.gmt", true);
+    }
+
+    function geneSetOfMarkerTable(tableId, clusterName, listLabel) {
+        /* a gene set from the top genes of a cluster's marker table, in the order and filter shown */
+        let genes = [];
+        $("#"+tableId+" tbody tr:visible .tpLoadGeneLink").each(function() {
+            if (genes.length < cGeneSetTopMarkers)
+                genes.push(this.getAttribute("data-gene"));
+        });
+        return {"name": clusterName+" markers, top "+genes.length, "genes": genes,
+            "src": "Marker table"+(listLabel ? " '"+listLabel+"'" : "")+" of "+clusterName};
+    }
+
     // ---- Favorites (genes, datasets): kept in localStorage and, when signed in, on the server, as one
     // setting per kind. A change made while signed out sets a "dirty" flag: at the next sign-in, the
     // favorites of this browser are merged with the server copy, otherwise the server copy replaces them.
@@ -18163,6 +18546,26 @@ var cellbrowser = function() {
             "onUpdated": function() {
                 if ($("#tpFavGenesBox").length!==0 && db && db.conf && !db.isAtacMode())
                     favGenesBuild();
+            }
+        },
+        "geneSets": {
+            "server": "_cbSettings/geneSets",
+            "dirtyKey": "cbGeneSetsDirty",
+            "getLocal": function() { return {"sets": geneSetsLoad()}; },
+            "isEmpty": function(o) { return o.sets.length===0; },
+            "isValid": function(o) { return o && Array.isArray(o.sets); },
+            "setLocal": function(o) { localStorage.setItem(cGeneSetsKey, JSON.stringify(geneSetsClean(o.sets))); },
+            "merge": function(srv, loc) {
+                // the server's sets, then those only in this browser
+                let out = geneSetsClean(srv.sets);
+                for (let gs of geneSetsClean(loc.sets))
+                    if (!out.some(function(x) { return x.name===gs.name; }))
+                        out.push(gs);
+                return {"sets": out};
+            },
+            "onUpdated": function() {
+                if ($("#tpGeneSetsBox").length!==0 && geneSetsAvailable())
+                    geneSetsBuild();
             }
         },
         "datasets": {
@@ -18497,6 +18900,8 @@ var cellbrowser = function() {
         // favorite genes are gene symbols, they do not make sense for ATAC peaks
         if (!db.isAtacMode())
             htmls.push("<div id='tpFavGenesBox'></div>");
+        if (geneSetsAvailable())
+            htmls.push("<div id='tpGeneSetsBox'></div>");
 
         var noteStr = "No genes or peaks defined: Use quickGenesFile in cellbrowser.conf.";
         var geneHelp = "The dataset genes were defined by the dataset submitter, publication author or data wrangler at UCSC. " +
@@ -18548,6 +18953,8 @@ var cellbrowser = function() {
         resizeGeneTableDivs("tpQuickGenes");
         if (!db.isAtacMode())
             favGenesBuild();
+        if (geneSetsAvailable())
+            geneSetsBuild();
 
         loadMarkerIndex();
         $("#tpMarkerBrowseBtn").click(onMarkerBrowseClick);
@@ -21426,7 +21833,21 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             htmls.unshift(btnHtml);
         }
 
+        if (geneSetsAvailable() && totalRows!==0)
+            htmls.unshift("<div style='margin-bottom:6px'><button id='tpMarkerScore-"+markerListIdx+"' class='tpButton' "+
+                "title='The mean z-score of the top "+cGeneSetTopMarkers+" genes in the order and with the filter shown. "+
+                "The set can be saved under Gene sets in the Genes tab.'>"+
+                "Color by score of the top "+cGeneSetTopMarkers+" genes</button></div>");
+
         $("#"+divId).html(htmls.join(""));
+
+        $("#tpMarkerScore-"+markerListIdx).on("click", function() {
+            let gs = geneSetOfMarkerTable(tableId, clusterName, markerInfo.shortLabel);
+            if (gs.genes.length===0)
+                return;
+            $(".ui-dialog").remove(); // close the marker dialog, like a click on a gene
+            colorByGeneSet(gs);
+        });
 
         if (logFcCol !== null && enrichedCount > 0 && depletedCount > 0) {
             $("#"+btnGroupId+" button").on("click", function() {

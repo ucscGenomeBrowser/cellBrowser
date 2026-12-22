@@ -250,6 +250,20 @@ Gene and Expression Settings
 
       quickGenesFile = "quickGenes.csv"
 
+``geneSets``
+   Optional. A file of named gene sets, listed under "Gene sets" in the Genes tab. Clicking a set
+   colors the cells by its score: each gene is scaled to mean 0 and standard deviation 1 over all
+   cells, and the score is the mean of these, so a highly expressed gene does not outweigh the
+   others. Useful for curated lists that go with the paper, e.g. genes up in severe disease, or
+   druggable genes. A ``.gmt`` file has one set per line: the name, a description, then the
+   genes, all tab-separated. Any other file has two columns, set name and gene, one gene per
+   line, tab- or comma-separated. Genes can be symbols or IDs; those not in the matrix are skipped
+   with a message. Only shown on sites with ``showGeneSets=on`` in ``cb.conf``.
+
+   ::
+
+      geneSets = "geneSets.gmt"
+
 ``markers``
    A list of marker gene files. Each entry is a dictionary with ``file`` and ``shortLabel``.
    Marker files are tab-separated with columns for cluster name, gene symbol, p-value, and

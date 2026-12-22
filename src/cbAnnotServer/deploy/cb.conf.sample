@@ -74,6 +74,15 @@ showIgv=off
 #   off / anything / absent   = hide it
 showTwoValPlot=off
 
+# Show "Gene sets" in the Genes tab: color the cells by the mean z-score of a
+# set of genes. Sets come from the dataset (geneSets in cellbrowser.conf), from
+# the user (saved in the browser, and with the account when signed in), from a
+# cell type in the marker databases or from a cluster's marker table.
+# A feature flag like showLogin, defaults to OFF.
+#   on / true / 1 / yes       = show it
+#   off / anything / absent   = hide it
+showGeneSets=off
+
 # Endpoint for the on-the-fly differential expression backend (Redmine #24912).
 # The frontend POSTs a DE job spec here and polls the same URL for status and
 # results. This is a site-wide service (one backend per server), so it belongs

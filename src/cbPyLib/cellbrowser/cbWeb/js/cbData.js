@@ -1323,8 +1323,32 @@ function CbDbFile(url) {
         return newArr;
     }
 
-    this.loadExprAndDiscretize = function(locusName, onDone, onProgress, strategy, onError) {
+    function zAddArr(acc, a) {
+        /* gene set score: add the z-scores of one gene's values (scaled to mean 0 and standard deviation 1 over
+         * all cells) to acc = {sum: Float64Array, used: count}. A gene with the same value in all cells is left
+         * out. Done per gene as it arrives, so a large set does not keep all its genes in memory. */
+        let n = a.length;
+        if (acc.sum===null)
+            acc.sum = new Float64Array(n);
+        let sum = 0.0, sumSq = 0.0;
+        for (let i=0; i<n; i++) {
+            sum += a[i];
+            sumSq += a[i]*a[i];
+        }
+        let mean = sum/n;
+        let sd = Math.sqrt(Math.max(0, sumSq/n - mean*mean));
+        if (!(sd > 0))
+            return;
+        for (let i=0; i<n; i++)
+            acc.sum[i] += (a[i]-mean)/sd;
+        acc.used++;
+    }
+
+    this.loadExprAndDiscretize = function(locusName, onDone, onProgress, strategy, onError, combine) {
     /* optional: onError(message) is called if the data could not be loaded. */
+    /* optional: combine is how several genes are made into one value per cell: "sum" (the default) or
+     * "zmean", the mean of the z-scores of the genes, for gene set scores. With "zmean", onDone gets a sixth
+     * argument, the number of genes used. */
     /* given a locus name, retrieve data from expression matrix
      * and call onDone with (array, discretizedArray, locusName, geneDesc (or ""),
      * binInfo).
@@ -1381,7 +1405,16 @@ function CbDbFile(url) {
                 specVal = FLOATNAN;
 
             let newArr = [];
-            if (updateOp) {
+            let usedCount = arrs.length;
+            if (combine==="zmean") {
+                // the mean of the z-scores, summed in onChunkDone
+                newArr = new Float32Array(sampleCount);
+                if (zAcc.used!==0)
+                    for (let i=0; i<sampleCount; i++)
+                        newArr[i] = zAcc.sum[i]/zAcc.used;
+                usedCount = zAcc.used;
+                specVal = null; // z-scores are negative and positive, there is no "not expressed" bin
+            } else if (updateOp) {
                 if (!self.currExprArr)
                     newArr = arrs[0]; // first click ever = there is nothing to add to. XX reset ... when?
                 else
@@ -1415,7 +1448,7 @@ function CbDbFile(url) {
 
             self.currExprArr = newArr; // save it away, we'll need it for the next +<locus> operation
 
-            onDone(newArr, da.dArr, locusName, geneDesc, da.binInfo);
+            onDone(newArr, da.dArr, locusName, geneDesc, da.binInfo, usedCount);
         }
 
         // this function gets called when a chunk has been loaded
@@ -1429,6 +1462,10 @@ function CbDbFile(url) {
                 if(DEBUG) console.log("Got expression data, size = "+comprData.length+" bytes");
                 let exprInfo = gunzipAndConvert(comprData, ArrType, sampleCount);
                 exprInfo.name = name;
+                if (combine==="zmean") {
+                    zAddArr(zAcc, exprInfo.arr);
+                    exprInfo.arr = null;
+                }
 
                 loadedRanges.push(exprInfo);
 
@@ -1443,6 +1480,7 @@ function CbDbFile(url) {
         var sampleCount = self.conf.sampleCount;
 
         var loadedRanges = []; // arr of objects with .name, .desc and .arr
+        var zAcc = {"sum": null, "used": 0}; // combine==="zmean": the sum of the z-scores so far
 
         let namesToLoad = [];
         let updateOp = null;
