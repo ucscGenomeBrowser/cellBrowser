@@ -17946,9 +17946,6 @@ var cellbrowser = function() {
         htmls.push('<button id="tpToolBarMore" class="gradientBackground ui-button ui-widget ui-corner-all" style="display:none; margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="The buttons that do not fit the window width">More</button>');
         $('body').append('<ul id="tpToolBarMoreList" class="dropdown-menu" style="display:none; position:fixed; z-index:9999"></ul>');
 
-        if (coordInfo && coordInfo.length>0 && coordInfo[coordInfo.length-1].shortLabel.length > 20)
-            //$('.chosen-drop').css({"width": "300px"});
-            layoutComboWidth += 50
 
         //buildLayoutCombo(dataset.coordLabel, htmls, coordInfo, "tpLayoutCombo", layoutComboWidth, nextLeft, 2);
         //nextLeft += 65+layoutComboWidth;
@@ -17985,7 +17982,9 @@ var cellbrowser = function() {
         $('#tpOpenImgButton').click( function() { openDatasetDialog(db.conf, db.name, "images") } );
 
         $("#tpLayoutCombo option[value='twoval']").prop("disabled", true).addClass("tpLayoutTwoValOpt");
-        activateCombobox("tpLayoutCombo", layoutComboWidth);
+        // the same width as the Color by / Label by dropdowns in the Annotation tab. It used to grow by 50px for
+        // every dataset with a long layout name, and never shrink, until it ran past the edge of the sidebar
+        activateCombobox("tpLayoutCombo", metaBarWidth-10);
 
         if (parentName !== null) {
             activateCombobox("tpCollectionCombo", collectionComboWidth);
