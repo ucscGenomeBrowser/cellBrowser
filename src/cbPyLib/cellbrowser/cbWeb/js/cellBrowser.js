@@ -5644,6 +5644,17 @@ var cellbrowser = function() {
 
     }
 
+    function sizeMetaPanel() {
+        /* make the annotation list in the Annotation tab reach the bottom of the window. Only while it is visible:
+         * on a hidden tab, offset().top is 0, the list got the full window height, and the Annotation tab then
+         * scrolled as a whole, with its scroll bar over the Color by / Label by dropdowns. Run again when the tab
+         * is shown, see buildLeftSidebar() */
+        var panel = $('#tpMetaPanel');
+        if (panel.length===0 || !panel.is(':visible'))
+            return;
+        panel.css("height", (window.innerHeight - panel.offset().top)+"px");
+    }
+
     function resizeDivs(skipRenderer) {
        /* resize all divs and the renderer to current window size */
        var rendererLeft = metaBarWidth+metaBarMargin;
@@ -5679,8 +5690,7 @@ var cellbrowser = function() {
        // Note that the whole concept of forcing these DIVs to go up to the screen size is strange, but
        // I have not found a way in CSS to make them go to the end of the screen. They need to have a fixed size,
        // as otherwise the scroll bars of tpLegendBar and tpMetaPanel won't appear
-       if ($('#tpMetaPanel').length!==0)
-           $("#tpMetaPanel").css("height", (window.innerHeight - $('#tpMetaPanel').offset().top)+"px");
+       sizeMetaPanel();
        if ($('#tpLegendRows').length!==0)
            $("#tpLegendBar").css("height", (window.innerHeight - $('#tpLegendBar').offset().top)+"px");
        $('#tpLegendBar').css('left', legendBarLeft+"px");
@@ -18940,6 +18950,11 @@ var cellbrowser = function() {
         $("#tpMultiGene").click ( onMultiGeneClick );
 
         $("#tpLeftTabs").tabs();
+        // the window may have been resized while another tab was shown, see sizeMetaPanel()
+        $("#tpLeftTabs").on("tabsactivate", function(ev, ui) {
+            if (ui.newPanel && ui.newPanel.attr("id")==="tpAnnotTab")
+                sizeMetaPanel();
+        });
         activateTab();
 
         $("#tpToolsNameSel").click(onSelectNameClick);
