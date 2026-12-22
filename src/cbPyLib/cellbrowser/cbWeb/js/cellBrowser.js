@@ -2330,7 +2330,8 @@ var cellbrowser = function() {
         // if this is a collection, not a dataset, change descriptive text in dialog
         if (datasetList && gOpenDataset.name!=="") {
             let dsCount = datasetList.length;
-            title = 'Select one dataset from the collection "'+openDsInfo.shortLabel+'"';
+            // the dialog title is plain text, so drop HTML such as <em> from the label
+            title = 'Select one dataset from the collection "'+openDsInfo.shortLabel.replace(/<[^>]*>/g, "")+'"';
             title = title.replace(/'/g, "&apos;");
             noteLines.push( "<p>The collection '"+openDsInfo.shortLabel+"' contains "+dsCount+" datasets. " +
                 "Double-click or click 'Open' below.<br>To move between datasets later in the cell browser, " +
