@@ -660,6 +660,7 @@ function MaxPlot(div, top, left, width, height, args) {
             args = {};
 
         self.scalingDone = false;
+        self.axes = null; // see setAxes()
 
         self.globalOpts = args;
 
@@ -3230,7 +3231,7 @@ function MaxPlot(div, top, left, width, height, args) {
         return hadLabelsBefore;
     };
 
-    this.setColorArr = function(colorArr) {
+    this.setColorArr = function(colorArr, fromTwin) {
     /* set the color array, one array with one integer color-index per coordinate */
        self.col.arr = colorArr;
 
@@ -3238,12 +3239,17 @@ function MaxPlot(div, top, left, width, height, args) {
         if(self.usesWebGL()) {
             this.bindColors();
         }
+        // split screen panels that always show the same colors, see cellBrowser.js twoValLinkColors()
+        if (self.colorTwin && !fromTwin)
+            self.colorTwin.setColorArr(colorArr, true);
     };
 
-    this.setColors = function(colors) {
+    this.setColors = function(colors, fromTwin) {
     /* set the colors, one for each color-index in setColorArr(a). colors is an
      * array of six-digit hex strings. Not #-prefixed! */
        self.col.pal = colors;
+       if (self.colorTwin && !fromTwin)
+           self.colorTwin.setColors(colors, true);
 
        if (self.flipBookEl) {
            $(self.flipBookEl).slider({
@@ -3477,8 +3483,105 @@ function MaxPlot(div, top, left, width, height, args) {
             self.drawLabels();
         }
 
+        if (self.axes)
+            self.drawAxes();
+
         if (self.childPlot)
             self.childPlot.drawDots();
+    };
+
+    this.setAxes = function(axes) {
+        /* draw an x and a y axis over the dots. axes is an object with .xLabel, .yLabel and .margins
+         * ({left, right, top, bottom} in pixels, the space the data was padded with), or null for no axes */
+        self.axes = axes;
+    };
+
+    function niceTicks(min, max, maxCount) {
+        /* return at most about maxCount round numbers between min and max */
+        const span = max - min;
+        if (!(span > 0))
+            return [min];
+        const rough = span / maxCount;
+        const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+        let step = mag;
+        for (const mult of [1, 2, 5, 10])
+            if (mult * mag >= rough) { step = mult * mag; break; }
+        const ticks = [];
+        for (let t = Math.ceil(min / step) * step; t <= max + step * 1e-9; t += step)
+            ticks.push(Math.abs(t) < step * 1e-9 ? 0 : t);
+        return ticks;
+    }
+
+    function tickLabel(t) {
+        /* a tick value as short text, e.g. 0.5, 1200, 1.5e+6 */
+        if (t!==0 && (Math.abs(t) >= 1e6 || Math.abs(t) < 1e-3))
+            return t.toExponential(1);
+        return String(Number(t.toPrecision(6)));
+    }
+
+    this.drawAxes = function() {
+        /* draw the axes from setAxes() with tick labels for the current zoom range. In WebGL mode, they go onto the
+         * label canvas, so they are also in the PNG export. */
+        const ctx = self.usesWebGL() ? self.labelCtx : self.ctx;
+        const w = self.canvas.width;
+        const h = self.canvas.height;
+        const zr = self.usesWebGL() ? self.port.projection.pxBounds(self.glRange(), w, h) : self.port.zoomRange;
+        // the same mapping as scaleLabels()
+        const border = self.port.radius;
+        const xMult = (w - 2*border) / (zr.maxX - zr.minX);
+        const yMult = (h - 2*border) / (zr.maxY - zr.minY);
+        const toPxX = (x) => (x - zr.minX) * xMult + border;
+        const toPxY = (y) => h - border - (y - zr.minY) * yMult;
+        const toDataX = (px) => zr.minX + (px - border) / xMult;
+        const toDataY = (py) => zr.minY + (h - border - py) / yMult;
+
+        const m = self.axes.margins;
+        const left = m.left, right = w - m.right, top = m.top, bottom = h - m.bottom;
+        if (right - left < 20 || bottom - top < 20)
+            return;
+        const fg = self.isLight() ? "#333" : "#ddd";
+
+        ctx.save();
+        ctx.strokeStyle = fg;
+        ctx.fillStyle = fg;
+        ctx.lineWidth = 1;
+        ctx.font = "12px sans-serif";
+
+        ctx.beginPath();
+        ctx.moveTo(left + 0.5, top);
+        ctx.lineTo(left + 0.5, bottom + 0.5);
+        ctx.lineTo(right, bottom + 0.5);
+        ctx.stroke();
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (const t of niceTicks(toDataX(left), toDataX(right), Math.max(2, Math.floor((right-left) / 80)))) {
+            const px = Math.round(toPxX(t)) + 0.5;
+            if (px < left || px > right)
+                continue;
+            ctx.beginPath(); ctx.moveTo(px, bottom); ctx.lineTo(px, bottom + 5); ctx.stroke();
+            ctx.fillText(tickLabel(t), px, bottom + 7);
+        }
+
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (const t of niceTicks(toDataY(bottom), toDataY(top), Math.max(2, Math.floor((bottom-top) / 50)))) {
+            const py = Math.round(toPxY(t)) + 0.5;
+            if (py < top || py > bottom)
+                continue;
+            ctx.beginPath(); ctx.moveTo(left - 5, py); ctx.lineTo(left, py); ctx.stroke();
+            ctx.fillText(tickLabel(t), left - 7, py);
+        }
+
+        ctx.font = "bold 13px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(self.axes.xLabel, (left + right) / 2, h - 4);
+        ctx.translate(14, (top + bottom) / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.textBaseline = "middle";
+        ctx.fillText(self.axes.yLabel, 0, 0);
+        ctx.restore();
     };
 
     this.getSvgText = function() {

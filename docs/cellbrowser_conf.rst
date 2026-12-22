@@ -518,12 +518,27 @@ Genome Browser Integration
    than the input file. Other files in the hub directory are not copied. A hub directory
    in the output that is a symlink to the input directory is left alone. A value without
    a slash is the name of a native track on genome.ucsc.edu (e.g. ``tabulaMuris``) and is
-   not checked.
+   not checked. Several hubs and native tracks can be given, separated by commas, the
+   Genome Browser link then opens all of them, and "Open in IGV" and the genome tracks
+   panel use the tracks of all the hubs.
 
    ::
 
       hubUrl = "hub/hub.txt"
       hubUrl = "http://cells.ucsc.edu/cortex-dev/hub/hub.txt"
+      hubUrl = "gtexGeneV8,gtexCov"
+      hubUrl = "hub/hub.txt,https://example.org/otherHub/hub.txt"
+
+``igvHubUrl``
+   A track hub for the genome tracks panel under the plot (``showIgv`` in ``cb.conf``)
+   only, for a dataset whose ``hubUrl`` is not a hub.txt but native tracks or a session
+   link. Paths and lists work like ``hubUrl`` and ``cbBuild`` checks and copies the hubs
+   the same way. The panel shows its bigWig and bigBed tracks; ``bigDataUrl`` can be a full URL,
+   e.g. a file under https://hgdownload.soe.ucsc.edu/gbdb/.
+
+   ::
+
+      igvHubUrl = "igvHub/hub.txt"
 
 ``ucscDb``
    UCSC assembly name of the track hub files, e.g. ``hg38``, ``hg19``, ``mm10``.

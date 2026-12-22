@@ -1,200 +1,420 @@
 #! /usr/bin/env python3
+"""Compare Cell Browser datasets between cells-test, cells-beta and the RR (cells).
 
-import argparse, threading, sys, tempfile, os
-from json import load
-from subprocess import Popen, PIPE
-import subprocess
+Everything is read from each dataset's dataset.json, the file cbBuild writes.
+Results are grouped by top-level directory, because that is what cbPush copies.
+"""
+
+import argparse, json, os, re, shutil, subprocess, sys, tempfile, textwrap
+from concurrent.futures import ThreadPoolExecutor
+
+TEST_DIR = "/usr/local/apache/htdocs-cells"
+BETA_DIR = "/usr/local/apache/htdocs-cells-beta"
+RR_HOST = "qateam@hgw0.soe.ucsc.edu"
+RR_DIR = "/usr/local/apache/htdocs-cells"
+RR_CACHE = "/data/tmp/datasetDiffs." + os.environ.get("USER", "unknown")
+
+# Fields that change whenever anything changes. They are not reported as
+# changes themselves; fileVersions is summarised as "inputs".
+DERIVED = {"md5", "datasets", "fileVersions", "firstBuildTime", "lastBuildTime",
+           "datasetCount", "hasFiles", "inDir"}
+# Facet/tag metadata. A dataset where only these changed is a "tags only" change.
+TAG_FIELDS = {"organisms", "unit", "diseases", "body_parts", "life_stages", "assays",
+              "projects", "domains", "sources", "tags", "sampleCount"}
 
 
-def threader(to_fetch, mach_djson, hidden):
-    """Use multithreading to grab contents of files."""
-    threads = [threading.Thread(target=fetch_data, args=(to_fetch[d], d, mach_djson, hidden)) for d in to_fetch]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+# ---------------------------------------------------------------- loading
 
-def fetch_data(loc, dname, out_dict, hidden):
-    """Loads a dataset.json file and saves its contents to out_dict; records hidden datasets."""
-    with open(loc, "r") as f:
-        djson = load(f)
-    out_dict[dname] = djson
-    if 'hide' in djson.values():
-        hidden.add(dname)
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"warning: cannot read {path}: {e}", file=sys.stderr)
+        return None
 
-def print_diffs(key, mach1_name, mach1_val, mach2_name, mach2_val):
-    """Print out values that differ between two machines."""
-    print(key, "\n", mach1_name + ": ", mach1_val, "\n", mach2_name + ": ", mach2_val)
+def scan_local(base):
+    """Return {datasetName: path-to-dataset.json} under base (root itself is '')."""
+    found = {}
+    for root, dirs, files in os.walk(base):
+        if "dataset.json" in files:
+            rel = os.path.relpath(root, base)
+            found["" if rel == "." else rel] = os.path.join(root, "dataset.json")
+    return found
 
-def process_dict(mach1_name, mach1_dict, mach2_name, mach2_dict):
-    """Processes a dictionary, printing out differing values if needed."""
-    for key in mach1_dict.keys():
-        mach1_val = mach1_dict[key]
-        mach2_val = mach2_dict[key]
-        if isinstance(mach1_val, dict):
-            process_dict(mach1_name, mach1_val, mach2_name, mach2_val)
+def fetch_rr():
+    """Copy every dataset.json from the RR into a per-user cache; return like scan_local."""
+    cmd = ["ssh", RR_HOST, f"cd {RR_DIR} && find . -name dataset.json"]
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    rels = sorted(line[2:] for line in out.split("\n") if line.startswith("./"))
+    os.makedirs(RR_CACHE, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", prefix="dsdiff_", dir=RR_CACHE, delete=False) as tmp:
+        tmp.write("\n".join(rels) + "\n")
+    try:
+        subprocess.run(["rsync", "-a", "--files-from=" + tmp.name,
+                        f"{RR_HOST}:{RR_DIR}/", RR_CACHE + "/data/"], check=True)
+    finally:
+        os.unlink(tmp.name)
+    found = {}
+    for rel in rels:
+        d = os.path.dirname(rel)
+        found[d] = os.path.join(RR_CACHE, "data", rel)
+    return found
+
+class Server:
+    def __init__(self, name, paths):
+        self.name = name
+        with ThreadPoolExecutor(16) as ex:
+            loaded = dict(zip(paths, ex.map(load_json, paths.values())))
+        self.ds = {k: v for k, v in loaded.items() if v is not None and k != ""}
+        self.root = loaded.get("")
+        self.listed = self._listed()
+
+    def _listed(self):
+        """Datasets reachable from the root dataset.json through 'datasets' lists."""
+        seen, todo = set(), [self.root]
+        while todo:
+            j = todo.pop()
+            for child in (j or {}).get("datasets", []):
+                name = child.get("name")
+                if name and name not in seen:
+                    seen.add(name)
+                    todo.append(self.ds.get(name))
+        return seen
+
+    def hidden(self, name):
+        return (self.ds.get(name) or {}).get("visibility") == "hide"
+
+    def status(self, name):
+        """'' for a normal dataset, else 'hidden' or 'unlisted' (a stray/backup copy)."""
+        if self.hidden(name):
+            return "hidden"
+        if name not in self.listed:
+            # under a hidden parent? then it is hidden too
+            parts = name.split("/")
+            for i in range(1, len(parts)):
+                if self.hidden("/".join(parts[:i])):
+                    return "hidden"
+            return "unlisted"
+        return ""
+
+
+# ---------------------------------------------------------------- diffing
+
+def short(v, width):
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    return s if width is None or len(s) <= width else s[:width - 3] + "..."
+
+def names(lst, key="name"):
+    return [x.get(key) for x in lst if isinstance(x, dict)]
+
+def summarize(field, old, new, width):
+    """One-line description of how a field changed."""
+    if old is None:
+        return f"added: {short(new, width)}"
+    if new is None:
+        return f"removed (was {short(old, width)})"
+    if isinstance(old, list) and isinstance(new, list) and old and isinstance(old[0], dict) \
+            and all("name" in x for x in old + new if isinstance(x, dict)):
+        on, nn = names(old), names(new)
+        added = [n for n in nn if n not in on]
+        removed = [n for n in on if n not in nn]
+        od = {x["name"]: x for x in old}
+        changed = [x["name"] for x in new if x["name"] in od and od[x["name"]] != x]
+        def lst(sign, xs):
+            if len(xs) > 6:
+                return f"{sign}{len(xs)} ({','.join(map(str, xs[:3]))},...)"
+            return sign + ",".join(map(str, xs))
+        bits = []
+        if added:   bits.append(lst("+", added))
+        if removed: bits.append(lst("-", removed))
+        if changed: bits.append(lst("~", changed))
+        if not bits and on != nn: bits.append("reordered")
+        return short(" ".join(bits), width)
+    if isinstance(old, dict) and isinstance(new, dict):
+        added = [k for k in new if k not in old]
+        removed = [k for k in old if k not in new]
+        changed = [k for k in new if k in old and old[k] != new[k]]
+        bits = []
+        if added:   bits.append(f"+{len(added)} keys")
+        if removed: bits.append(f"-{len(removed)} keys")
+        if changed: bits.append(f"{len(changed)} changed ({', '.join(map(str, changed[:4]))}{'...' if len(changed) > 4 else ''})")
+        return short(", ".join(bits) or "reordered", width)
+    if isinstance(old, list) and isinstance(new, list) and len(json.dumps(old)) > 80:
+        return f"{len(old)} -> {len(new)} items, contents differ"
+    return f"{short(old, width)} -> {short(new, width)}"
+
+def changed_inputs(old, new):
+    """Which cbBuild input files changed (by md5) according to fileVersions."""
+    old, new = old or {}, new or {}
+    out = []
+    for k in sorted(set(old) | set(new)):
+        a, b = old.get(k), new.get(k)
+        if (a or {}).get("md5") != (b or {}).get("md5"):
+            out.append(k)
+    return out
+
+class DatasetDiff:
+    def __init__(self, name, old, new):
+        self.name = name
+        self.fields = sorted(k for k in set(old) | set(new)
+                             if k not in DERIVED and old.get(k) != new.get(k))
+        self.rebuilt = old.get("lastBuildTime") != new.get("lastBuildTime")
+        self.became = None
+        if ("datasets" in old) != ("datasets" in new):
+            self.became = "now a collection" if "datasets" in new else "no longer a collection"
+        self.old_build = (old.get("lastBuildTime") or "")[:10]
+        self.new_build = (new.get("lastBuildTime") or "")[:10]
+        self.inputs = changed_inputs(old.get("fileVersions"), new.get("fileVersions"))
+        self.old, self.new = old, new
+
+    @property
+    def kind(self):
+        if self.rebuilt:
+            return "rebuilt"
+        if self.inputs or self.became:
+            return "config"     # e.g. a collection whose desc.conf changed
+        if not self.fields:
+            return "listing"        # only md5/children changed: a collection whose child changed
+        if set(self.fields) <= TAG_FIELDS:
+            return "tags"
+        return "config"
+
+class TopDiff:
+    """All differences under one top-level directory (one cbPush unit)."""
+    def __init__(self, top):
+        self.top = top
+        self.new = []        # dataset names only on the source
+        self.gone = []       # dataset names only on the destination
+        self.changed = []    # DatasetDiff
+        self.same = 0
+
+    def kinds(self):
+        return {d.kind for d in self.changed}
+
+    def category(self, src, dst):
+        if self.top in src.ds and self.top not in dst.ds:
+            return "new"
+        if self.top not in src.ds:
+            return "removed"
+        if self.new or self.gone or self.kinds() - {"tags", "listing"}:
+            return "changed"
+        if self.kinds() == {"listing"}:
+            return "listing"
+        return "tags"
+
+def compare(src, dst):
+    tops = {}
+    def top_of(n): return n.split("/")[0]
+    def get(n):
+        t = top_of(n)
+        if t not in tops:
+            tops[t] = TopDiff(t)
+        return tops[t]
+    for n in src.ds:
+        if n not in dst.ds:
+            get(n).new.append(n)
+        elif src.ds[n] != dst.ds[n]:
+            get(n).changed.append(DatasetDiff(n, dst.ds[n], src.ds[n]))
         else:
-            if mach1_val != mach2_val:
-                print_diffs(key, mach1_name, mach1_val, mach2_name, mach2_val)
-
-def compare_machines(mach1_dict, mach1_name, mach2_dict, mach2_name, verbose=False):
-    """
-    Prints datasets that differ between two machines. Highlights datasets that
-    exist on one machine but not the other. Verbose mode prints field-level diffs.
-    """
-    print(f'\nDatasets with diffs between {mach1_name} + {mach2_name}:')
-
-    # Sort the datasets alphabetically
-    sorted_datasets = sorted(mach2_dict.keys())
-
-    for dataset in sorted_datasets:
-        try:
-            if mach1_dict[dataset] != mach2_dict[dataset]:
-                print(dataset)
-                if verbose:
-                    for key in mach2_dict[dataset].keys():
-                        if isinstance(mach2_dict[dataset][key], dict):
-                            process_dict(mach2_name, mach2_dict[dataset][key], mach1_name, mach1_dict[dataset][key])
-                        else:
-                            try:
-                                val1 = mach1_dict[dataset][key]
-                                val2 = mach2_dict[dataset][key]
-                                if val1 != val2:
-                                    if key == "metaFields":
-                                        print(key, mach1_name + " and " + mach2_name + " differ")
-                                    else:
-                                        print_diffs(key, mach2_name, val2, mach1_name, val1)
-                            except KeyError:
-                                print(key, f'present on {mach1_name}, but not on {mach2_name} or vice versa')
-        except KeyError:
-            print(dataset, f'present on {mach1_name}, but not on {mach2_name} or vice versa')
+            get(n).same += 1
+    for n in dst.ds:
+        if n not in src.ds:
+            get(n).gone.append(n)
+    return {t: d for t, d in tops.items() if d.new or d.gone or d.changed}
 
 
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawDescriptionHelpFormatter,
-    description="Shows diffs between cells-test and cells-beta. By default shows only names.")
-parser.add_argument("-r", "--run", action='store_true',
-    help='run script to look for diffs')
-parser.add_argument("-s", "--stats", action='store_true',
-    help='print stats about the number of datasets/collections on each machine')
-parser.add_argument("-d", "--hidden", action='store_true',
-    help='print datasets that are hidden on each machine')
-parser.add_argument("-v", "--verbose", action='store_true',
-    help='print field-level diffs for datasets that differ')
-args = parser.parse_args()
+# ---------------------------------------------------------------- output
 
+def wrap_list(items, indent="    "):
+    width = shutil.get_terminal_size((120, 20)).columns
+    return textwrap.fill("  ".join(items), width=width, initial_indent=indent,
+                         subsequent_indent=indent, break_on_hyphens=False)
+
+def fmt_status(server, name):
+    s = server.status(name)
+    return f" [{s}]" if s else ""
+
+def field_counts(tdiffs):
+    c = {}
+    for td in tdiffs:
+        for d in td.changed:
+            for f in d.fields:
+                c[f] = c.get(f, 0) + 1
+    return sorted(c.items(), key=lambda x: -x[1])
+
+def print_dataset_detail(d, src, dst, level, indent="      "):
+    width = None if level >= 2 else max(40, shutil.get_terminal_size((120, 20)).columns - 30)
+    head = f"{indent}{d.name}{fmt_status(src, d.name)}"
+    if d.kind == "rebuilt":
+        head += f"  rebuilt {d.old_build or '?'} -> {d.new_build or '?'}"
+        if d.inputs:
+            head += f"; inputs changed: {', '.join(d.inputs)}"
+    elif d.inputs:
+        head += f"  inputs changed: {', '.join(d.inputs)}"
+    if d.became:
+        head += f"  ({d.became})"
+    if d.kind == "listing":
+        head += "  (collection: only its children/listing changed)"
+    print(head)
+    for f in d.fields:
+        print(f"{indent}    {f}: {summarize(f, d.old.get(f), d.new.get(f), width)}")
+
+def report(src, dst, tdiffs, args):
+    level = args.verbose
+    pat = re.compile(args.match) if args.match else None
+    if pat:
+        tdiffs = {t: d for t, d in tdiffs.items() if pat.search(t)}
+    groups = {"new": [], "removed": [], "changed": [], "tags": [], "listing": []}
+    for t in sorted(tdiffs):
+        groups[tdiffs[t].category(src, dst)].append(tdiffs[t])
+
+    if args.list:
+        for td in groups[args.list]:
+            print(td.top)
+        return
+
+    nds = sum(len(d.changed) for d in tdiffs.values())
+    print(f"\n=== {src.name} -> {dst.name} ===")
+    print(f"{len(tdiffs)} top-level dirs differ ({nds} datasets changed, "
+          f"{sum(len(d.new) for d in tdiffs.values())} only on {src.name}, "
+          f"{sum(len(d.gone) for d in tdiffs.values())} only on {dst.name})")
+
+    # 1. brand-new top-level dirs
+    new = groups["new"]
+    if new:
+        vis = [d for d in new if src.status(d.top) == ""]
+        hid = [d for d in new if src.status(d.top) != ""]
+        print(f"\nNEW on {src.name} ({len(new)}: {len(vis)} visible, {len(hid)} hidden)")
+        for d in vis:
+            n = len(d.new)
+            print(f"    {d.top}" + (f"  ({n} datasets)" if n > 1 else ""))
+        if hid:
+            if level >= 1:
+                print("  hidden:")
+                for d in hid:
+                    n = len(d.new)
+                    print(f"    {d.top}" + (f"  ({n} datasets)" if n > 1 else ""))
+            else:
+                print(f"  + {len(hid)} hidden (use -v to list)")
+
+    # 2. dirs gone from the source but still on the destination
+    if groups["removed"]:
+        print(f"\nONLY on {dst.name}, not on {src.name} ({len(groups['removed'])})")
+        print(wrap_list([d.top for d in groups["removed"]]))
+
+    # 3. real changes
+    ch = groups["changed"]
+    if ch:
+        print(f"\nCHANGED ({len(ch)}) -- rebuilt, config edits, or datasets added/removed inside")
+        for td in ch:
+            reb = [d for d in td.changed if d.kind == "rebuilt"]
+            cfg = [d for d in td.changed if d.kind == "config"]
+            tag = [d for d in td.changed if d.kind == "tags"]
+            bits = []
+            if td.new:  bits.append(f"{len(td.new)} new")
+            if td.gone: bits.append(f"{len(td.gone)} removed")
+            if reb:
+                dates = sorted({d.new_build for d in reb if d.new_build})
+                bits.append(f"{len(reb)} rebuilt" + (f" ({dates[-1]})" if dates else ""))
+            if cfg:
+                fs = sorted({f for d in cfg for f in d.fields if f not in TAG_FIELDS}
+                            | {"in:" + i for d in cfg for i in d.inputs})
+                bits.append(f"{len(cfg)} config ({', '.join(fs[:5])}{'...' if len(fs) > 5 else ''})")
+            if tag:
+                bits.append(f"{len(tag)} tags-only")
+            st = fmt_status(src, td.top) if td.top in src.ds else ""
+            print(f"    {td.top}{st}: " + "; ".join(bits))
+            if level >= 1:
+                for n in sorted(td.new):
+                    print(f"      + {n}{fmt_status(src, n)}")
+                for n in sorted(td.gone):
+                    print(f"      - {n}{fmt_status(dst, n)}")
+                for d in sorted(td.changed, key=lambda x: x.name):
+                    if d.kind in ("rebuilt", "config") or level >= 2:
+                        print_dataset_detail(d, src, dst, level)
+
+    # 4. tags-only and listing-only dirs, collapsed
+    tg = groups["tags"]
+    if tg:
+        print(f"\nTAGS ONLY ({len(tg)} dirs) -- only facet fields changed "
+              f"({', '.join(sorted(TAG_FIELDS))})")
+        print("  fields: " + ", ".join(f"{f} x{c}" for f, c in field_counts(tg)))
+        if level >= 1:
+            for td in tg:
+                print(f"    {td.top}{fmt_status(src, td.top)}  ({len(td.changed)} datasets)")
+                if level >= 2:
+                    for d in sorted(td.changed, key=lambda x: x.name):
+                        print_dataset_detail(d, src, dst, level)
+        else:
+            print(wrap_list([td.top for td in tg]))
+    if groups["listing"]:
+        print(f"\nLISTING ONLY ({len(groups['listing'])}) -- collection md5/child list changed, nothing else")
+        print(wrap_list([d.top for d in groups["listing"]]))
+
+    if tdiffs and level == 0:
+        print("\n(-v for per-dataset fields, -vv for full values, -m REGEX to limit to some dirs)")
+
+
+def print_stats(servers):
+    print("\n=== counts ===")
+    print(f"{'':12}{'top-level':>10}{'datasets':>10}{'hidden':>8}{'unlisted':>10}")
+    for s in servers:
+        top = sum(1 for n in s.ds if "/" not in n)
+        hid = sum(1 for n in s.ds if s.status(n) == "hidden")
+        unl = sum(1 for n in s.ds if s.status(n) == "unlisted")
+        print(f"{s.name:12}{top:>10}{len(s.ds):>10}{hid:>8}{unl:>10}")
 
 def main():
+    p = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__ + textwrap.dedent("""
+        Output is grouped by top-level directory (what cbPush copies):
+          NEW        top-level dir only on the source
+          ONLY on    top-level dir only on the destination
+          CHANGED    something was rebuilt, a config field changed, or a
+                     dataset was added/removed inside the dir
+          TAGS ONLY  only facet fields changed (organisms, unit, ...)
+          LISTING    only a collection's md5/children list changed
+        Status markers: [hidden] = visibility=hide (or under a hidden
+        collection); [unlisted] = not reachable from the root dataset.json,
+        usually a stray backup copy (old/, update_YYYY-MM-DD/).
+        """))
+    p.add_argument("-r", "--run", action="store_true", help="run the comparison")
+    p.add_argument("-v", "--verbose", action="count", default=0,
+                   help="-v: one line per changed field; -vv: also tags-only datasets, untruncated values")
+    p.add_argument("-m", "--match", metavar="REGEX",
+                   help="only report top-level dirs matching REGEX, e.g. -m '^tabula'")
+    p.add_argument("-l", "--list", choices=["new", "removed", "changed", "tags", "listing"],
+                   help="only print the top-level dir names in one group (test -> beta), one per line, "
+                        "e.g. cbPush \"$(datasetDiffs -r --no-rr -l tags)\"")
+    p.add_argument("--no-rr", action="store_true", help="skip the cells-beta -> RR comparison (no ssh)")
+    p.add_argument("-s", "--stats", action="store_true", help="print dataset counts per server")
+    p.add_argument("-d", "--hidden", action="store_true", help="list hidden top-level dirs on each server")
+    args = p.parse_args()
     if not args.run:
-        parser.print_help(sys.stderr)
-        exit(1)
+        p.print_help(sys.stderr)
+        sys.exit(1)
 
-    ct_hide = set()
-    ct_djson = dict()
-    ct_loc = dict()
-    ct_base = "/usr/local/apache/htdocs-cells/"
-    bash_cmd = 'find ' + ct_base + ' -name dataset.json | cut -f6- -d "/" | sed "s/\/dataset.json//g" | sort'
-    p = Popen([bash_cmd], shell=True, stdout=PIPE, stderr=PIPE)
-    cmdout, cmderr = p.communicate()
-    ct_datasets = set(cmdout.decode().strip().split('\n'))
-    ct_datasets.remove('dataset.json')
-    for dname in ct_datasets:
-        ct_loc[dname] = ct_base + dname + "/dataset.json"
-    threader(ct_loc, ct_djson, ct_hide)
-
-    cb_hide = set()
-    cb_djson = dict()
-    cb_loc = dict()
-    cb_base = '/usr/local/apache/htdocs-cells-beta/'
-    bash_cmd = 'find ' + cb_base + ' -name dataset.json | cut -f6- -d "/" | sed "s/\/dataset.json//g" | sort'
-    p = Popen([bash_cmd], shell=True, stdout=PIPE, stderr=PIPE)
-    cmdout, cmderr = p.communicate()
-    cb_datasets = set(cmdout.decode().strip().split('\n'))
-    cb_datasets.remove('dataset.json')
-    for dname in cb_datasets:
-        cb_loc[dname] = cb_base + dname + "/dataset.json"
-    threader(cb_loc, cb_djson, cb_hide)
-
-    rr_hide = set()
-    rr_djson = dict()
-    rr_datasets = set()
-    rr_paths = dict()
-    cmd = ['ssh', 'qateam@hgw0.soe.ucsc.edu', 'find', ct_base, '-name',
-        'dataset.json', '|', 'cut', '-f', '6-', '-d', '"/"']
-    p = Popen(cmd, shell=False, stdout=PIPE, stderr=PIPE)
-    cmdout, cmderr = p.communicate()
-    rr_files = set(cmdout.decode().rstrip().split('\n'))
-
-    with tempfile.NamedTemporaryFile(prefix='cb_', delete=False) as tmp:
-        tmp.write(cmdout)
-        tmp.flush()
-        tmp_name = tmp.name
-
-    rr_base = '/data/tmp/cb_tmp_new'
-    os.makedirs(rr_base, exist_ok=True)
-    rsync_cmd = ['rsync', '--files-from=' + tmp_name,
-        'qateam@hgw0.soe.ucsc.edu:/usr/local/apache/htdocs-cells/', rr_base]
-    print("running ", rsync_cmd)
-    subprocess.run(rsync_cmd, check=True)
-    os.unlink(tmp_name)
-
-    for fname in rr_files:
-        fsplit = fname.strip().split('/')
-        dname = '/'.join(fsplit[:-1])
-        if dname != '':
-            dpath = rr_base + '/' + dname + '/dataset.json'
-            rr_paths[dname] = dpath
-            rr_datasets.add(dname)
-    threader(rr_paths, rr_djson, rr_hide)
-
-    if args.hidden:
-        if ct_hide:
-            print("cells-test hidden datasets:")
-            for dataset in sorted(ct_hide):
-                print(dataset)
-            print("\n")
-        if cb_hide:
-            print("cells-beta hidden datasets:")
-            for dataset in sorted(cb_hide):
-                print(dataset)
-            print("\n")
-        if rr_hide:
-            print("cells hidden datasets:")
-            for dataset in sorted(rr_hide):
-                print(dataset)
-            print("\n")
-
-    dev_only = sorted(x for x in ct_datasets.difference(cb_datasets) if "/" not in x)
-    if dev_only:
-        print("Datasets on cells-test only:")
-        for dataset in dev_only:
-            print(dataset)
-        print("\n")
-
-    beta_only = sorted(x for x in cb_datasets.difference(rr_datasets) if "/" not in x)
-    if beta_only:
-        print("Datasets on cells-beta, but not on RR:")
-        for dataset in beta_only:
-            print(dataset)
-        print("\n")
-
-    compare_machines(ct_djson, "cells-test", cb_djson, "cells-beta", args.verbose)
-    compare_machines(cb_djson, "cells-beta", rr_djson, "cells", args.verbose)
-
-    ct_top = set(x for x in ct_datasets if "/" not in x)
-    cb_top = set(x for x in cb_datasets if "/" not in x)
-    rr_top = set(x for x in rr_datasets if "/" not in x)
+    test = Server("cells-test", scan_local(TEST_DIR))
+    beta = Server("cells-beta", scan_local(BETA_DIR))
+    servers = [test, beta]
+    rr = None
+    if not args.no_rr:
+        rr = Server("cells", fetch_rr())
+        servers.append(rr)
 
     if args.stats:
-        print("Num of top-level datasets/collections")
-        print("\tcells-test:", len(ct_top))
-        print("\tcells-beta:", len(cb_top))
-        print("\tcells:", len(rr_top))
-        print("Num of datasets (including those in collections):")
-        print("\tcells-test:", len(ct_datasets))
-        print("\tcells-beta:", len(cb_datasets))
-        print("\tcells:", len(rr_datasets))
+        print_stats(servers)
+    if args.hidden:
+        for s in servers:
+            hid = sorted(n for n in s.ds if "/" not in n and s.status(n) == "hidden")
+            print(f"\n{s.name} hidden top-level dirs ({len(hid)}):")
+            print(wrap_list(hid))
 
+    report(test, beta, compare(test, beta), args)
+    if rr and not args.list:
+        report(beta, rr, compare(beta, rr), args)
 
 if __name__ == "__main__":
     main()

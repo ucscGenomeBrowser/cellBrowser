@@ -3268,6 +3268,7 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
         ofh.write("\n")
         missGeneIds = set()
         symFixed = set()
+        idFixed = set()
         for row in rows:
             row[2] = "%0.5E" % row[2] # limit score to 5 digits
             geneId = row[0]
@@ -3286,13 +3287,18 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
                     # the marker file may be using symbols against an
                     # accession-keyed matrix -- translate rather than drop
                     altId = symToMatrixId.get(geneId)
-                    if altId is None:
+                    if altId is not None:
+                        symFixed.add(geneId)
+                    elif row[1] in matrixGeneIds:
+                        # "id|symbol" markers against a symbol-keyed matrix, e.g. gtex8
+                        altId = row[1]
+                        idFixed.add(geneId)
+                    else:
                         missGeneIds.add(geneId)
                         continue
                     row[0] = altId
                     if not row[1]:
                         row[1] = geneId
-                    symFixed.add(geneId)
 
             ofh.write("\t".join(row))
             ofh.write("\n")
@@ -3302,6 +3308,10 @@ def splitMarkerTable(filename, geneToSym, matrixGeneIds, outDir, isAtac,
                 "matrix is keyed by accession. They were matched up automatically. "
                 "Consider rewriting the marker file to use the matrix identifiers." %
                 (filename, clusterName, len(symFixed)))
+
+        if len(idFixed)!=0:
+            logging.info("%s, cluster '%s': %d marker genes are not in the matrix under their ID but under "
+                "their symbol, the symbol is used." % (filename, clusterName, len(idFixed)))
 
         if len(missGeneIds)!=0:
             # Losing EVERY gene is never a data quirk, it means the marker file
@@ -3639,23 +3649,29 @@ def hubLocalFiles(hubFname):
                     addFile(genomesDir, val)
     return found, missing
 
-def checkCopyHub(inDir, hubUrl, outDir):
-    """ For a relative hubUrl: make sure that the hub exists, and copy hub.txt and all files it
-    refers to into the output directory if they are missing or older there. Aborts if the hub file
-    is neither in the input nor in the output directory. Absolute URLs are not checked, and neither are
-    values without a slash: these are track names on genome.ucsc.edu, see makeHubUrl() in cellBrowser.js """
+def checkCopyHub(inDir, hubUrls, outDir, confKey="hubUrl"):
+    """ hubUrls is a comma-separated list. For each relative hub path: make sure that the hub exists, and copy
+    hub.txt and all files it refers to into the output directory if they are missing or older there. Aborts if
+    the hub file is neither in the input nor in the output directory. Absolute URLs are not checked, and neither
+    are values without a slash: these are track names on genome.ucsc.edu, see makeHubUrl() in cellBrowser.js """
+    if not hubUrls or "genome.ucsc.edu/s/" in hubUrls:
+        return
+    for hubUrl in hubUrls.split(","):
+        checkCopyOneHub(inDir, hubUrl.strip(), outDir, confKey)
+
+def checkCopyOneHub(inDir, hubUrl, outDir, confKey):
     if not hubUrl or "/" not in hubUrl or "://" in hubUrl or hubUrl.startswith("/"):
         return
     inHub = os.path.normpath(join(inDir, hubUrl))
     outHub = os.path.normpath(join(outDir, hubUrl))
     if not isfile(inHub):
         if isfile(outHub):
-            logging.warning("hubUrl=%s: %s does not exist, but the output directory has %s. "
-                "Not checking the track hub files." % (hubUrl, inHub, outHub))
+            logging.warning("%s=%s: %s does not exist, but the output directory has %s. "
+                "Not checking the track hub files." % (confKey, hubUrl, inHub, outHub))
             return
-        errAbort("hubUrl=%s in cellbrowser.conf: the track hub file %s does not exist, and it is also not in "
+        errAbort("%s=%s in cellbrowser.conf: the track hub file %s does not exist, and it is also not in "
             "the output directory as %s. Fix the path, it is relative to the directory of cellbrowser.conf." % \
-            (hubUrl, inHub, outHub))
+            (confKey, hubUrl, inHub, outHub))
 
     inFnames, missing = hubLocalFiles(inHub)
     inHubDir, outHubDir = dirname(inHub), dirname(outHub)
@@ -4246,7 +4262,8 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
         return
     # same fallback cbData.js's getDefaultColorField() uses: clusterField is old-dataset
     # backwards-compat, most datasets only set defColorField
-    clusterField = outConf.get("clusterField") or outConf.get("defColorField")
+    # the meta.tsv header, e.g. "Tissue Type|SMTS"; the cache records the name the browser uses, "TissueType"
+    clusterField = inConf.get("clusterField") or inConf.get("defColorField")
     quickGenes = outConf.get("quickGenes")
     if not clusterField or not quickGenes:
         return
@@ -4345,7 +4362,7 @@ def computeDotplotCache(datasetDir, inConf, outConf, sampleNames):
 
     outFname = join(datasetDir, "dotplotCache.json")
     with open(outFname, "w") as ofh:
-        json.dump({"clusterField": clusterField, "genes": cache}, ofh)
+        json.dump({"clusterField": confFieldName(clusterField), "genes": cache}, ofh)
     outConf["dotplotCache"] = "dotplotCache.json"
     logging.info("Wrote dot plot cache for %d genes to %s" % (len(cache), outFname))
 
@@ -4464,7 +4481,7 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
         hasLabels = True
         clusterLabelField = inConf["labelField"]
         labelVec, labelVals = parseTsvColumn(outMeta, clusterLabelField)
-        outConf["labelField"] = clusterLabelField
+        outConf["labelField"] = confFieldName(clusterLabelField)
 
     outFnames = []
     coordConf = []
@@ -4565,7 +4582,8 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
         coordConf.append( coordInfo )
 
     outConf["coords"] = coordConf
-    copyConf(inConf, outConf, "labelField")
+    if "labelField" in inConf:
+        outConf["labelField"] = confFieldName(inConf["labelField"])
     copyConf(inConf, outConf, "useTwoBytes")
     copyConf(inConf, outConf, "useRaw")
     return outFnames, labelVals
@@ -4766,6 +4784,14 @@ def getFileVersion(fname):
     data["mtime"] = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(getmtime(fname)))
     return data
 
+def confFieldName(fieldName):
+    """ a meta.tsv column header like 'Tissue Type|SMTS' (label|description) as the field name that the
+    frontend knows, 'TissueType'. Since the headers are no longer stripped at the "|", a labelField given as the
+    full header reached dataset.json unchanged and the browser could not find the field. """
+    if fieldName is None or "|" not in fieldName:
+        return fieldName
+    return sanitizeName(fieldName.split("|")[0])
+
 def checkFieldNames(outConf, fieldNames, validFieldNames, metaConf, labelField):
     " make sure that all fieldNames in outConf are valid field names. errAbort is not. "
     for fn in fieldNames:
@@ -4831,6 +4857,9 @@ def convertMeta(inDir, inConf, outConf, outDir, finalMetaFname):
     labelField = outConf.get("labelField")
     checkFieldNames(outConf, ["violinField", "clusterField", "defColorField", "labelField", "sampleField"], validFieldNames, \
             fieldConf, labelField)
+    for fn in ["violinField", "clusterField", "defColorField", "labelField", "sampleField"]:
+        if fn in outConf:
+            outConf[fn] = confFieldName(outConf[fn])
 
     useLongLongMeta = indexMeta(finalMetaFname, metaIdxFname)
     if useLongLongMeta:
@@ -5282,6 +5311,7 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
     checkConfig(inConf, isTopLevel)
     # before anything is written, so a wrong hubUrl does not leave a half-converted dataset behind
     checkCopyHub(inDir, inConf.get("hubUrl"), datasetDir)
+    checkCopyHub(inDir, inConf.get("igvHubUrl"), datasetDir, "igvHubUrl")
 
     inMatrixFname = getExprMatrixFname(inConf)
 
@@ -5377,7 +5407,7 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
 
     # a few settings are passed through to the Javascript as they are
     for tag in ["shortLabel", "radius", "alpha", "priority", "tags", "sampleDesc", "featDesc", "geneLabel",
-        "clusterField", "defColorField", "xenaPhenoId", "xenaId", "hubUrl", "showLabels", "ucscDb",
+        "clusterField", "defColorField", "xenaPhenoId", "xenaId", "hubUrl", "igvHubUrl", "showLabels", "ucscDb",
         "unit", "violinField", "visibility", "coordLabel", "lineWidth", "hideDataset", "hideDownload",
         "metaBarWidth", "supplFiles", "defQuantPal", "defCatPal", "clusterPngDir", "wrangler", "shepherd",
         "binStrategy", "split", "display",
@@ -5389,6 +5419,9 @@ def convertDataset(inDir, inConf, outConf, datasetDir, redo, isTopLevel):
         "facets", "multiModal", "showHeatmap", "perturbationField", "sampleField",
         ]:
         copyConf(inConf, outConf, tag)
+    for tag in ["clusterField", "defColorField", "violinField", "sampleField"]:
+        if tag in outConf:
+            outConf[tag] = confFieldName(outConf[tag])
 
     checkSampleField(outConf)
 

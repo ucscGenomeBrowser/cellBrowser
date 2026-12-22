@@ -1293,3 +1293,15 @@ th[role=columnheader]:not(.no-sort):hover:after {
     cursor: pointer; color: #aaa; font-weight: bold;
 }
 #tpDebugBar .tpDebugClose:hover { color: #fff; }
+
+/* the X and Y axis pickers at the top of the two-value plot, below the split screen watermark */
+.tpTwoValBar { position: absolute; top: 40px; left: 45px; z-index: 20; display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.tpTwoValBar label { font-weight: bold; margin: 0 0 0 8px; white-space: nowrap; }
+.tpTwoValBar label:first-child { margin-left: 0; }
+.tpTwoValBar .selectize-control { width: 150px; }
+.tpTwoValBar button { padding: 1px 6px; }
+
+/* genome tracks panel (igv.js) under the plot */
+#tpTrkPane { position: absolute; display: flex; flex-direction: column; background: white; border-top: 1px solid #bbb; z-index: 10; }
+#tpTrkResizer { flex: none; height: 6px; cursor: row-resize; background: #e4e4e4; }
+.tpTrkDim { color: #666; }

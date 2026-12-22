@@ -12,6 +12,12 @@ release reaches users without a Cell Browser code release. hg38 uses MANE
 from hgdownload, which otto already keeps current, so only its manifest entry
 is written here.
 
+Each assembly also gets a track with all transcripts, which the panel shows
+collapsed for RNA-seq datasets: exons that only some transcripts use are
+visible. Where hgdownload has the full GENCODE bigBed of the same version
+(hg38, hg19, mm39) the manifest points to it, otherwise it is built here from
+the same table as the gene track, all transcripts colored by type.
+
 Which transcript is kept:
   GENCODE  per gene ID: the Ensembl_canonical tag, then appris_principal_1
            (older releases, e.g. mm10's last one M25, have no canonical tag),
@@ -36,7 +42,7 @@ behind.
   cbIgvGenes -f mm39        rebuild mm39 even if unchanged
 """
 
-import argparse, json, os, re, subprocess, sys, tempfile
+import argparse, copy, json, os, re, subprocess, sys, tempfile, urllib.request
 
 OUTDIR = "/usr/local/apache/htdocs-cells/genes/igv"
 BETADIR = "/usr/local/apache/htdocs-cells-beta/genes/igv"
@@ -54,7 +60,14 @@ ASSEMBLIES = {
     "danRer11": ("ncbiRefSeq", "NCBI RefSeq"),
 }
 
+# the transcripts tracks: hg38 has only these, its gene track is MANE
+TX_ASSEMBLIES = dict(ASSEMBLIES, hg38=("gencode", "GENCODE"))
+
 HGDOWNLOAD = "https://hgdownload.soe.ucsc.edu"
+# the full GENCODE bigBed of the Genome Browser, e.g. gencodeV50.bb, gencodeV50lift37.bb, gencodeVM39.bb
+TX_REMOTE = HGDOWNLOAD+"/gbdb/%s/gencode/gencode%s.bb"
+# colors of the transcripts built here, as in the Genome Browser's gene tracks
+TX_COLORS = {"coding": "12,12,120", "noncoding": "0,100,0", "pseudogene": "255,51,255"}
 MANE = {"name": "MANE", "url": HGDOWNLOAD+"/gbdb/hg38/mane/mane.bb",
         "trix": HGDOWNLOAD+"/gbdb/hg38/mane/mane.ix", "labelField": "geneName2"}
 MANE_README = "/gbdb/hg38/mane/README_versions.txt"
@@ -64,7 +77,7 @@ MIN_KEEP = 0.8
 MIN_GENES = 10000
 
 AS_FILE = """table cbGene
-"Cell Browser gene model, one transcript per gene"
+"Cell Browser gene model"
     (
     string chrom;       "Chromosome"
     uint   chromStart;  "Start position"
@@ -74,7 +87,7 @@ AS_FILE = """table cbGene
     char[1] strand;     "+ or -"
     uint   thickStart;  "Start of the coding region"
     uint   thickEnd;    "End of the coding region"
-    uint   reserved;    "Not used"
+    uint   reserved;    "Color by transcript type, all-transcripts tracks only"
     int    blockCount;  "Number of exons"
     int[blockCount] blockSizes;  "Exon sizes"
     int[blockCount] chromStarts; "Exon starts relative to chromStart"
@@ -113,36 +126,37 @@ def tableTime(db, table):
         raise Exception("%s.%s: no such table or no update time" % (db, table))
     return rows[0][0].split()[0]
 
-def sourceOf(db):
+def sourceOf(db, assemblies=ASSEMBLIES):
     " (version, file base name, label) of the current source of an assembly "
-    kind, label = ASSEMBLIES[db]
+    kind, label = assemblies[db]
     if kind.startswith("gencode"):
         ver = gencodeVersion(db, kind)
         verLabel = ver[1:]   # 50lift37, M39
-        return ver, "%s.gencode-%s" % (db, verLabel), "%s %s" % (label, verLabel)
+        # the label keeps the V, so 50 reads as a version, not a count
+        return ver, "%s.gencode-%s" % (db, verLabel), "%s %s" % (label, ver)
     date = tableTime(db, kind)
     return date, "%s.%s-%s" % (db, kind, date), label
 
 def gencodeRows(db, ver):
-    " (key, rank, gene) per transcript; key is the gene ID "
-    q = ("select a.geneName,a.geneId,%s,group_concat(t.tag) from wgEncodeGencodeComp%s c "
+    " (key, rank, symbol, gene ID, genePred columns, transcript type) per transcript; key is the gene ID "
+    q = ("select a.geneName,a.geneId,%s,group_concat(t.tag),a.transcriptType from wgEncodeGencodeComp%s c "
          "join wgEncodeGencodeAttrs%s a on a.transcriptId=c.name "
          "left join wgEncodeGencodeTag%s t on t.transcriptId=c.name and t.tag in ('Ensembl_canonical','appris_principal_1') "
          "group by c.name") % (",".join("c."+c for c in GP_COLS.split(",")), ver, ver, ver)
     for r in sqlRows(db, q):
-        sym, geneId, gp, tags = r[0], r[1], r[2:10], r[10]
+        sym, geneId, gp, tags, txType = r[0], r[1], r[2:10], r[10], r[11]
         rank = ("Ensembl_canonical" in tags, "appris_principal_1" in tags)
-        yield geneId, rank, sym, geneId, gp
+        yield geneId, rank, sym, geneId, gp, txType
 
 def refSeqRows(db, table):
-    " (key, rank, gene) per transcript; key is the symbol "
+    " (key, rank, symbol, accession, genePred columns, transcript type) per transcript; key is the symbol "
     order = {"NM_": 4, "NR_": 3, "XM_": 2, "XR_": 1}
     for r in sqlRows(db, "select name2,name,%s from %s" % (GP_COLS, table)):
         sym, acc, gp = r[0], r[1], r[2:10]
         rank = (order.get(acc[:3], 0), "_" not in gp[0])
-        yield sym, rank, sym, acc, gp
+        yield sym, rank, sym, acc, gp, ""
 
-def toBed(sym, geneId, gp):
+def toBed(sym, geneId, gp, rgb=0):
     " BED12+1 fields from genePred columns "
     chrom, strand, txStart, txEnd, cdsStart, cdsEnd, exonStarts, exonEnds = gp
     txStart = int(txStart)
@@ -150,14 +164,14 @@ def toBed(sym, geneId, gp):
     ends = [int(x) for x in exonEnds.rstrip(",").split(",")]
     # bigBed names and trix words split on whitespace; a few symbols have a space ("si: ch211-...")
     sym = re.sub(r"\s", "", sym)
-    return [chrom, txStart, int(txEnd), sym, 0, strand, int(cdsStart), int(cdsEnd), 0, len(starts),
+    return [chrom, txStart, int(txEnd), sym, 0, strand, int(cdsStart), int(cdsEnd), rgb, len(starts),
             ",".join(str(e-s) for s, e in zip(starts, ends)),
             ",".join(str(s-txStart) for s in starts), geneId]
 
 def pickGenes(rows):
     " one BED line per gene: the transcript with the best rank, then coding, longest CDS, longest transcript "
     best = {}
-    for key, rank, sym, geneId, gp in rows:
+    for key, rank, sym, geneId, gp, txType in rows:
         cdsLen = int(gp[5])-int(gp[4])
         score = rank + (cdsLen>0, cdsLen, int(gp[3])-int(gp[2]))
         if key not in best or score>best[key][0]:
@@ -166,13 +180,19 @@ def pickGenes(rows):
     beds.sort(key=lambda b: (b[0], b[1]))
     return beds
 
-def build(db, ver, tmpDir, base):
-    " write base.bb/.ix/.ixx into tmpDir, return the gene count "
-    kind = ASSEMBLIES[db][0]
-    rows = gencodeRows(db, ver) if kind.startswith("gencode") else refSeqRows(db, kind)
-    beds = pickGenes(rows)
+def sourceRows(db, ver, assemblies=ASSEMBLIES):
+    kind = assemblies[db][0]
+    return gencodeRows(db, ver) if kind.startswith("gencode") else refSeqRows(db, kind)
 
+def txColor(gp, txType):
+    if "pseudogene" in txType:
+        return TX_COLORS["pseudogene"]
+    return TX_COLORS["coding"] if int(gp[5])>int(gp[4]) else TX_COLORS["noncoding"]
+
+def writeBigBed(db, tmpDir, base, beds, extraIndex):
+    " write base.bb into tmpDir from BED12+1 lines "
     p = os.path.join(tmpDir, base)
+    beds.sort(key=lambda b: (b[0], b[1]))
     with open(p+".bed", "w") as f:
         for b in beds:
             f.write("\t".join(str(x) for x in b)+"\n")
@@ -182,8 +202,15 @@ def build(db, ver, tmpDir, base):
     asPath = os.path.join(tmpDir, "cbGene.as")
     with open(asPath, "w") as f:
         f.write(AS_FILE)
-    subprocess.run([BINDIR+"/bedToBigBed", "-type=bed12+1", "-as="+asPath, "-tab", "-extraIndex=name",
-        p+".bed", p+".sizes", p+".bb"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run([BINDIR+"/bedToBigBed", "-type=bed12+1", "-as="+asPath, "-tab"] +
+        (["-extraIndex=name"] if extraIndex else []) +
+        [p+".bed", p+".sizes", p+".bb"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+def build(db, ver, tmpDir, base):
+    " write base.bb/.ix/.ixx into tmpDir, return the gene count "
+    beds = pickGenes(sourceRows(db, ver))
+    writeBigBed(db, tmpDir, base, beds, True)
+    p = os.path.join(tmpDir, base)
 
     # trix: the symbol, findable by itself and by its gene ID without the version
     words = set()
@@ -193,6 +220,28 @@ def build(db, ver, tmpDir, base):
         f.write("\n".join(sorted(words))+"\n")
     subprocess.run([BINDIR+"/ixIxx", p+".ixInput", p+".ix", p+".ixx"], check=True)
     return len(beds)
+
+def txLabel(db, ver, label):
+    " the transcripts track's name, e.g. GENCODE V50 Transcripts "
+    return label+" Transcripts"
+
+def buildTx(db, ver, tmpDir, base):
+    " write base.bb with all transcripts into tmpDir, return the transcript count "
+    beds = [toBed(sym, geneId, gp, txColor(gp, txType))
+        for key, rank, sym, geneId, gp, txType in sourceRows(db, ver, TX_ASSEMBLIES)]
+    writeBigBed(db, tmpDir, base, beds, False)
+    return len(beds)
+
+def remoteTx(db, ver):
+    " the URL of the Genome Browser's full GENCODE bigBed of this version, or None "
+    if not TX_ASSEMBLIES[db][0].startswith("gencode"):
+        return None
+    url = TX_REMOTE % (db, ver)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as resp:
+            return url if resp.status==200 else None
+    except OSError:
+        return None
 
 def maneEntry():
     " the hg38 entry, with the MANE version from gbdb when it can be read "
@@ -223,43 +272,64 @@ def writeJson(path, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("dbs", nargs="*", help="assemblies to look at, default: all of "+" ".join(ASSEMBLIES))
+    parser.add_argument("dbs", nargs="*", help="assemblies to look at, default: all of "+" ".join(TX_ASSEMBLIES))
     parser.add_argument("-o", "--outDir", default=OUTDIR, help="output directory, default %(default)s")
     parser.add_argument("-f", "--force", action="store_true", help="rebuild even if the source did not change")
     parser.add_argument("-n", "--dryRun", action="store_true", help="only show what would be rebuilt")
     args = parser.parse_args()
 
     for db in args.dbs:
-        if db not in ASSEMBLIES:
-            parser.error("unknown assembly %s, known: %s" % (db, " ".join(ASSEMBLIES)))
-    dbs = args.dbs or list(ASSEMBLIES)
+        if db not in TX_ASSEMBLIES:
+            parser.error("unknown assembly %s, known: %s" % (db, " ".join(TX_ASSEMBLIES)))
+    dbs = args.dbs or list(TX_ASSEMBLIES)
 
     outDir = args.outDir
     manPath = os.path.join(outDir, MANIFEST)
     old = readManifest(manPath)
-    new = dict(old)
+    new = copy.deepcopy(old)
     new["hg38"] = maneEntry()
+    if "transcripts" in old.get("hg38", {}):
+        new["hg38"]["transcripts"] = old["hg38"]["transcripts"]
 
-    todo = []
+    def isCurrent(entry, ver):
+        return entry.get("version")==ver and ("url" in entry or os.path.exists(os.path.join(outDir, entry.get("file", ""))))
+
+    todo = []   # gene tracks
+    todoTx = [] # transcripts tracks
     failed = []
     for db in dbs:
         try:
-            ver, base, label = sourceOf(db)
+            if db in ASSEMBLIES:
+                ver, base, label = sourceOf(db)
+                prev = old.get(db, {})
+                if args.force or not isCurrent(prev, ver):
+                    todo.append((db, ver, base, label))
+                    print("%s: %s -> %s" % (db, prev.get("version", "none"), ver))
+                elif prev.get("name")!=label:
+                    new[db]["name"] = label
+                    print("%s: renamed to %s" % (db, label))
+            ver, base, label = sourceOf(db, TX_ASSEMBLIES)
+            label = txLabel(db, ver, label)
+            prev = old.get(db, {}).get("transcripts", {})
+            if args.force or not isCurrent(prev, ver):
+                todoTx.append((db, ver, base+".tx", label))
+                print("%s transcripts: %s -> %s" % (db, prev.get("version", "none"), ver))
+            elif prev.get("name")!=label:
+                new[db]["transcripts"]["name"] = label
+                print("%s transcripts: renamed to %s" % (db, label))
         except Exception as e:
             print("%s: could not look up the source table: %s" % (db, e), file=sys.stderr)
             failed.append(db)
-            continue
-        prev = old.get(db, {})
-        upToDate = prev.get("version")==ver and os.path.exists(os.path.join(outDir, prev.get("file", "")))
-        if upToDate and not args.force:
-            continue
-        todo.append((db, ver, base, label))
-        print("%s: %s -> %s" % (db, prev.get("version", "none"), ver))
 
-    if args.dryRun or (not todo and new==old):
+    if args.dryRun or (not todo and not todoTx and new==old):
         if failed:
             sys.exit(1)
         return
+
+    def install(tmpDir, fnames):
+        for fname in fnames:
+            os.chmod(os.path.join(tmpDir, fname), 0o664)
+            os.replace(os.path.join(tmpDir, fname), os.path.join(outDir, fname))
 
     os.makedirs(outDir, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=outDir, prefix=".build.") as tmpDir:
@@ -278,11 +348,37 @@ def main():
                     file=sys.stderr)
                 failed.append(db)
                 continue
-            for ext in (".bb", ".ix", ".ixx"):
-                os.chmod(os.path.join(tmpDir, base+ext), 0o664)
-                os.replace(os.path.join(tmpDir, base+ext), os.path.join(outDir, base+ext))
-            new[db] = {"name": label, "file": base+".bb", "trix": base+".ix", "version": ver, "genes": count}
+            install(tmpDir, [base+ext for ext in (".bb", ".ix", ".ixx")])
+            entry = {"name": label, "file": base+".bb", "trix": base+".ix", "version": ver, "genes": count}
+            if "transcripts" in new.get(db, {}):
+                entry["transcripts"] = new[db]["transcripts"]
+            new[db] = entry
             print("%s: %s, %d genes" % (db, base+".bb", count))
+
+        for db, ver, base, label in todoTx:
+            url = remoteTx(db, ver)
+            if url:
+                entry = {"name": label, "url": url, "labelField": "geneName", "version": ver}
+                print("%s transcripts: %s" % (db, url))
+            else:
+                try:
+                    count = buildTx(db, ver, tmpDir, base)
+                except (subprocess.CalledProcessError, Exception) as e:
+                    err = getattr(e, "stderr", None)
+                    print("%s transcripts: build failed: %s %s" % (db, e, (err or b"").decode(errors="replace").strip()),
+                        file=sys.stderr)
+                    failed.append(db)
+                    continue
+                oldCount = old.get(db, {}).get("transcripts", {}).get("transcripts", 0)
+                if count<MIN_GENES or count<MIN_KEEP*oldCount:
+                    print("%s: only %d transcripts, previous build had %d; not replacing it" % (db, count, oldCount),
+                        file=sys.stderr)
+                    failed.append(db)
+                    continue
+                install(tmpDir, [base+".bb"])
+                entry = {"name": label, "file": base+".bb", "version": ver, "transcripts": count}
+                print("%s transcripts: %s, %d transcripts" % (db, base+".bb", count))
+            new.setdefault(db, {})["transcripts"] = entry
 
     writeJson(manPath, new)
 
@@ -290,8 +386,9 @@ def main():
     keep = set()
     for man in (old, new):
         for entry in man.values():
-            if "file" in entry:
-                keep.add(entry["file"].rsplit(".", 1)[0])
+            for e in (entry, entry.get("transcripts", {})):
+                if "file" in e:
+                    keep.add(e["file"].rsplit(".", 1)[0])
     for fname in os.listdir(outDir):
         stem, ext = os.path.splitext(fname)
         if ext in (".bb", ".ix", ".ixx") and stem not in keep:
