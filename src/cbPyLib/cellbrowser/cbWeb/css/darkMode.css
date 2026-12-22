@@ -1599,3 +1599,15 @@ th[role=columnheader]:not(.no-sort):after {
 #tpTrkResizer { background: #2a2a2a; }
 .tpTrkDim { color: #999; }
 #tpTrkIgv { filter: invert(1) hue-rotate(180deg); }
+
+/* two-value plot: the X and Y boxes and the swap button, like the gene expression plot buttons */
+.tpTwoValBar .selectize-control.single .selectize-input { background: #1b1b1b; border-color: #3a3a3a; color: #ccc; }
+.tpTwoValBar .selectize-input:hover { border-color: #555; }
+.tpTwoValBar label { color: #ccc; }
+.tpTwoValOptKind { color: #888; }
+.tpTwoValBar .tpTwoValSwap { background: #1b1b1b; border-color: #3a3a3a; color: #ccc; }
+.tpTwoValBar .tpTwoValSwap:hover { background: #2a2a2a; border-color: #555; }
+.tpTwoValStatus { background: rgba(0,0,0,0.6); }
+.tpTwoValStatus.tpTwoValStatusNew { background: #000; }
+.tpTwoValStatusText { color: #ddd; }
+#tpLayoutCombo_chosen.tpLayoutIsTwoVal .chosen-single span { color: #888; }

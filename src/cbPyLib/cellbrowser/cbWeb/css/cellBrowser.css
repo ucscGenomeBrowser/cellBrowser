@@ -1295,11 +1295,46 @@ th[role=columnheader]:not(.no-sort):hover:after {
 #tpDebugBar .tpDebugClose:hover { color: #fff; }
 
 /* the X and Y axis pickers at the top of the two-value plot, below the split screen watermark */
-.tpTwoValBar { position: absolute; top: 40px; left: 45px; z-index: 20; display: flex; align-items: center; gap: 6px; font-size: 13px; }
-.tpTwoValBar label { font-weight: bold; margin: 0 0 0 8px; white-space: nowrap; }
+/* Same look as the dropdowns and buttons of the Gene Expression Plots window: 25px high, white, light grey border.
+ * The boxes are one line; their width is set in twoValBuildBar() to fit the value, a longer one ends in "..." */
+.tpTwoValBar { position: absolute; top: 40px; left: 45px; right: 20px; z-index: 20; display: flex; align-items: center; gap: 6px; font-size: 13px; pointer-events: none; }
+.tpTwoValBar > * { pointer-events: auto; }
+.tpTwoValBar label { font-weight: bold; margin: 0 0 0 10px; white-space: nowrap; }
 .tpTwoValBar label:first-child { margin-left: 0; }
-.tpTwoValBar .selectize-control { width: 150px; }
-.tpTwoValBar button { padding: 1px 6px; }
+.tpTwoValBar .selectize-control { flex: 0 1 auto; min-width: 60px; height: 25px; }
+.tpTwoValBar label, .tpTwoValBar .tpTwoValSwap { flex-shrink: 0; }
+.tpTwoValBar .selectize-control.single .selectize-input {
+        height: 25px; min-height: 25px; padding: 0 22px 0 8px; line-height: 23px;
+        border: 1px solid #ccc; border-radius: 3px; background: white; box-shadow: none;
+        font-size: 13px; white-space: nowrap; overflow: hidden;
+}
+.tpTwoValBar .selectize-input:hover { border-color: #adadad; }
+.tpTwoValBar .selectize-input > .item {
+        display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top;
+}
+.tpTwoValBar .selectize-input > input { font-size: 13px; line-height: 23px; }
+.tpTwoValBar .selectize-control.single .selectize-input:after { border-width: 5px 4px 0 4px; right: 10px; }
+/* the open list can be wider than the box, so names are not cut */
+.tpTwoValBar .selectize-dropdown { width: max-content !important; min-width: 100%; max-width: 340px; font-size: 13px; }
+.tpTwoValBar .selectize-dropdown .option { padding: 4px 10px; }
+.tpTwoValOpt { display: flex; gap: 12px; justify-content: space-between; align-items: baseline; }
+.tpTwoValOptName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpTwoValOptKind { color: #888; font-size: 11px; white-space: nowrap; }
+.tpTwoValBar .tpTwoValSwap {
+        height: 25px; padding: 0 10px; margin-left: 4px; line-height: 23px; font-size: 14px;
+        border: 1px solid #ccc; border-radius: 3px; background: white; color: #333;
+}
+.tpTwoValBar .tpTwoValSwap:hover { border-color: #adadad; background: #f4f4f4; }
+
+/* while it loads: the message and progress bar (the look of the Gene Expression Plots window), over the faded current
+ * plot, or, the first time, over a blank side, so the layout it was split from does not look like the result */
+.tpTwoValStatus { position: absolute; inset: 0; z-index: 30; background: rgba(255,255,255,0.6); }
+.tpTwoValStatus.tpTwoValStatusNew { background: white; }
+.tpTwoValStatus .tpExprStatus { top: 90px; left: 50%; transform: translateX(-50%); width: 320px; max-width: calc(100% - 40px); box-sizing: border-box; }
+.tpTwoValStatusText { overflow: hidden; text-overflow: ellipsis; color: #333; }
+/* the Layout list: "Two values plot" is not a layout to pick. It is only shown, in grey, while that side is active */
+#tpLayoutCombo_chosen li.tpLayoutTwoValOpt { display: none; }
+#tpLayoutCombo_chosen.tpLayoutIsTwoVal .chosen-single span { color: #888; font-style: italic; }
 
 /* genome tracks panel (igv.js) under the plot */
 #tpTrkPane { position: absolute; display: flex; flex-direction: column; background: white; border-top: 1px solid #bbb; z-index: 10; }

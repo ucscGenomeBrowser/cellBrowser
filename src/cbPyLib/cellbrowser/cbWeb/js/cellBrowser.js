@@ -5523,6 +5523,8 @@ var cellbrowser = function() {
          }
          if (cbDeEnabled())
              htmls.push('<li><a href="#" id="tpDeMenu" class="dropmenu-item"><span class="dropmenu-item-label" style="font-weight:600">Differential expression&hellip;</span><span class="dropmenu-item-content"><span style="font-size:9px;font-weight:600;letter-spacing:0.08em;color:#337ab7;border:1px solid #cfe0f0;border-radius:3px;padding:1px 4px">NEW</span></span></a></li>');
+         if (cbTwoValEnabled())
+             htmls.push('<li><a href="#" id="tpTwoValMenu" class="dropmenu-item"><span class="dropmenu-item-label">Plot two values...</span><span class="dropmenu-item-content"></span></a></li>');
          //htmls.push('<li><a href="#" id="tpCluster">Run clustering...<span class="dropmenu-item-content"></span></a></li>');
          htmls.push('<li class="disabled"><a href="#" id="tpSetBackground">Set as background cells<span class="dropmenu-item-content">b s</span></a></li>');
          htmls.push('<li class="disabled"><a href="#" id="tpResetBackground">Reset background cells<span class="dropmenu-item-content">b r</span></a></li>');
@@ -5610,6 +5612,7 @@ var cellbrowser = function() {
        $('#tpCmpMenu').click( function(ev) { ev.preventDefault(); openComparePicker(); } );
        //$('#tpEditCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
        $('#tpDeMenu').click( function(ev) { ev.preventDefault(); deOpen(); } );
+       $('#tpTwoValMenu').click( function(ev) { ev.preventDefault(); twoValStart(); } );
        $('#tpSetBackground').click( onBackgroudSetClick );
        $('#tpResetBackground').click( onBackgroudResetClick );
        //$('#tpCluster').click( onRunClusteringClick );
@@ -6971,6 +6974,7 @@ var cellbrowser = function() {
        buildLeftSidebar();
        // the menu bar is built once per page; show its DE item per dataset
        $('#tpDeMenu').parent().toggle(deAvailable());
+       $('#tpTwoValMenu').parent().toggle(twoValAvailable());
        buildToolBar(db.conf.coords, db.conf, metaBarWidth+metaBarMargin, menuBarHeight);
        buildSelectActions();
 
@@ -9134,7 +9138,8 @@ var cellbrowser = function() {
     }
 
     function twoValFieldSpec(metaInfo) {
-        return {kind: "field", name: metaInfo.name, label: metaInfo.label || metaInfo.name};
+        // underscores as spaces, like the field names in the rest of the browser ("Age in Weeks")
+        return {kind: "field", name: metaInfo.name, label: (metaInfo.label || metaInfo.name).replace(/_/g, " ")};
     }
 
     function twoValGeneSpec(geneId) {
@@ -9198,14 +9203,53 @@ var cellbrowser = function() {
         return {x: x, y: y};
     }
 
-    function twoValLoad(spec) {
-        /* a promise for the values of a gene or a numeric field, one per cell. A missing value is -Infinity or NaN. */
+    function twoValLoad(spec, onProg) {
+        /* a promise for the values of a gene or a numeric field, one per cell. A missing value is -Infinity or NaN.
+         * onProg gets the download's progress events; there are none if the values were loaded before. */
         if (spec.kind==="field")
-            return promiseMeta(spec.name).then(function(metaInfo) { return metaInfo.origVals; });
+            return promiseMeta(spec.name, onProg).then(function(metaInfo) { return metaInfo.origVals; });
         return new Promise(function(resolve, reject) {
-            db.loadExprAndDiscretize(spec.name, function(exprVec) { resolve(exprVec); }, onProgress, "none",
+            db.loadExprAndDiscretize(spec.name, function(exprVec) { resolve(exprVec); }, onProg, "none",
                 function(msg) { reject(new Error(msg)); });
         });
+    }
+
+    function twoValStatusStart(rend, text, isNew) {
+        /* the loading message with a progress bar over the right side. isNew: the side does not show a two-value
+         * plot yet, but still the layout it was split from, so it is hidden, not only faded, or it looks like the result */
+        twoValStatusEnd(rend);
+        var div = document.createElement("div");
+        div.className = "tpTwoValStatus" + (isNew ? " tpTwoValStatusNew" : "");
+        div.innerHTML = "<div class='tpExprStatus tpExprStatusOver tpExprStatusIndet'>"+
+            "<div class='tpExprStatusText tpTwoValStatusText'></div>"+
+            "<div class='tpExprStatusTrack'><div class='tpExprStatusFill'></div></div></div>";
+        div.querySelector(".tpTwoValStatusText").textContent = text;
+        // no panning or selecting on the plot below while it loads
+        div.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
+        rend.div.appendChild(div);
+        rend.twoValStatus = {div: div, fill: 0};
+    }
+
+    function twoValStatusSet(rend, text, frac) {
+        /* update the loading message. null leaves a part as it is. frac: 0-1, the bar never goes back */
+        var st = rend.twoValStatus;
+        if (!st)
+            return;
+        if (text!==null)
+            st.div.querySelector(".tpTwoValStatusText").textContent = text;
+        if (frac!==null && !isNaN(frac)) {
+            st.fill = Math.max(st.fill, Math.min(1, frac));
+            st.div.querySelector(".tpExprStatusFill").style.width = (100*st.fill).toFixed(1)+"%";
+            if (st.fill > 0)
+                st.div.querySelector(".tpExprStatus").classList.remove("tpExprStatusIndet");
+        }
+    }
+
+    function twoValStatusEnd(rend) {
+        if (rend && rend.twoValStatus) {
+            rend.twoValStatus.div.remove();
+            rend.twoValStatus = null;
+        }
     }
 
     function twoValStart() {
@@ -9214,7 +9258,7 @@ var cellbrowser = function() {
         var defs = twoValDefaults();
         if (!defs) {
             alert("This dataset does not have two genes or numeric annotation fields to plot against each other.");
-            chosenSetValue("tpLayoutCombo", renderer.twoVal ? "twoval" : db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+            layoutComboSet(renderer);
             return;
         }
         if (renderer.isSplit()) {
@@ -9222,7 +9266,7 @@ var cellbrowser = function() {
             twoValShow(renderer, defs.x, defs.y);
             return;
         }
-        chosenSetValue("tpLayoutCombo", db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+        layoutComboSet(renderer);
         activateSplit();
         changeUrl({"split": "1"});
         twoValShow(renderer.childPlot, defs.x, defs.y);
@@ -9248,7 +9292,36 @@ var cellbrowser = function() {
 
     function twoValShow(rend, x, y) {
         /* load the two values and show them as the coordinates of rend, with axes and the axis comboboxes */
-        Promise.all([twoValLoad(x), twoValLoad(y)]).then(function(vals) {
+        // a newer pick, or closing the plot, makes this load out of date
+        var loadId = rend.twoValLoadId = (rend.twoValLoadId || 0) + 1;
+        function stale() {
+            return rend.twoValLoadId!==loadId || !document.body.contains(rend.div);
+        }
+
+        // the progress bar: the two downloads count half each, up to 90%, then the drawing
+        var parts = [0, 0];
+        function progFor(i) {
+            return function(ev) {
+                if (!ev || !ev.lengthComputable || !ev.total || stale())
+                    return;
+                parts[i] = ev.loaded / ev.total;
+                twoValStatusSet(rend, null, 0.9 * (parts[0] + parts[1]) / 2);
+            };
+        }
+        var what = (x.label===y.label) ? x.label : x.label+" and "+y.label;
+        twoValStatusStart(rend, "Loading "+what, !rend.twoVal);
+
+        Promise.all([twoValLoad(x, progFor(0)), twoValLoad(y, progFor(1))]).then(function(vals) {
+            if (stale())
+                return null;
+            twoValStatusSet(rend, "Drawing "+prettyNumber(vals[0].length)+" "+gSampleDesc+"s", 0.95);
+            // let the browser show that before the long drawing starts
+            return new Promise(function(resolve) {
+                requestAnimationFrame(function() { setTimeout(function() { resolve(vals); }, 0); });
+            });
+        }).then(function(vals) {
+            if (!vals || stale())
+                return;
             var xs = vals[0], ys = vals[1];
             var n = xs.length;
             var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -9262,6 +9335,7 @@ var cellbrowser = function() {
                 if (vy > maxY) maxY = vy;
             }
             if (minX===Infinity) {
+                twoValStatusEnd(rend);
                 alert("No "+gSampleDesc+" has a value for both "+x.label+" and "+y.label+".");
                 return;
             }
@@ -9270,9 +9344,20 @@ var cellbrowser = function() {
 
             // pad the data range, so the axes, tick labels and the comboboxes at the top do not cover any cells.
             // The axes are drawn at the margins, the cells start a few pixels inside, so zeros are not on the axis line.
-            var margins = {left: 70, right: 20, top: 80, bottom: 50};
-            var gap = 10;
+            // The zoom buttons (+, 100%, -) and the Circle size / Transparency sliders (200px wide, 5px from the
+            // right edge) are drawn over the bottom of the plot. left: room for the Y axis numbers right of the zoom
+            // buttons. bottom: the X axis numbers end just above the sliders, and the axis name is in the row of the
+            // sliders, left of them. If it does not fit there, it goes above them, and the axis moves up.
             var w = rend.canvas.width, h = rend.canvas.height;
+            var margins = {left: 90, right: 20, top: 76, bottom: 84};
+            var xLabelPos = {bottom: 30, right: 215};
+            var measure = document.createElement("canvas").getContext("2d");
+            measure.font = "bold 13px sans-serif"; // as drawn by maxPlot drawAxes()
+            if (measure.measureText(x.label).width + 20 > w - xLabelPos.right - margins.left) {
+                margins.bottom = 104;
+                xLabelPos = {bottom: 62, right: 0};
+            }
+            var gap = 10;
             var perPxX = (maxX - minX) / Math.max(w - margins.left - margins.right - 2*gap, 50);
             var perPxY = (maxY - minY) / Math.max(h - margins.top - margins.bottom - 2*gap, 50);
             var info = {
@@ -9307,15 +9392,27 @@ var cellbrowser = function() {
             rend.twoVal = {x: x, y: y};
             gotCoords(coords, info, null, undefined, rend);
             twoValLinkColors(rend);
-            rend.setAxes({xLabel: x.label, yLabel: y.label, margins: margins});
+            rend.setAxes({xLabel: x.label, yLabel: y.label, margins: margins, xLabelPos: xLabelPos});
             twoValBuildBar(rend);
             if (rend===renderer)
-                chosenSetValue("tpLayoutCombo", "twoval");
+                layoutComboSet(rend);
             changeUrl({"xy": twoValSpecId(x)+","+twoValSpecId(y)});
             rend.drawDots();
+            twoValStatusEnd(rend);
         }).catch(function(err) {
+            if (stale())
+                return;
+            twoValStatusEnd(rend);
             alert("Could not load the values for the plot: "+err.message);
         });
+    }
+
+    function layoutComboSet(rend) {
+        /* show the layout of rend in the Layout dropdown. A two-value plot is not a layout: it is not in the list,
+         * the dropdown shows "Two values plot" in grey while that side is active */
+        var isTwoVal = !!(rend && rend.twoVal);
+        chosenSetValue("tpLayoutCombo", isTwoVal ? "twoval" : db.findCoordIdx(rend.coords.coordInfo.shortLabel));
+        $("#tpLayoutCombo_chosen").toggleClass("tpLayoutIsTwoVal", isTwoVal);
     }
 
     function twoValLinkColors(rend) {
@@ -9351,6 +9448,11 @@ var cellbrowser = function() {
 
     function twoValClear(rend) {
         /* rend is about to show a normal layout: remove the axes and their comboboxes */
+        if (rend) {
+            // a load that is still running would turn the side back into a two-value plot
+            rend.twoValLoadId = (rend.twoValLoadId || 0) + 1;
+            twoValStatusEnd(rend);
+        }
         if (!rend || !rend.twoVal)
             return;
         rend.twoVal = null;
@@ -9376,33 +9478,54 @@ var cellbrowser = function() {
         bar.className = "tpTwoValBar";
         bar.innerHTML = "<label for='"+idX+"'>X</label><select id='"+idX+"'></select>"+
             "<label for='"+idY+"'>Y</label><select id='"+idY+"'></select>"+
-            "<button title='Swap the X and Y axis'>&#8646;</button>";
+            "<button class='tpTwoValSwap' title='Swap the X and Y axis'>&#8646;</button>";
         // the plot would start a selection or pan on a mousedown here
         bar.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
         rend.div.appendChild(bar);
         rend.twoValBar = bar;
 
         var fieldOpts = twoValNumFields().map(function(f) {
-            return {id: "field:"+f.name, text: (f.label || f.name)+" (annotation)"};
+            var spec = twoValFieldSpec(f);
+            return {id: twoValSpecId(spec), text: spec.label, kind: "annotation"};
         });
+        var geneKind = getGeneLabel().toLowerCase();
+
+        function fitWidth(id, text) {
+            /* the box is as wide as its value, between 130 and 220 pixels, and keeps that width while the user
+             * types, so it does not jump. Longer values end in "..." and are shown in full on mouseover. */
+            var ctx = document.createElement("canvas").getContext("2d");
+            ctx.font = "13px " + getComputedStyle(document.body).fontFamily;
+            var w = Math.ceil(ctx.measureText(text).width) + 36; // padding and the triangle
+            $("#"+id).next(".selectize-control").css("width", Math.min(220, Math.max(130, w))+"px");
+        }
 
         function activate(id, cur, onPick) {
             var opts = fieldOpts.slice();
             if (cur.kind==="gene")
-                opts.push({id: twoValSpecId(cur), text: cur.label});
+                opts.push({id: twoValSpecId(cur), text: cur.label, kind: geneKind});
             localSelectize($("#"+id), {
                 valueField: "id",
                 labelField: "text",
                 searchField: "text",
                 options: opts,
                 items: [twoValSpecId(cur)],
-                placeholder: db.isAtacMode() ? "annotation field..." : getGeneLabel().toLowerCase()+" or annotation field...",
+                placeholder: "Search...",
+                render: {
+                    // in the list: the name, and on the right in grey, whether it is a gene or an annotation
+                    option: function(o, esc) {
+                        return "<div class='option tpTwoValOpt'><span class='tpTwoValOptName'>"+esc(o.text)+"</span>"+
+                            "<span class='tpTwoValOptKind'>"+esc(o.kind)+"</span></div>";
+                    },
+                    item: function(o, esc) {
+                        return "<div class='item' title='"+esc(o.text)+"'>"+esc(o.text)+"</div>";
+                    }
+                },
                 load: function(query, callback) {
                     if (!query.length || db.isAtacMode())
                         return callback();
                     var genes = db.findGenes(query).slice(0, 50);
                     callback(genes.map(function(g) {
-                        return {id: "gene:"+g.id, text: g.sym!==g.id ? g.sym+" ("+g.id+")" : g.sym};
+                        return {id: "gene:"+g.id, text: g.sym!==g.id ? g.sym+" ("+g.id+")" : g.sym, kind: geneKind};
                     }));
                 },
                 // selectize ignores typing while a value is selected: empty the box when it gets the focus, so
@@ -9426,11 +9549,12 @@ var cellbrowser = function() {
                         onPick(spec);
                 }
             });
+            fitWidth(id, cur.label);
         }
         var cur = rend.twoVal;
         activate(idX, cur.x, function(spec) { twoValShow(rend, spec, rend.twoVal.y); twoValFollowColor(spec); });
         activate(idY, cur.y, function(spec) { twoValShow(rend, rend.twoVal.x, spec); twoValFollowColor(spec); });
-        $(bar).find("button").on("click", function() { twoValShow(rend, rend.twoVal.y, rend.twoVal.x); });
+        $(bar).find(".tpTwoValSwap").on("click",function() { twoValShow(rend, rend.twoVal.y, rend.twoVal.x); });
     }
 
     function changeLayout(coordIdx, doNotUpdateUrl, targetRenderer, targetLabelField) {
@@ -9482,6 +9606,7 @@ var cellbrowser = function() {
             removeFocus();
             return;
         }
+        $("#tpLayoutCombo_chosen").removeClass("tpLayoutIsTwoVal");
         var coordIdx = parseInt(params.selected);
         changeLayout(coordIdx);
 
@@ -9775,10 +9900,13 @@ var cellbrowser = function() {
             entries.push([i, label]);
         }
         if (twoValAvailable())
-            entries.push(["twoval", "Plot two values..."]);
+            // not a layout to pick: hidden in the list (see activateCombobox below), only shown while the active
+            // side is a two-value plot, see layoutComboSet()
+            entries.push(["twoval", "Two values plot"]);
         buildComboBox(htmls, id, entries, 0, "Select a layout algorithm...", "100%");
         if (twoValAvailable())
-            htmls.push("<div style='margin-top:6px'><button class='tpTwoValStart' style='width:100%' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button></div>");
+            // as wide as its text, like the Apply button in this tab, and lined up with the left edge of the dropdown
+            htmls.push("<div style='padding-left:4px; margin-top:8px'><button class='tpTwoValStart' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button></div>");
         htmls.push('</div>');
 
         htmls.push('<form id="radiusAlphaForm">');
@@ -17846,6 +17974,7 @@ var cellbrowser = function() {
 
         $('#tpOpenImgButton').click( function() { openDatasetDialog(db.conf, db.name, "images") } );
 
+        $("#tpLayoutCombo option[value='twoval']").prop("disabled", true).addClass("tpLayoutTwoValOpt");
         activateCombobox("tpLayoutCombo", layoutComboWidth);
 
         if (parentName !== null) {
@@ -20891,8 +21020,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             prevRend.hideFlipbook();
             renderer.showFlipbook();
         }
-        let coordIdx = otherRend.twoVal ? "twoval" : db.findCoordIdx(otherRend.coords.coordInfo.shortLabel);
-        chosenSetValue("tpLayoutCombo", coordIdx);
+        layoutComboSet(otherRend);
         setLabelDropdown(renderer.getLabelField() ?? null);
         updateLabelHighlight(renderer.getLabelField());
         if (gLegend && gLegend.metaInfo && gLegend.metaInfo.name)
