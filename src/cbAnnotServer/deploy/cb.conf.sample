@@ -66,6 +66,13 @@ showDiffExp=off
 #   off / anything / absent   = hide it
 showIgv=off
 
+# Which viewer draws the genome tracks panel (showIgv above).
+#   cb                        = the Cell Browser's own viewer, js/cbTracks.js: reads
+#                               the bigWig/bigBed files with far fewer requests, so
+#                               it loads much faster far from the data server
+#   igv / anything / absent   = igv.js (ext/igv.min.js)
+trackViewer=igv
+
 # Show "Plot two values...": a scatter plot with a gene or numeric annotation on
 # each axis (e.g. a gene against its antibody in CITE-seq data), opened next to
 # the current layout in split screen. Reached from the Layout and Tools tabs.
