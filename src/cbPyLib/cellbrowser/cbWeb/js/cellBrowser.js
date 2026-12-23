@@ -2330,7 +2330,8 @@ var cellbrowser = function() {
         // if this is a collection, not a dataset, change descriptive text in dialog
         if (datasetList && gOpenDataset.name!=="") {
             let dsCount = datasetList.length;
-            title = 'Select one dataset from the collection "'+openDsInfo.shortLabel+'"';
+            // the dialog title is plain text, so drop HTML such as <em> from the label
+            title = 'Select one dataset from the collection "'+openDsInfo.shortLabel.replace(/<[^>]*>/g, "")+'"';
             title = title.replace(/'/g, "&apos;");
             noteLines.push( "<p>The collection '"+openDsInfo.shortLabel+"' contains "+dsCount+" datasets. " +
                 "Double-click or click 'Open' below.<br>To move between datasets later in the cell browser, " +
@@ -2463,8 +2464,8 @@ var cellbrowser = function() {
             htmls.push("<div id='tpOpenDialogDatasetDesc' style='width:"+tabsWidth+"px; float:right; left: " + (leftPaneWidth + 10) + "px; margin-top: 1em; border: 0'>");
         }
 
-        htmls.push("<div style='text-align:right; margin-bottom:-28px; position:relative; z-index:1'>"+
-            "<button id='tpFavDsBtn' class='btn btn-default btn-xs' style='display:none'></button></div>");
+        htmls.push("<div style='text-align:right; margin-bottom:-28px; position:relative; z-index:1; pointer-events:none'>"+
+            "<button id='tpFavDsBtn' class='btn btn-default btn-xs' style='display:none; pointer-events:auto'></button></div>");
         htmls.push("<div id='tpOpenDialogTabs' style='border: 0'>");
         htmls.push("<ul class='nav nav-tabs'>");
         htmls.push("<li class='active'><a class='tpDatasetTab' id='tabLink1' data-toggle='tab' href='#pane1'>Abstract</a></li>");
@@ -2520,6 +2521,18 @@ var cellbrowser = function() {
         $(".ui-dialog-content").dialog("close"); // close the last dialog box
 
         showDialogBox(htmls, title, {width: winWidth, height:winHeight, buttons: buttons, noClose: noDatasetLoaded});
+        // the dialog covers the menu bar and its "Sign in", e.g. on the home page: offer it in the title bar
+        if (cbLoginEnabled()) {
+            let titleBar = $("#tpDialog").closest(".ui-dialog").find(".ui-dialog-titlebar");
+            titleBar.append("<span id='tpDlgAccount' class='tpDlgAccount' style='right:"+(noDatasetLoaded ? 12 : 44)+"px'></span>");
+            // the login dialog replaces this one: come back here when it is closed, signed in or not
+            titleBar.on("click", "#tpDlgSignIn", function(ev) {
+                ev.preventDefault();
+                showLoginDialog("signin", function() { openDatasetDialog(openDsInfo, selName); });
+            });
+            titleBar.on("click", "#tpDlgSignOut", function(ev) { ev.preventDefault(); cbSignOut(); });
+            refreshDlgAccount();
+        }
         // the back button handler needs to know which collection the dialog shows
         if (!onlyInfo)
             $("#tpDialog").attr("data-coll", openDsInfo.name);
@@ -4540,8 +4553,29 @@ var cellbrowser = function() {
         });
     }
 
+    function refreshDlgAccount() {
+        /* the "Sign in" link in the title bar of the dataset dialog, see openDatasetDialog() */
+        var el = $("#tpDlgAccount");
+        if (el.length === 0)
+            return;
+        // a person outline, drawn in the text color
+        var icon = "<svg class='tpDlgAccountIcon' viewBox='0 0 16 16' width='14' height='14' aria-hidden='true'>"+
+            "<circle cx='8' cy='5' r='3' fill='none' stroke='currentColor' stroke-width='1.6'/>"+
+            "<path d='M2.5 14.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5' fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round'/></svg>";
+        if (isLoggedIn()) {
+            var who = gCbUser.display_name || gCbUser.email || "";
+            el.html("<span class='tpDlgAvatar'></span><span class='tpDlgAccountName'></span>"+
+                "<a href='#' id='tpDlgSignOut' class='tpDlgSignOut'>Sign out</a>");
+            // .text(): the name and email are user-controlled
+            el.find(".tpDlgAvatar").text(who.charAt(0).toUpperCase());
+            el.find(".tpDlgAccountName").text(who).attr("title", gCbUser.email || "");
+        } else
+            el.html("<a href='#' id='tpDlgSignIn' class='tpDlgSignIn'>"+icon+"<span>Sign in</span></a>");
+    }
+
     function refreshAuthUi() {
         /* set the account menu label + dropdown to match gCbUser */
+        refreshDlgAccount();
         var label = $("#tpAccountLabel");
         var menu = $("#tpAccountDropdown");
         if (label.length === 0 || menu.length === 0)
@@ -4759,8 +4793,9 @@ var cellbrowser = function() {
             window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
     }
 
-    function showLoginDialog(initialTab) {
-        /* modal with three tabs: Sign In, Create Account, Forgot Password */
+    function showLoginDialog(initialTab, onClose) {
+        /* modal with three tabs: Sign In, Create Account, Forgot Password. onClose: optional, called when
+         * the dialog is closed. It replaces any other dialog, e.g. the dataset dialog, which can reopen there. */
         var htmls = [];
 
         htmls.push("<style>"
@@ -4815,6 +4850,9 @@ var cellbrowser = function() {
 
         var buttons = [{ text: "Close", click: function() { $(this).dialog("close"); } }];
         showDialogBox(htmls, "Cell Browser Account", { width: 420, buttons: buttons });
+        if (onClose)
+            // after the close is done: onClose can open the next dialog, which removes this one
+            $("#tpDialog").on("dialogclose", function() { setTimeout(onClose, 0); });
 
         $(".tpAuthTab").click(function() { authShowTab($(this).data("pane")); });
 
@@ -5495,6 +5533,8 @@ var cellbrowser = function() {
          }
          if (cbDeEnabled())
              htmls.push('<li><a href="#" id="tpDeMenu" class="dropmenu-item"><span class="dropmenu-item-label" style="font-weight:600">Differential expression&hellip;</span><span class="dropmenu-item-content"><span style="font-size:9px;font-weight:600;letter-spacing:0.08em;color:#337ab7;border:1px solid #cfe0f0;border-radius:3px;padding:1px 4px">NEW</span></span></a></li>');
+         if (cbTwoValEnabled())
+             htmls.push('<li><a href="#" id="tpTwoValMenu" class="dropmenu-item"><span class="dropmenu-item-label">Plot two values...</span><span class="dropmenu-item-content"></span></a></li>');
          //htmls.push('<li><a href="#" id="tpCluster">Run clustering...<span class="dropmenu-item-content"></span></a></li>');
          htmls.push('<li class="disabled"><a href="#" id="tpSetBackground">Set as background cells<span class="dropmenu-item-content">b s</span></a></li>');
          htmls.push('<li class="disabled"><a href="#" id="tpResetBackground">Reset background cells<span class="dropmenu-item-content">b r</span></a></li>');
@@ -5582,6 +5622,7 @@ var cellbrowser = function() {
        $('#tpCmpMenu').click( function(ev) { ev.preventDefault(); openComparePicker(); } );
        //$('#tpEditCustomAnnotsMgr').click( onCustomAnnotationsManagerClick );
        $('#tpDeMenu').click( function(ev) { ev.preventDefault(); deOpen(); } );
+       $('#tpTwoValMenu').click( function(ev) { ev.preventDefault(); twoValStart(); } );
        $('#tpSetBackground').click( onBackgroudSetClick );
        $('#tpResetBackground').click( onBackgroudResetClick );
        //$('#tpCluster').click( onRunClusteringClick );
@@ -5611,6 +5652,17 @@ var cellbrowser = function() {
 
        $('[data-submenu]').submenupicker();
 
+    }
+
+    function sizeMetaPanel() {
+        /* make the annotation list in the Annotation tab reach the bottom of the window. Only while it is visible:
+         * on a hidden tab, offset().top is 0, the list got the full window height, and the Annotation tab then
+         * scrolled as a whole, with its scroll bar over the Color by / Label by dropdowns. Run again when the tab
+         * is shown, see buildLeftSidebar() */
+        var panel = $('#tpMetaPanel');
+        if (panel.length===0 || !panel.is(':visible'))
+            return;
+        panel.css("height", (window.innerHeight - panel.offset().top)+"px");
     }
 
     function resizeDivs(skipRenderer) {
@@ -5648,8 +5700,7 @@ var cellbrowser = function() {
        // Note that the whole concept of forcing these DIVs to go up to the screen size is strange, but
        // I have not found a way in CSS to make them go to the end of the screen. They need to have a fixed size,
        // as otherwise the scroll bars of tpLegendBar and tpMetaPanel won't appear
-       if ($('#tpMetaPanel').length!==0)
-           $("#tpMetaPanel").css("height", (window.innerHeight - $('#tpMetaPanel').offset().top)+"px");
+       sizeMetaPanel();
        if ($('#tpLegendRows').length!==0)
            $("#tpLegendBar").css("height", (window.innerHeight - $('#tpLegendBar').offset().top)+"px");
        $('#tpLegendBar').css('left', legendBarLeft+"px");
@@ -6963,6 +7014,7 @@ var cellbrowser = function() {
        buildLeftSidebar();
        // the menu bar is built once per page; show its DE item per dataset
        $('#tpDeMenu').parent().toggle(deAvailable());
+       $('#tpTwoValMenu').parent().toggle(twoValAvailable());
        buildToolBar(db.conf.coords, db.conf, metaBarWidth+metaBarMargin, menuBarHeight);
        buildSelectActions();
 
@@ -9137,7 +9189,8 @@ var cellbrowser = function() {
     }
 
     function twoValFieldSpec(metaInfo) {
-        return {kind: "field", name: metaInfo.name, label: metaInfo.label || metaInfo.name};
+        // underscores as spaces, like the field names in the rest of the browser ("Age in Weeks")
+        return {kind: "field", name: metaInfo.name, label: (metaInfo.label || metaInfo.name).replace(/_/g, " ")};
     }
 
     function twoValGeneSpec(geneId) {
@@ -9201,14 +9254,53 @@ var cellbrowser = function() {
         return {x: x, y: y};
     }
 
-    function twoValLoad(spec) {
-        /* a promise for the values of a gene or a numeric field, one per cell. A missing value is -Infinity or NaN. */
+    function twoValLoad(spec, onProg) {
+        /* a promise for the values of a gene or a numeric field, one per cell. A missing value is -Infinity or NaN.
+         * onProg gets the download's progress events; there are none if the values were loaded before. */
         if (spec.kind==="field")
-            return promiseMeta(spec.name).then(function(metaInfo) { return metaInfo.origVals; });
+            return promiseMeta(spec.name, onProg).then(function(metaInfo) { return metaInfo.origVals; });
         return new Promise(function(resolve, reject) {
-            db.loadExprAndDiscretize(spec.name, function(exprVec) { resolve(exprVec); }, onProgress, "none",
+            db.loadExprAndDiscretize(spec.name, function(exprVec) { resolve(exprVec); }, onProg, "none",
                 function(msg) { reject(new Error(msg)); });
         });
+    }
+
+    function twoValStatusStart(rend, text, isNew) {
+        /* the loading message with a progress bar over the right side. isNew: the side does not show a two-value
+         * plot yet, but still the layout it was split from, so it is hidden, not only faded, or it looks like the result */
+        twoValStatusEnd(rend);
+        var div = document.createElement("div");
+        div.className = "tpTwoValStatus" + (isNew ? " tpTwoValStatusNew" : "");
+        div.innerHTML = "<div class='tpExprStatus tpExprStatusOver tpExprStatusIndet'>"+
+            "<div class='tpExprStatusText tpTwoValStatusText'></div>"+
+            "<div class='tpExprStatusTrack'><div class='tpExprStatusFill'></div></div></div>";
+        div.querySelector(".tpTwoValStatusText").textContent = text;
+        // no panning or selecting on the plot below while it loads
+        div.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
+        rend.div.appendChild(div);
+        rend.twoValStatus = {div: div, fill: 0};
+    }
+
+    function twoValStatusSet(rend, text, frac) {
+        /* update the loading message. null leaves a part as it is. frac: 0-1, the bar never goes back */
+        var st = rend.twoValStatus;
+        if (!st)
+            return;
+        if (text!==null)
+            st.div.querySelector(".tpTwoValStatusText").textContent = text;
+        if (frac!==null && !isNaN(frac)) {
+            st.fill = Math.max(st.fill, Math.min(1, frac));
+            st.div.querySelector(".tpExprStatusFill").style.width = (100*st.fill).toFixed(1)+"%";
+            if (st.fill > 0)
+                st.div.querySelector(".tpExprStatus").classList.remove("tpExprStatusIndet");
+        }
+    }
+
+    function twoValStatusEnd(rend) {
+        if (rend && rend.twoValStatus) {
+            rend.twoValStatus.div.remove();
+            rend.twoValStatus = null;
+        }
     }
 
     function twoValStart() {
@@ -9217,7 +9309,7 @@ var cellbrowser = function() {
         var defs = twoValDefaults();
         if (!defs) {
             alert("This dataset does not have two genes or numeric annotation fields to plot against each other.");
-            chosenSetValue("tpLayoutCombo", renderer.twoVal ? "twoval" : db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+            layoutComboSet(renderer);
             return;
         }
         if (renderer.isSplit()) {
@@ -9225,7 +9317,7 @@ var cellbrowser = function() {
             twoValShow(renderer, defs.x, defs.y);
             return;
         }
-        chosenSetValue("tpLayoutCombo", db.findCoordIdx(renderer.coords.coordInfo.shortLabel));
+        layoutComboSet(renderer);
         activateSplit();
         changeUrl({"split": "1"});
         twoValShow(renderer.childPlot, defs.x, defs.y);
@@ -9251,7 +9343,36 @@ var cellbrowser = function() {
 
     function twoValShow(rend, x, y) {
         /* load the two values and show them as the coordinates of rend, with axes and the axis comboboxes */
-        Promise.all([twoValLoad(x), twoValLoad(y)]).then(function(vals) {
+        // a newer pick, or closing the plot, makes this load out of date
+        var loadId = rend.twoValLoadId = (rend.twoValLoadId || 0) + 1;
+        function stale() {
+            return rend.twoValLoadId!==loadId || !document.body.contains(rend.div);
+        }
+
+        // the progress bar: the two downloads count half each, up to 90%, then the drawing
+        var parts = [0, 0];
+        function progFor(i) {
+            return function(ev) {
+                if (!ev || !ev.lengthComputable || !ev.total || stale())
+                    return;
+                parts[i] = ev.loaded / ev.total;
+                twoValStatusSet(rend, null, 0.9 * (parts[0] + parts[1]) / 2);
+            };
+        }
+        var what = (x.label===y.label) ? x.label : x.label+" and "+y.label;
+        twoValStatusStart(rend, "Loading "+what, !rend.twoVal);
+
+        Promise.all([twoValLoad(x, progFor(0)), twoValLoad(y, progFor(1))]).then(function(vals) {
+            if (stale())
+                return null;
+            twoValStatusSet(rend, "Drawing "+prettyNumber(vals[0].length)+" "+gSampleDesc+"s", 0.95);
+            // let the browser show that before the long drawing starts
+            return new Promise(function(resolve) {
+                requestAnimationFrame(function() { setTimeout(function() { resolve(vals); }, 0); });
+            });
+        }).then(function(vals) {
+            if (!vals || stale())
+                return;
             var xs = vals[0], ys = vals[1];
             var n = xs.length;
             var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -9265,6 +9386,7 @@ var cellbrowser = function() {
                 if (vy > maxY) maxY = vy;
             }
             if (minX===Infinity) {
+                twoValStatusEnd(rend);
                 alert("No "+gSampleDesc+" has a value for both "+x.label+" and "+y.label+".");
                 return;
             }
@@ -9273,9 +9395,20 @@ var cellbrowser = function() {
 
             // pad the data range, so the axes, tick labels and the comboboxes at the top do not cover any cells.
             // The axes are drawn at the margins, the cells start a few pixels inside, so zeros are not on the axis line.
-            var margins = {left: 70, right: 20, top: 80, bottom: 50};
-            var gap = 10;
+            // The zoom buttons (+, 100%, -) and the Circle size / Transparency sliders (200px wide, 5px from the
+            // right edge) are drawn over the bottom of the plot. left: room for the Y axis numbers right of the zoom
+            // buttons. bottom: the X axis numbers end just above the sliders, and the axis name is in the row of the
+            // sliders, left of them. If it does not fit there, it goes above them, and the axis moves up.
             var w = rend.canvas.width, h = rend.canvas.height;
+            var margins = {left: 90, right: 20, top: 76, bottom: 84};
+            var xLabelPos = {bottom: 30, right: 215};
+            var measure = document.createElement("canvas").getContext("2d");
+            measure.font = "bold 13px sans-serif"; // as drawn by maxPlot drawAxes()
+            if (measure.measureText(x.label).width + 20 > w - xLabelPos.right - margins.left) {
+                margins.bottom = 104;
+                xLabelPos = {bottom: 62, right: 0};
+            }
+            var gap = 10;
             var perPxX = (maxX - minX) / Math.max(w - margins.left - margins.right - 2*gap, 50);
             var perPxY = (maxY - minY) / Math.max(h - margins.top - margins.bottom - 2*gap, 50);
             var info = {
@@ -9310,15 +9443,27 @@ var cellbrowser = function() {
             rend.twoVal = {x: x, y: y};
             gotCoords(coords, info, null, undefined, rend);
             twoValLinkColors(rend);
-            rend.setAxes({xLabel: x.label, yLabel: y.label, margins: margins});
+            rend.setAxes({xLabel: x.label, yLabel: y.label, margins: margins, xLabelPos: xLabelPos});
             twoValBuildBar(rend);
             if (rend===renderer)
-                chosenSetValue("tpLayoutCombo", "twoval");
+                layoutComboSet(rend);
             changeUrl({"xy": twoValSpecId(x)+","+twoValSpecId(y)});
             rend.drawDots();
+            twoValStatusEnd(rend);
         }).catch(function(err) {
+            if (stale())
+                return;
+            twoValStatusEnd(rend);
             alert("Could not load the values for the plot: "+err.message);
         });
+    }
+
+    function layoutComboSet(rend) {
+        /* show the layout of rend in the Layout dropdown. A two-value plot is not a layout: it is not in the list,
+         * the dropdown shows "Two values plot" in grey while that side is active */
+        var isTwoVal = !!(rend && rend.twoVal);
+        chosenSetValue("tpLayoutCombo", isTwoVal ? "twoval" : db.findCoordIdx(rend.coords.coordInfo.shortLabel));
+        $("#tpLayoutCombo_chosen").toggleClass("tpLayoutIsTwoVal", isTwoVal);
     }
 
     function twoValLinkColors(rend) {
@@ -9354,6 +9499,11 @@ var cellbrowser = function() {
 
     function twoValClear(rend) {
         /* rend is about to show a normal layout: remove the axes and their comboboxes */
+        if (rend) {
+            // a load that is still running would turn the side back into a two-value plot
+            rend.twoValLoadId = (rend.twoValLoadId || 0) + 1;
+            twoValStatusEnd(rend);
+        }
         if (!rend || !rend.twoVal)
             return;
         rend.twoVal = null;
@@ -9379,33 +9529,54 @@ var cellbrowser = function() {
         bar.className = "tpTwoValBar";
         bar.innerHTML = "<label for='"+idX+"'>X</label><select id='"+idX+"'></select>"+
             "<label for='"+idY+"'>Y</label><select id='"+idY+"'></select>"+
-            "<button title='Swap the X and Y axis'>&#8646;</button>";
+            "<button class='tpTwoValSwap' title='Swap the X and Y axis'>&#8646;</button>";
         // the plot would start a selection or pan on a mousedown here
         bar.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
         rend.div.appendChild(bar);
         rend.twoValBar = bar;
 
         var fieldOpts = twoValNumFields().map(function(f) {
-            return {id: "field:"+f.name, text: (f.label || f.name)+" (annotation)"};
+            var spec = twoValFieldSpec(f);
+            return {id: twoValSpecId(spec), text: spec.label, kind: "annotation"};
         });
+        var geneKind = getGeneLabel().toLowerCase();
+
+        function fitWidth(id, text) {
+            /* the box is as wide as its value, between 130 and 220 pixels, and keeps that width while the user
+             * types, so it does not jump. Longer values end in "..." and are shown in full on mouseover. */
+            var ctx = document.createElement("canvas").getContext("2d");
+            ctx.font = "13px " + getComputedStyle(document.body).fontFamily;
+            var w = Math.ceil(ctx.measureText(text).width) + 36; // padding and the triangle
+            $("#"+id).next(".selectize-control").css("width", Math.min(220, Math.max(130, w))+"px");
+        }
 
         function activate(id, cur, onPick) {
             var opts = fieldOpts.slice();
             if (cur.kind==="gene")
-                opts.push({id: twoValSpecId(cur), text: cur.label});
+                opts.push({id: twoValSpecId(cur), text: cur.label, kind: geneKind});
             localSelectize($("#"+id), {
                 valueField: "id",
                 labelField: "text",
                 searchField: "text",
                 options: opts,
                 items: [twoValSpecId(cur)],
-                placeholder: db.isAtacMode() ? "annotation field..." : getGeneLabel().toLowerCase()+" or annotation field...",
+                placeholder: "Search...",
+                render: {
+                    // in the list: the name, and on the right in grey, whether it is a gene or an annotation
+                    option: function(o, esc) {
+                        return "<div class='option tpTwoValOpt'><span class='tpTwoValOptName'>"+esc(o.text)+"</span>"+
+                            "<span class='tpTwoValOptKind'>"+esc(o.kind)+"</span></div>";
+                    },
+                    item: function(o, esc) {
+                        return "<div class='item' title='"+esc(o.text)+"'>"+esc(o.text)+"</div>";
+                    }
+                },
                 load: function(query, callback) {
                     if (!query.length || db.isAtacMode())
                         return callback();
                     var genes = db.findGenes(query).slice(0, 50);
                     callback(genes.map(function(g) {
-                        return {id: "gene:"+g.id, text: g.sym!==g.id ? g.sym+" ("+g.id+")" : g.sym};
+                        return {id: "gene:"+g.id, text: g.sym!==g.id ? g.sym+" ("+g.id+")" : g.sym, kind: geneKind};
                     }));
                 },
                 // selectize ignores typing while a value is selected: empty the box when it gets the focus, so
@@ -9429,11 +9600,12 @@ var cellbrowser = function() {
                         onPick(spec);
                 }
             });
+            fitWidth(id, cur.label);
         }
         var cur = rend.twoVal;
         activate(idX, cur.x, function(spec) { twoValShow(rend, spec, rend.twoVal.y); twoValFollowColor(spec); });
         activate(idY, cur.y, function(spec) { twoValShow(rend, rend.twoVal.x, spec); twoValFollowColor(spec); });
-        $(bar).find("button").on("click", function() { twoValShow(rend, rend.twoVal.y, rend.twoVal.x); });
+        $(bar).find(".tpTwoValSwap").on("click",function() { twoValShow(rend, rend.twoVal.y, rend.twoVal.x); });
     }
 
     function changeLayout(coordIdx, doNotUpdateUrl, targetRenderer, targetLabelField) {
@@ -9485,6 +9657,7 @@ var cellbrowser = function() {
             removeFocus();
             return;
         }
+        $("#tpLayoutCombo_chosen").removeClass("tpLayoutIsTwoVal");
         var coordIdx = parseInt(params.selected);
         changeLayout(coordIdx);
 
@@ -9778,10 +9951,13 @@ var cellbrowser = function() {
             entries.push([i, label]);
         }
         if (twoValAvailable())
-            entries.push(["twoval", "Plot two values..."]);
+            // not a layout to pick: hidden in the list (see activateCombobox below), only shown while the active
+            // side is a two-value plot, see layoutComboSet()
+            entries.push(["twoval", "Two values plot"]);
         buildComboBox(htmls, id, entries, 0, "Select a layout algorithm...", "100%");
         if (twoValAvailable())
-            htmls.push("<div style='margin-top:6px'><button class='tpTwoValStart' style='width:100%' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button></div>");
+            // as wide as its text, like the Apply button in this tab, and lined up with the left edge of the dropdown
+            htmls.push("<div style='padding-left:4px; margin-top:8px'><button class='tpTwoValStart' title='"+twoValButtonTitle()+"'>Plot two values&hellip;</button></div>");
         htmls.push('</div>');
 
         htmls.push('<form id="radiusAlphaForm">');
@@ -9860,7 +10036,7 @@ var cellbrowser = function() {
          * define a label for the rows in the expression matrix */
         var geneLabel = "Gene";
         if (db.conf.atacSearch)
-            geneLabel = "peak";
+            geneLabel = "Peak"; // capitalized like "Gene": it is the tab name and starts titles
         if (db.conf.geneLabel)
             geneLabel = db.conf.geneLabel;
         return geneLabel;
@@ -9905,8 +10081,9 @@ var cellbrowser = function() {
     }
 
 
-    function activateCombobox(id, widthPx) {
-        var opts = {inherit_select_classes: true, disable_search_threshold: 10};
+    function activateCombobox(id, widthPx, alwaysSearch) {
+        /* alwaysSearch: show the search box even when there are fewer than 10 options */
+        var opts = {inherit_select_classes: true, disable_search_threshold: alwaysSearch ? 0 : 10};
         if (widthPx != null) opts.width = widthPx;
         $('#'+id).chosen(opts);
     }
@@ -9927,11 +10104,11 @@ var cellbrowser = function() {
         return maxW;
     }
 
-    function activateComboboxFixedWidth(id) {
+    function activateComboboxFixedWidth(id, alwaysSearch) {
         /* Activate chosen and permanently lock container to the longest option width.
            Uses a !important CSS rule so no subsequent chosen:updated or flex reflow can override it. */
         var w = measureLongestOptionPx(id);
-        activateCombobox(id, w);
+        activateCombobox(id, w, alwaysSearch);
         var rule = '#' + id + '_chosen { width: ' + w + 'px !important; min-width: ' + w + 'px !important; }';
         var styleEl = document.createElement('style');
         styleEl.textContent = rule;
@@ -12402,7 +12579,7 @@ var cellbrowser = function() {
             let x = minX+(i*xDist)+(fontSize);
             htmls.push("<text class='tpExprColLabel' data-gene='"+label+"' data-col='"+i+"' font-family='sans-serif' font-weight='bold' font-size='"+
                     fontSize+"' fill='"+fill+"' transform='translate("+x+", "+y+
-                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'><tspan class='tpExprUiOnly'>ⓧ&nbsp;</tspan>"+label+"</text>");
+                    ") rotate(45)' alignment-baseline='bottom' text-anchor='end'><tspan class='tpExprColRemove tpExprUiOnly' style='cursor:pointer'>ⓧ&nbsp;</tspan>"+label+"</text>");
         }
     }
 
@@ -12765,7 +12942,7 @@ var cellbrowser = function() {
         return lines;
     }
 
-    function exprTipShow(lines, anchorEl) {
+    function exprTipShow(lines, anchorEl, titleCount) {
         /* show the dot plot hover box: one line per string, the first one in bold. It goes above and
          * to the right of anchorEl, so the hovered dot's own row and column stay visible, and flips to
          * the left or below where there is no room. */
@@ -12779,7 +12956,7 @@ var cellbrowser = function() {
         for (let i=0; i < lines.length; i++) {
             let lineEl = document.createElement("div");
             lineEl.textContent = lines[i]; // labels come from the dataset, so never as HTML
-            if (i===0)
+            if (i < (titleCount || 1)) // the bold title: the first line, or the first titleCount lines
                 lineEl.className = "tpExprTipTitle";
             tip.appendChild(lineEl);
         }
@@ -12939,12 +13116,13 @@ var cellbrowser = function() {
 
         let colorPal = makeColorPalette(cDefGradPalette, 20);
 
+        let legHtmls = []; // the legend, see exprLegendSet()
         let legendMinX = leftPad+rowLabelWidth+(colCount*colWidth)+(0.5*cellCountColWidth);
         let violinRows = null; // violin mode: the stats of each row and gene, also for the hover box
         let doLog2 = !!(db.conf.matrixArrType && db.conf.matrixArrType.includes("int"));
         if (plotType==="heat") {
             plotHeatCells(htmls, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal);
-            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+            legendHeight = plotScaleLegend(legHtmls, 1, 1, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"]);
         } else if (plotType==="violin") {
             violinRows = exprData._origRowIdx.map(function(origIdx) {
@@ -12954,18 +13132,24 @@ var cellbrowser = function() {
                 });
             });
             plotViolinCells(htmls, violinRows, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, colorPal, textColor);
-            legendHeight = plotScaleLegend(htmls, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, textColor,
+            legendHeight = plotScaleLegend(legHtmls, 1, 1, colorPal, legendWidth, textColor,
                 "Average expression", ["Scaled per gene, from its lowest", "to its highest row"],
                 "Violin shape", ["Distribution of "+(doLog2 ? "log2(value+1)" : "the values")+" in", "each row, on one scale for all", "rows of a gene. Line: median"]);
         } else {
             plotDotCircles(htmls, syms, rowLabels, dotRows, leftPad+rowLabelWidth, topPad+colLabelHeight, colWidth, rowHeight, maxDotSize, colorPal, cellCounts, avgMin, avgMax);
-            legendHeight = plotLegend(htmls, avgMin, avgMax, legendMinX, topPad+colLabelHeight, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
+            legendHeight = plotLegend(legHtmls, avgMin, avgMax, 1, 1, colorPal, legendWidth, legendHeight, maxDotSize, textColor);
         }
 
-        let chartWidth = leftPad+rowLabelWidth+(colWidth*colCount)+legendWidth+cellCountColWidth+1; // +1 because the legend box can be 2 pixels wide
-        let chartHeight = topPad+colLabelHeight+Math.max(legendHeight, rowCount*rowHeight);
+        // the legend is not part of the plot: it is in the column right of the plot, which does not scroll,
+        // so it is never cut off on a narrow screen. Export SVG puts it back at legendMinX, see exprSvgWithLegend().
+        exprLegendSet("<svg id='tpExprLegendSvg' xmlns='http://www.w3.org/2000/svg' width='"+(legendWidth+2)+
+            "' height='"+(legendHeight+2)+"'>"+legHtmls.join("")+"</svg>");
 
-        htmls.unshift("<svg id='tpExprDotPlot' xmlns='http://www.w3.org/2000/svg' height='"+chartHeight+"' width='"+chartWidth+"'>");
+        let chartWidth = legendMinX;
+        let chartHeight = topPad+colLabelHeight+rowCount*rowHeight+4;
+
+        htmls.unshift("<svg id='tpExprDotPlot' xmlns='http://www.w3.org/2000/svg' height='"+chartHeight+"' width='"+chartWidth+
+            "' data-legend-x='"+legendMinX+"' data-legend-y='"+(topPad+colLabelHeight)+"'>");
 
         // used for mouseover later. They are drawn over the dots, so they must not take the mouse,
         // or the dot gets a mouseout, the lines go away, it gets a mouseover again: flicker
@@ -12980,6 +13164,16 @@ var cellbrowser = function() {
         let totalCells = exprData.cellTotal || cellCounts.reduce(function(a, b) { return a+b; }, 0);
         let fmt = function(n) { return n.toLocaleString('en-US'); };
 
+        let rowDescLines = function(rowI) {
+            /* "field: value" for the row, one line per field: with a subsplit, the row is
+             * "155 MB Glut :: Neuron" and the header "predicted group :: cell type" */
+            let fields = (headerLabel || "Row").split(" :: ");
+            let vals = String(rowLabels[rowI]).split(" :: ");
+            if (fields.length > 1 && fields.length===vals.length)
+                return fields.map(function(f, i) { return f+": "+stringEmptyLabel(vals[i]); });
+            return [(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI])];
+        };
+
         $(".tpDotCircle").on("mouseover", function(ev) {
                     onDotCircleHover(ev, topPad+colLabelHeight-8, chartHeight, leftPad+rowLabelWidth, legendMinX-10);
                     let rowI = parseInt(this.getAttribute("data-row"));
@@ -12989,10 +13183,9 @@ var cellbrowser = function() {
                     let pct = (cellCount===0) ? 0 : Math.round(100*nonZeroCount/cellCount);
                     // gene, then the row it crosses, then the numbers for that spot. The gene's own notes
                     // are in the gene name's hover box, as they are the same in every row.
-                    let lines = ["Gene: "+syms[colI],
-                        (headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                    let lines = [syms[colI]].concat(rowDescLines(rowI), [
                         "Expressed in: "+fmt(nonZeroCount)+" of "+fmt(cellCount)+" cells ("+pct+"%)",
-                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)];
+                        "Average expression: "+dotRows[rowI][colI][1].toFixed(2)]);
                     // violin mode: the tick in the violin is the median, on the violin's scale
                     let vStats = violinRows ? violinRows[rowI][colI] : null;
                     if (vStats && vStats.n > 0)
@@ -13014,26 +13207,33 @@ var cellbrowser = function() {
                     let pct = (totalCells===0) ? 0 : 100*cellCounts[rowI]/totalCells;
                     let ofWhat = exprData.perturbLabel ? "the "+exprData.perturbLabel+" cells" : "all cells";
                     if (dragState) return;
-                    exprTipShow([(headerLabel || "Row")+": "+stringEmptyLabel(rowLabels[rowI]),
+                    let desc = rowDescLines(rowI);
+                    exprTipShow(desc.concat([
                         "Cells: "+fmt(cellCounts[rowI])+" ("+pct.toFixed(1)+"% of "+ofWhat+")",
-                        "Drag up or down to move this row"], this);
+                        "Drag up or down to move this row"]), this, desc.length);
                 } );
         $(".tpExprColLabel").on("mouseover", function(ev) {
                     if (dragState) return;
                     let colI = parseInt(this.getAttribute("data-col"));
-                    exprTipShow(["Gene: "+syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
-                        ["Click to remove this gene from the plot", "Drag left or right to move it"]), this);
+                    if (ev.target.classList && ev.target.classList.contains("tpExprColRemove"))
+                        exprTipShow([syms[colI], "Click to remove this gene from the plot"], this);
+                    else
+                        exprTipShow([syms[colI]].concat(exprGeneDescLines(exprData.geneIds[colI], syms[colI]),
+                            ["Drag left or right to move this gene"]), this);
                 } );
         $(".tpExprRowLabel, .tpExprColLabel, .tpExprRowHide, .tpExprColGrip, .tpExprRowGrip").on("mouseout", exprTipHide);
         $(".tpExprColGrip").on("mouseover", function() {
                     if (!dragState) exprTipShow([syms[parseInt(this.getAttribute("data-col"))], "Drag left or right to move this gene"], this); });
         $(".tpExprRowGrip").on("mouseover", function() {
-                    if (!dragState) exprTipShow([stringEmptyLabel(rowLabels[parseInt(this.getAttribute("data-row"))]), "Drag up or down to move this row"], this); });
+                    if (dragState) return;
+                    let desc = rowDescLines(parseInt(this.getAttribute("data-row")));
+                    exprTipShow(desc.concat(["Drag up or down to move this row"]), this, desc.length); });
         $(".tpExprRowHide").on("mouseover", function(ev) {
                     if (dragState) return;
                     let rowI = parseInt(this.getAttribute("data-row"));
-                    exprTipShow([stringEmptyLabel(rowLabels[rowI]), "Click to hide this row",
-                        "'Show all' at the top shows it again"], this);
+                    let desc = rowDescLines(rowI);
+                    exprTipShow(desc.concat(["Click to hide this row",
+                        "'Show all' at the top shows it again"]), this, desc.length);
                 } );
         $(".tpExprRowHide").on("click", function(ev) {
                     exprTipHide(); // the plot is redrawn, so it never gets its mouseout
@@ -13127,7 +13327,7 @@ var cellbrowser = function() {
             // highlight the label, also when the arrow is dragged
             let labelEl = document.querySelector("#tpExprDotPlot "+(isCol ? ".tpExprColLabel[data-col='" : ".tpExprRowLabel[data-row='")+idx+"']") || this;
             dragState = {"el":labelEl, "isCol":isCol, "x0":ev.clientX, "y0":ev.clientY, "moved":false, "idx": idx,
-                "removeOnClick": this.classList.contains("tpExprColLabel")};
+                "removeOnClick": !!(ev.target.classList && ev.target.classList.contains("tpExprColRemove"))};
             document.addEventListener("pointermove", onDragMove);
             document.addEventListener("pointerup", onDragEnd);
             document.addEventListener("pointercancel", onDragEnd);
@@ -13220,6 +13420,8 @@ var cellbrowser = function() {
             plotEl.classList.add("tpExprStale");
         else
             plotEl.innerHTML = ""; // first load or an error message: nothing worth keeping
+        if (!hasPlot)
+            exprLegendSet("");
         let div = document.createElement("div");
         div.id = "tpExprStatus";
         div.className = "tpExprStatus tpExprStatusIndet" + (hasPlot ? " tpExprStatusOver" : "");
@@ -13777,6 +13979,12 @@ var cellbrowser = function() {
             return;
         header.inert = isBusy; // no clicks and no keyboard focus
         header.classList.toggle("tpExprBusy", isBusy);
+        // the order buttons above the plot, too
+        let bar = getById("tpExprPlotBar");
+        if (bar) {
+            bar.inert = isBusy;
+            bar.classList.toggle("tpExprBusy", isBusy);
+        }
     }
 
     function exprStatusThen(step, func, onError) {
@@ -13821,6 +14029,7 @@ var cellbrowser = function() {
             htmls.push("<button id='tpExprLoadRetry'>Try again</button>");
             htmls.push("</div>");
             plotEl.innerHTML = htmls.join("");
+            exprLegendSet("");
             $("#tpExprLoadErrorDetails").text("Details: "+msg);
             $("#tpExprLoadRetry").click(onRetry);
         }
@@ -14020,7 +14229,15 @@ var cellbrowser = function() {
     }
 
     function onEscapeCloseExprView(e) {
-        if(e.keyCode == 27) closeExprView(); 
+        /* Escape closes an open "Select" list first, and only then the window */
+        if (e.keyCode !== 27)
+            return;
+        let openPanels = $(".tpExprFilterPanel:visible");
+        if (openPanels.length !== 0) {
+            openPanels.hide();
+            return;
+        }
+        closeExprView();
     }
 
     var SUBSPLIT_MAX_VALUES = 20; // fields with more distinct values than this are hidden from the
@@ -14059,38 +14276,74 @@ var cellbrowser = function() {
     }
 
     function populateExprFilterPanel(panelId, btnId, labels, key, offLabels) {
-        /* fill a filter dropdown panel with checkboxes for each label. key: the field(s) the labels
-         * come from. If it is the same as last time, the unchecked labels stay unchecked.
-         * offLabels: optional, the labels to uncheck */
+        /* fill a "Select" dropdown panel: a search box, then a checkbox for each label. key: the field(s)
+         * the labels come from. If it is the same as last time, the unchecked labels stay unchecked and
+         * the search text stays. offLabels: optional, the labels to uncheck */
         var panel = getById(panelId);
         if (!panel) return;
+        var sameKey = (key!==undefined && panel._key===key);
         if (offLabels===undefined || offLabels===null)
-            offLabels = (key!==undefined && panel._key===key) ? exprFilterOffLabels(panelId) : [];
+            offLabels = sameKey ? exprFilterOffLabels(panelId) : [];
+        var query = sameKey ? (panel._query || "") : "";
         panel._labels = labels.slice();
         panel._key = key;
+        panel._query = query;
         var htmls = [];
+        htmls.push('<input type="search" class="tpExprFilterSearch" id="'+panelId+'Search" placeholder="Search" autocomplete="off">');
         var allOn = labels.every(function(l) { return offLabels.indexOf(l)===-1; });
-        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll"'+(allOn ? ' checked' : '')+'> Select all</label></div>');
+        htmls.push('<div class="tpExprFilterAll"><label><input type="checkbox" id="'+panelId+'SelectAll"'+(allOn ? ' checked' : '')+'> '+
+            '<span id="'+panelId+'SelectAllLabel">Select all</span></label></div>');
         for (var i = 0; i < labels.length; i++) {
             var isOn = offLabels.indexOf(labels[i])===-1;
             htmls.push('<div class="tpExprFilterItem"><label><input type="checkbox" class="tpExprFilterCheck" data-panel="'+panelId+'" data-idx="'+i+'"'+(isOn ? ' checked' : '')+'> '+labels[i]+'</label></div>');
         }
+        htmls.push('<div class="tpExprFilterNone" id="'+panelId+'None" style="display:none">No matches</div>');
         panel.innerHTML = htmls.join("");
         updateExprFilterBtnText(panelId, btnId, labels.length);
 
-        getById(panelId+'SelectAll').addEventListener('change', function() {
+        var searchEl = getById(panelId+'Search');
+        var selectAllEl = getById(panelId+'SelectAll');
+        var shownBoxes = function() {
+            /* the checkboxes that match the search */
+            return Array.prototype.filter.call(panel.querySelectorAll('.tpExprFilterCheck'), function(b) {
+                return b.closest('.tpExprFilterItem').style.display!=="none"; });
+        };
+        var syncSelectAll = function() {
+            /* "Select all" is checked when all labels that match the search are checked */
+            var shown = shownBoxes();
+            selectAllEl.checked = shown.length > 0 && shown.every(function(b) { return b.checked; });
+        };
+        var applySearch = function() {
+            var q = searchEl.value.trim().toLowerCase();
+            panel._query = searchEl.value;
+            var count = 0;
+            panel.querySelectorAll('.tpExprFilterItem').forEach(function(item) {
+                var show = (q==="" || item.textContent.toLowerCase().indexOf(q)!==-1);
+                item.style.display = show ? "" : "none";
+                if (show) count++;
+            });
+            getById(panelId+'SelectAllLabel').textContent = (q==="") ? "Select all" : "Select all matches";
+            getById(panelId+'None').style.display = (count===0) ? "" : "none";
+            syncSelectAll();
+        };
+        searchEl.value = query;
+        applySearch();
+        searchEl.addEventListener('input', applySearch);
+        searchEl.addEventListener('keydown', function(ev) {
+            if (ev.key==="Enter")
+                ev.preventDefault(); // nothing to submit
+        });
+
+        selectAllEl.addEventListener('change', function() {
             var checked = this.checked;
-            var boxes = panel.querySelectorAll('.tpExprFilterCheck');
-            boxes.forEach(function(b) { b.checked = checked; });
+            shownBoxes().forEach(function(b) { b.checked = checked; });
             updateExprFilterBtnText(panelId, btnId, labels.length);
             onExprFilterChange();
         });
         panel.querySelectorAll('.tpExprFilterCheck').forEach(function(box) {
             box.addEventListener('change', function() {
-                var total = labels.length;
-                var checkedCount = panel.querySelectorAll('.tpExprFilterCheck:checked').length;
-                getById(panelId+'SelectAll').checked = (checkedCount === total);
-                updateExprFilterBtnText(panelId, btnId, total);
+                syncSelectAll();
+                updateExprFilterBtnText(panelId, btnId, labels.length);
                 onExprFilterChange();
             });
         });
@@ -14380,6 +14633,7 @@ var cellbrowser = function() {
     var gExprPlotType = "dot";
     var gExprViolinWorker = null;
     var gExprViolinReq = 0;
+    var gExprViolinRun = null; // the violin computation that is running: {exprData, geneIds, done}
     var cViolinMaxCells = 20000; // per row and gene, more cells are subsampled: the shape stays the same
 
     function exprViolinWorker(onReady, onError) {
@@ -14397,17 +14651,54 @@ var cellbrowser = function() {
             .catch(onError);
     }
 
+    function exprViolinProgress(run) {
+        /* show how far the violin computation is. In violin view: the status bar over the plot. In
+         * another view: only a small note next to the plot type, so that plot stays usable. */
+        let n = run.geneIds.length;
+        let text = run.done+" of "+n+(n===1 ? " gene" : " genes");
+        if (gExprPlotType==="violin") {
+            exprViolinNote(null);
+            if (!gExprStatus)
+                exprStatusStart();
+            exprStatusSet("Computing violin plots", text, run.done/n);
+        } else
+            exprViolinNote("Computing violin plots: "+text, false);
+    }
+
+    function exprViolinNote(text, fadeOut) {
+        /* the small grey note next to the plot type dropdown. null hides it. fadeOut: hide it after a while */
+        let el = getById("tpExprViolinNote");
+        if (!el)
+            return;
+        clearTimeout(gExprViolinNoteTimer);
+        el.textContent = text || "";
+        el.style.display = text ? "inline" : "none";
+        if (text && fadeOut)
+            gExprViolinNoteTimer = setTimeout(function() { el.style.display = "none"; }, 8000);
+    }
+    var gExprViolinNoteTimer = null;
+
     function exprViolinCompute(exprData, geneIds, onDone) {
         /* load the expression vectors of geneIds, split them by the rows of the plot and compute the
          * violin shapes in the web worker. Stores them in exprData._violins[geneId], an array with one
          * entry per row of exprData. */
         let reqId = ++gExprViolinReq;
+        let run = {exprData: exprData, geneIds: geneIds, done: 0};
+        gExprViolinRun = run;
         let plotEl = getById("tpExprViewPlot");
         let showStatus = function(text) {
-            /* an error: replaces the plot */
+            /* an error: replaces the violin plot, but never another plot type */
+            if (gExprViolinRun===run)
+                gExprViolinRun = null;
+            if (gExprPlotType!=="violin") {
+                exprViolinNote(text, true);
+                return;
+            }
+            exprViolinNote(null);
             exprStatusEnd();
             if (plotEl)
                 plotEl.innerHTML = "<div style='padding:10px; color:#666'>"+text+"</div>";
+            exprLegendSet("");
         };
         let metaArr = exprData.metaData.arr;
         let rowCount = exprData.metaData.valCounts.length;
@@ -14417,14 +14708,18 @@ var cellbrowser = function() {
         let doGene = function(i) {
             if (reqId!==gExprViolinReq)
                 return; // replaced by a newer request
+            run.done = i;
             if (i>=geneIds.length) {
+                gExprViolinRun = null;
+                if (gExprPlotType!=="violin")
+                    exprViolinNote("Violin plots are ready", true);
+                else
+                    exprViolinNote(null);
                 onDone();
                 return;
             }
             let geneId = geneIds[i];
-            if (!gExprStatus)
-                exprStatusStart();
-            exprStatusSet("Computing violin plots", i+" of "+geneIds.length+(geneIds.length===1 ? " gene" : " genes"), i/geneIds.length);
+            exprViolinProgress(run);
             db.loadExprAndDiscretize(geneId, function(exprArr) {
                 if (reqId!==gExprViolinReq)
                     return;
@@ -14707,10 +15002,23 @@ var cellbrowser = function() {
     function buildExprDotplotFiltered(parentDomId, exprData) {
         /* render the dot plot applying the current split/subsplit filter selections and the row order
          * of the user. Violin plots need the distribution of the values: get them first. */
+        if (gExprViolinRun && gExprViolinRun.exprData!==exprData) {
+            // other genes or another split were loaded: the violins that are computed are not needed anymore
+            gExprViolinReq++;
+            gExprViolinRun = null;
+            exprViolinNote(null);
+        }
         if (gExprPlotType==="violin") {
             if (!exprData._violins)
                 exprData._violins = {};
             let missing = exprData.geneIds.filter(function(g) { return !exprData._violins[g]; });
+            let run = gExprViolinRun;
+            if (missing.length > 0 && run && run.exprData===exprData &&
+                    missing.every(function(g) { return run.geneIds.indexOf(g)!==-1; })) {
+                // they are already being computed, in the background: show the progress, its end draws them
+                exprViolinProgress(run);
+                return;
+            }
             if (missing.length > 0) {
                 exprViolinCompute(exprData, missing, function() {
                     if (getById(parentDomId) && gExprPlotType==="violin" && !gExprLoading &&
@@ -14769,7 +15077,7 @@ var cellbrowser = function() {
     function exprHideRow(exprData, origRowIdx) {
         /* the user clicked the x next to a row label of the dot plot: hide this row */
         if (!exprData._rowPrimaryIdx) {
-            // no subsplit: uncheck it in the 'Filter by' panel, which can show it again
+            // no subsplit: uncheck it in the 'Select' panel, which can show it again
             let panelId = "tpExprSplitFilterPanel";
             let panel = getById(panelId);
             let box = panel ? panel.querySelector(".tpExprFilterCheck[data-idx='"+origRowIdx+"']") : null;
@@ -14868,6 +15176,35 @@ var cellbrowser = function() {
             buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
     }
 
+    function exprLegendSet(html) {
+        /* show the legend of the gene expression plot in the column right of the plot. "" removes it. */
+        let el = getById("tpExprLegend");
+        if (el)
+            el.innerHTML = html;
+    }
+
+    function exprSvgWithLegend(svgEl) {
+        /* a copy of the plot svg with the legend at the place where it was before it moved to the
+         * column right of the plot: next to the plot, at the top of the first row */
+        let svgCopy = svgEl.cloneNode(true);
+        let legSvg = getById("tpExprLegendSvg");
+        if (!legSvg)
+            return svgCopy;
+        let x = parseFloat(svgEl.getAttribute("data-legend-x")) || 0;
+        let y = parseFloat(svgEl.getAttribute("data-legend-y")) || 0;
+        let legW = parseFloat(legSvg.getAttribute("width"));
+        let legH = parseFloat(legSvg.getAttribute("height"));
+        let g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        g.setAttribute("transform", "translate("+(x-1)+", "+(y-1)+")");
+        g.innerHTML = legSvg.innerHTML;
+        svgCopy.appendChild(g);
+        svgCopy.setAttribute("width", Math.max(parseFloat(svgEl.getAttribute("width")), x+legW));
+        svgCopy.setAttribute("height", Math.max(parseFloat(svgEl.getAttribute("height")), y+legH));
+        svgCopy.removeAttribute("data-legend-x");
+        svgCopy.removeAttribute("data-legend-y");
+        return svgCopy;
+    }
+
     function onExprExportSvgClick() {
         /* save the currently drawn dot plot as a standalone SVG file */
         let svgEl = document.getElementById("tpExprDotPlot");
@@ -14876,7 +15213,7 @@ var cellbrowser = function() {
             return;
         }
         // the x icons to remove genes and hide rows are only for the screen
-        let svgCopy = svgEl.cloneNode(true);
+        let svgCopy = exprSvgWithLegend(svgEl);
         for (let el of svgCopy.querySelectorAll(".tpExprUiOnly"))
             el.remove();
         let svgText = new XMLSerializer().serializeToString(svgCopy);
@@ -17353,25 +17690,21 @@ var cellbrowser = function() {
 
         htmls.push("<div id='tpExprViewHeader'>");
 
+        // two groups of controls side by side: what to plot, and how to split it into rows
+        htmls.push("<div class='tpExprGroup'><div class='tpExprGroupTitle'>Plot</div>");
+
         // Row -1: plot type
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push("<label for='tpExprPlotType' style='margin-left:6px; margin-right:6px; margin-bottom:0'>Plot type</label>");
         buildComboBox(htmls, "tpExprPlotType", [["dot", "Dot plot"], ["violin", "Violin plot"], ["heat", "Heatmap"]],
             ["dot", "violin", "heat"].indexOf(gExprPlotType), "Plot type", 150);
-        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' style='margin-left:6px' title='Sort the rows and the genes so that similar ones are next "+
-            "to each other: hierarchical clustering with optimal leaf ordering'>Order by similarity</button>");
-        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' style='margin-left:6px' title='Show the rows in their original order "+
-            "and the genes in the order in which they were added'>Reset order</button>");
-        htmls.push("<span id='tpExprExportRow' style='margin-left:30px'>");
-        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot as a vector image'>Export SVG</button>");
-        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot' style='margin-left:6px'>Export TSV</button>");
-        htmls.push("</span>");
+        htmls.push("<span id='tpExprViolinNote' style='display:none; margin-left:8px; color:#777; font-size:13px'></span>");
         htmls.push("</div>");
 
-        // Row 0: perturbation filter (only shown for perturbation datasets)
+        // Row 0: perturbation selection (only shown for perturbation datasets)
         if (db.conf.perturbationField) {
             htmls.push("<div class='tpExprHeaderRow' id='tpExprPerturbRow'>");
-            htmls.push('<label for="tpExprPerturbCombo">Filter by perturbation</label>');
+            htmls.push('<label for="tpExprPerturbCombo">Select perturbation</label>');
             htmls.push('<select id="tpExprPerturbCombo" placeholder="All cells"></select>');
             htmls.push('<span id="tpExprPerturbCount" style="font-size:14px;color:#555;margin-left:6px"></span>');
             htmls.push("</div>"); // tpExprHeaderRow row0
@@ -17381,11 +17714,14 @@ var cellbrowser = function() {
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprLabel" for="tpGeneExprGeneCombo">Show expression of </label>');
         htmls.push('<select style="width:250px" id="tpGeneExprGeneCombo" placeholder="Gene" class="tpCombo"></select>');
-        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn" style="margin-left: 6px">Add multiple genes</button>');
+        htmls.push("<span class='tpExprBtnPair'>");
+        htmls.push('<button id="tpGeneExprAddMulti" class="tpExprBtn">Add multiple genes</button>');
         // favorite genes are gene symbols, they do not make sense for ATAC peaks
         if (!db.peakOffsets)
-            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset" style="margin-left: 6px">Load all favorite genes</button>');
+            htmls.push('<button id="tpGeneExprAddFavs" class="tpExprBtn" title="Add all genes from &quot;My favorite genes&quot; in the left sidebar that are in this dataset">Load all favorite genes</button>');
+        htmls.push("</span>");
         htmls.push("</div>"); // tpExprHeaderRow row1
+        htmls.push("</div>"); // tpExprGroup "Plot"
 
         // try to use the current color field, but you cannot split on a number, so fall back to the default color field
         let metaName = getActiveColorField();
@@ -17406,19 +17742,17 @@ var cellbrowser = function() {
             }
         }
 
+        htmls.push("<div class='tpExprGroup'><div class='tpExprGroupTitle'>Rows</div>");
         // Row 2: split by + filter
         htmls.push("<div class='tpExprHeaderRow'>");
         htmls.push('<label id="tpGeneExprMetaLabel" for="tpGeneExprMetaCombo">Split by cell annotation</label>');
         buildMetaFieldCombo(htmls, "tpGeneExprMetaComboBox", "tpGeneExprMetaCombo", 0, metaName, "noNums");
         htmlAddInfoIcon(htmls, "Expression data can only be split by categorical fields. Numerical fields are not shown here.");
-        htmls.push("<label class='tpExprFilterLabel' id='tpExprSplitFilterLabel' for='tpExprSplitFilterBtn' style='display:none'>Filter by</label>");
+        htmls.push("<label class='tpExprFilterLabel' id='tpExprSplitFilterLabel' for='tpExprSplitFilterBtn' style='display:none'>Select</label>");
         htmls.push("<div class='tpExprFilterWrap'>");
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
-        htmls.push("<button id='tpExprRename' class='tpExprBtn' style='margin-left:6px' title='Rename or merge the values of this annotation. "+
-            "The new names are saved as a custom annotation field.'>Rename labels</button>");
-        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none; margin-left:6px' title='Show the rows again that were hidden with the x next to their name or with the filters'>Show all</button>");
         htmls.push("</div>"); // tpExprHeaderRow row2
 
         // Row 3: subsplit by + filter
@@ -17428,16 +17762,45 @@ var cellbrowser = function() {
         htmlAddInfoIcon(htmls, "Fields with more than "+SUBSPLIT_MAX_VALUES+" values are not shown here: each row "+
             "in the plot is one combination of the split field and the subsplit field, so a high-value-count "+
             "field like a per-sample or per-mouse ID would multiply into an unusably long list of mostly-empty rows.");
-        htmls.push("<label class='tpExprFilterLabel' id='tpExprSubsplitFilterLabel' for='tpExprSubsplitFilterBtn' style='display:none'>Filter by</label>");
+        htmls.push("<label class='tpExprFilterLabel' id='tpExprSubsplitFilterLabel' for='tpExprSubsplitFilterBtn' style='display:none'>Select</label>");
         htmls.push("<div class='tpExprFilterWrap'>");
         htmls.push("<button class='tpExprFilterBtn' id='tpExprSubsplitFilterBtn' style='display:none'>All &#9662;</button>");
         htmls.push("<div class='tpExprFilterPanel' id='tpExprSubsplitFilterPanel' style='display:none'></div>");
         htmls.push("</div>"); // tpExprFilterWrap
         htmls.push("</div>"); // tpExprHeaderRow row3
+        htmls.push("</div>"); // tpExprGroup "Rows"
 
         htmls.push("</div>"); //tpExprViewHeader
 
+        // the plot scrolls, the column on its right does not: the legend and the buttons for the
+        // plot stay in view however wide or long the plot is
+        htmls.push("<div id='tpExprBody'>");
+        htmls.push("<div id='tpExprMain'>");
+        // a toolbar right above the plot, for the buttons that change the plot itself. It does not scroll.
+        htmls.push("<div id='tpExprPlotBar'>");
+        htmls.push("<span class='tpExprBarLabel'>Order rows and genes</span>");
+        htmls.push("<span class='tpExprBtnPair'>");
+        htmls.push("<button id='tpExprOrderSim' class='tpExprBtn' title='Sort the rows and the genes so that similar ones are next "+
+            "to each other: hierarchical clustering with optimal leaf ordering'>By similarity</button>");
+        htmls.push("<button id='tpExprOrderReset' class='tpExprBtn' title='Show the rows in their original order "+
+            "and the genes in the order in which they were added'>Original order</button>");
+        htmls.push("</span>");
+        // these change the row labels and which rows are shown
+        htmls.push("<span class='tpExprBarSep'></span>");
+        htmls.push("<button id='tpExprRename' class='tpExprBtn' title='Rename or merge the values of this annotation. "+
+            "The new names are saved as a custom annotation field.'>Rename labels</button>");
+        htmls.push("<button id='tpExprShowAllRows' class='tpExprBtn' style='display:none' title='Show the rows again that were hidden with the x next to their name or that are not selected'>Show all</button>");
+        htmls.push("</div>"); // tpExprPlotBar
         htmls.push('<div id="tpExprViewPlot"></div>'); // empty div, will be filled later
+        htmls.push("</div>"); // tpExprMain
+        htmls.push("<div id='tpExprSide'>");
+        htmls.push("<div id='tpExprLegend'></div>"); // filled by buildExprDotplot
+        htmls.push("<div class='tpExprSideRow tpExprBtnPair' id='tpExprExportRow'>");
+        htmls.push("<button id='tpExprExportSvg' class='tpExprBtn' title='Save the plot and its legend as a vector image'>Export SVG</button>");
+        htmls.push("<button id='tpExprExportTsv' class='tpExprBtn' title='Save the average expression and percent-expressed values behind the plot'>Export TSV</button>");
+        htmls.push("</div>");
+        htmls.push("</div>"); // tpExprSide
+        htmls.push("</div>"); // tpExprBody
 
         htmls.push("</div>"); //tpExprViewContent
         htmls.push("</div>"); //tpExprView
@@ -17448,8 +17811,9 @@ var cellbrowser = function() {
 
         activateGeneCombo("tpGeneExprGeneCombo", onGeneExprGeneComboChange);
 
-        activateComboboxFixedWidth("tpGeneExprMetaCombo");
-        activateComboboxFixedWidth("tpGeneExprSubsplitCombo");
+        // both field lists can be searched, like the "Select" lists, however short they are
+        activateComboboxFixedWidth("tpGeneExprMetaCombo", true);
+        activateComboboxFixedWidth("tpGeneExprSubsplitCombo", true);
         activateComboboxFixedWidth("tpExprPlotType");
         syncSubsplitCombo();
 
@@ -17464,7 +17828,7 @@ var cellbrowser = function() {
             var perturbProbe = document.createElement('span');
             perturbProbe.style.cssText = 'position:absolute;left:-9999px;top:-9999px;visibility:hidden;font-size:14px;white-space:nowrap;padding:0 32px 0 8px';
             document.body.appendChild(perturbProbe);
-            var perturbW = 120;
+            var perturbW = 170; // the same width as the other dropdowns, wider only for long names
             for (var pi2 = 0; pi2 < perturbOpts.length; pi2++) {
                 perturbProbe.textContent = perturbOpts[pi2].text;
                 if (perturbProbe.offsetWidth > perturbW) perturbW = perturbProbe.offsetWidth;
@@ -17527,6 +17891,8 @@ var cellbrowser = function() {
             gExprPlotType = this.value;
             if (db.exprData && !gExprLoading)
                 buildExprDotplotFiltered("tpExprViewPlot", db.exprData);
+            if (gExprViolinRun && gExprPlotType!=="violin")
+                exprViolinProgress(gExprViolinRun); // keeps going quietly
         });
 
         // toggle filter panels on button click; close on outside click
@@ -17535,6 +17901,8 @@ var cellbrowser = function() {
             var wrap = $(this).parent();
             var panel = wrap.find('.tpExprFilterPanel');
             panel.toggle();
+            if (panel.is(":visible"))
+                panel.find('.tpExprFilterSearch').trigger("focus");
         });
         $(document).on('click', function(ev) {
             if (!$(ev.target).closest('.tpExprFilterWrap').length) {
@@ -17757,9 +18125,6 @@ var cellbrowser = function() {
         htmls.push('<button id="tpToolBarMore" class="gradientBackground ui-button ui-widget ui-corner-all" style="display:none; margin-top:3px; margin-left: 3px; height: 24px; border-radius:3px; padding-top:3px" title="The buttons that do not fit the window width">More</button>');
         $('body').append('<ul id="tpToolBarMoreList" class="dropdown-menu" style="display:none; position:fixed; z-index:9999"></ul>');
 
-        if (coordInfo && coordInfo.length>0 && coordInfo[coordInfo.length-1].shortLabel.length > 20)
-            //$('.chosen-drop').css({"width": "300px"});
-            layoutComboWidth += 50
 
         //buildLayoutCombo(dataset.coordLabel, htmls, coordInfo, "tpLayoutCombo", layoutComboWidth, nextLeft, 2);
         //nextLeft += 65+layoutComboWidth;
@@ -17795,7 +18160,10 @@ var cellbrowser = function() {
 
         $('#tpOpenImgButton').click( function() { openDatasetDialog(db.conf, db.name, "images") } );
 
-        activateCombobox("tpLayoutCombo", layoutComboWidth);
+        $("#tpLayoutCombo option[value='twoval']").prop("disabled", true).addClass("tpLayoutTwoValOpt");
+        // the same width as the Color by / Label by dropdowns in the Annotation tab. It used to grow by 50px for
+        // every dataset with a long layout name, and never shrink, until it ran past the edge of the sidebar
+        activateCombobox("tpLayoutCombo", metaBarWidth-10);
 
         if (parentName !== null) {
             activateCombobox("tpCollectionCombo", collectionComboWidth);
@@ -19126,6 +19494,11 @@ var cellbrowser = function() {
         $("#tpMultiGene").click ( onMultiGeneClick );
 
         $("#tpLeftTabs").tabs();
+        // the window may have been resized while another tab was shown, see sizeMetaPanel()
+        $("#tpLeftTabs").on("tabsactivate", function(ev, ui) {
+            if (ui.newPanel && ui.newPanel.attr("id")==="tpAnnotTab")
+                sizeMetaPanel();
+        });
         activateTab();
 
         $("#tpToolsNameSel").click(onSelectNameClick);
@@ -21206,8 +21579,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             prevRend.hideFlipbook();
             renderer.showFlipbook();
         }
-        let coordIdx = otherRend.twoVal ? "twoval" : db.findCoordIdx(otherRend.coords.coordInfo.shortLabel);
-        chosenSetValue("tpLayoutCombo", coordIdx);
+        layoutComboSet(otherRend);
         setLabelDropdown(renderer.getLabelField() ?? null);
         updateLabelHighlight(renderer.getLabelField());
         if (gLegend && gLegend.metaInfo && gLegend.metaInfo.name)

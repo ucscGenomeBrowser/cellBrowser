@@ -3492,7 +3492,8 @@ function MaxPlot(div, top, left, width, height, args) {
 
     this.setAxes = function(axes) {
         /* draw an x and a y axis over the dots. axes is an object with .xLabel, .yLabel and .margins
-         * ({left, right, top, bottom} in pixels, the space the data was padded with), or null for no axes */
+         * ({left, right, top, bottom} in pixels, the space the data was padded with), optionally .xLabelPos (see
+         * drawAxes), or null for no axes */
         self.axes = axes;
     };
 
@@ -3576,7 +3577,14 @@ function MaxPlot(div, top, left, width, height, args) {
         ctx.font = "bold 13px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "bottom";
-        ctx.fillText(self.axes.xLabel, (left + right) / 2, h - 4);
+        // the axis name at the bottom, centered under the axis. axes.xLabelPos {bottom, right} (pixels from the
+        // canvas edges) moves it, e.g. to the left of a control at the bottom right
+        let xLabelX = (left + right) / 2, xLabelY = h - 4;
+        if (self.axes.xLabelPos) {
+            xLabelX = (left + Math.min(right, w - self.axes.xLabelPos.right)) / 2;
+            xLabelY = h - self.axes.xLabelPos.bottom;
+        }
+        ctx.fillText(self.axes.xLabel, xLabelX, xLabelY);
         ctx.translate(14, (top + bottom) / 2);
         ctx.rotate(-Math.PI / 2);
         ctx.textBaseline = "middle";
