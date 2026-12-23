@@ -22862,6 +22862,13 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (mi.valCounts && mi.valCounts[intKey]) return (mi.valCounts[intKey][0]+"").replace(/_/g, " ");
         return ""+intKey;
     }
+    function deTypeValue(intKey) {
+        /* the value as it is in meta.tsv, for the worker to match. deTypeLabel is
+         * for display only: it swaps the short label in and "_" for " ". */
+        var mi = gDe.metaInfo;
+        if (mi.valCounts && mi.valCounts[intKey]) return ""+mi.valCounts[intKey][0];
+        return ""+intKey;
+    }
     function deTypeCount(intKey) {
         var mi = gDe.metaInfo;
         return (mi.valCounts && mi.valCounts[intKey]) ? (Number(mi.valCounts[intKey][1]) || 0) : 0;
@@ -23556,7 +23563,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             // real metadata field -> field+values (worker resolves via meta.tsv);
             // custom field -> explicit barcodes (worker's cellIds selector)
             return custom ? { ids: deValuesToCellIds(list), filter: filter }
-                          : { values: list.map(deTypeLabel), filter: filter };
+                          : { values: list.map(deTypeValue), filter: filter };
         }
         var dsName = db.name || (db.conf && db.conf.name);
         return {

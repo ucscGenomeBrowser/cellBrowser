@@ -198,13 +198,42 @@ def resolvePopulation(obs, sel, label):
     else:
         raise ValueError("%s: unknown selector type %r" % (label, stype))
 
+    group = _groupName(label)
+    if not mask.any():
+        if stype in ("field", "cluster"):
+            raise ValueError("%s: no cells have %s" % (group, _descSel(sel["field"], sel["values"])))
+        raise ValueError("%s: no cells match the selection" % group)
+
     filt = sel.get("filter")
     if filt and filt.get("field"):
+        n = int(mask.sum())
         mask = mask & _filterMask(obs, filt, label)
-
-    if not mask.any():
-        raise ValueError("%s: no cells match the selection" % label)
+        if not mask.any():
+            base = (" with " + _descSel(sel["field"], sel["values"])) if stype in ("field", "cluster") else ""
+            raise ValueError(
+                "%s: none of the %d cells%s also have %s. Remove that filter or "
+                "pick a value that overlaps the group."
+                % (group, n, base, _descFilter(filt)))
     return mask
+
+
+def _groupName(label):
+    """pop1/pop2 are the names in the spec; the user sees Group A/Group B."""
+    return {"pop1": "Group A", "pop2": "Group B"}.get(label, label)
+
+
+def _descSel(field, values, maxShown=5):
+    """'Field = v1 or v2', shortened for long value lists, for error messages."""
+    vals = [str(v) for v in values]
+    shown = " or ".join(vals[:maxShown])
+    if len(vals) > maxShown:
+        shown += " (and %d more)" % (len(vals) - maxShown)
+    return "%s = %s" % (field, shown)
+
+
+def _descFilter(filt):
+    vals = filt["values"] if filt.get("values") is not None else [filt.get("value", "")]
+    return _descSel(filt["field"], vals)
 
 
 def _writeResult(outdir, spec, genes, method, requested, source, n1, n2, t1, t2, stamp):
@@ -247,7 +276,10 @@ def _resolveBothPops(obs, spec):
         if filt and filt.get("field"):
             pop2 = pop2 & _filterMask(obs, filt, "pop2")
         if not pop2.any():
-            raise ValueError("pop2 (rest) has no cells")
+            if filt and filt.get("field"):
+                raise ValueError("Group B (all other cells): no cells outside Group A "
+                                 "have %s" % _descFilter(filt))
+            raise ValueError("Group B (all other cells): Group A already has every cell")
     else:
         pop2 = resolvePopulation(obs, p2, "pop2")
     return pop1, pop2
