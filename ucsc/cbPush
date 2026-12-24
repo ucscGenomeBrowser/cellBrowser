@@ -27,10 +27,3 @@ rsync --delete -avp /usr/local/apache/htdocs-cells/genes/ /usr/local/apache/htdo
 # the cbGenes files and marker databases; without this they only reached cells-beta when someone ran "cbPush downloads"
 rsync --delete -avp /usr/local/apache/htdocs-cells/downloads/ /usr/local/apache/htdocs-cells-beta/downloads/
 cbUpgrade -o /usr/local/apache/htdocs-cells-beta/
-# cbUpgrade does not rebuild search.json, so without this the landing-page search on cells-beta (and,
-# after cellsPush, on cells) does not find newly pushed datasets. Use the cellbrowser module from the
-# same checkout as cbUpgrade.
-cbLib=$(dirname "$(readlink -f "$(command -v cbUpgrade)")")/cbPyLib
-python -c 'import sys; sys.path.insert(0, sys.argv[1]); from cellbrowser.cellbrowser import buildSearchJson; buildSearchJson(sys.argv[2])' \
-    "$cbLib" /usr/local/apache/htdocs-cells-beta || exit 1
-echo Rebuilt /usr/local/apache/htdocs-cells-beta/search.json

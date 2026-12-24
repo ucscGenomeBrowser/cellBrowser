@@ -7720,10 +7720,16 @@ def makeIndexHtml(baseDir, outDir, devMode=False):
     markerMd5 = ""
     if isfile(markerIndex):
         markerMd5 = md5WithPython(markerIndex)
+    # cache-buster for search.json, the index of the dataset search. cbBuild and cbUpgrade rebuild it before this
+    searchJson = join(outDir, "search.json")
+    searchMd5 = ""
+    if isfile(searchJson):
+        searchMd5 = md5WithPython(searchJson)
 
     ofh.write("var rootMd5 = '%s';\n" % md5[:MD5LEN])
     ofh.write("var markerMd5 = '%s';\n" % markerMd5[:MD5LEN])
-    ofh.write('cellbrowser.main(rootMd5, markerMd5);\n')
+    ofh.write("var searchMd5 = '%s';\n" % searchMd5[:MD5LEN])
+    ofh.write('cellbrowser.main(rootMd5, markerMd5, searchMd5);\n')
     ofh.write('</script>\n');
     ofh.write('</html>\n')
 
@@ -7773,6 +7779,8 @@ def cbUpgrade(outDir, doData=True, doCode=False, devMode=False, port=None):
         else:
             topConfig = join(dataRoot, "cellbrowser.conf")
             rebuildCollections(dataRoot, outDir, [topConfig])
+            # the search index lists the same datasets, and makeIndexHtml() below needs its md5
+            buildSearchJson(outDir)
 
     if doCode or devMode:
         copyStatic(webDir, outDir)

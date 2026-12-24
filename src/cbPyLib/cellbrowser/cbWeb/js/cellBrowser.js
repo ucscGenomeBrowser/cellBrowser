@@ -99,6 +99,7 @@ var cellbrowser = function() {
 
     var gSearchIndex = null;         // MiniSearch instance, built on first use
     var gSearchIndexLoading = false; // true while search.json is being fetched
+    var gSearchMd5 = null;           // md5 of search.json from index.html, the cache-buster
     var gSearchIndexCallbacks = [];  // queued callbacks waiting for the index
     var gRunDatasetSearch = null;    // runSearch(query) of the open dataset dialog, so a filter change can re-run it
 
@@ -1649,7 +1650,9 @@ var cellbrowser = function() {
         gSearchIndexCallbacks.push(onDone);
         if (gSearchIndexLoading) return;
         gSearchIndexLoading = true;
-        $.getJSON(cbUtil.dataUrl("search.json"), function(docs) {
+        // without an md5 (old index.html, or a dataRoot), use a random cache-buster
+        var buster = gSearchMd5 || String(Date.now());
+        $.getJSON(cbUtil.dataUrl("search.json")+"?"+buster, function(docs) {
             var topByName = {};
             for (var ds of (datasetList || []))
                 topByName[ds.name] = ds;
@@ -22752,7 +22755,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     }
 
     /* ==== MAIN ==== ENTRY FUNCTION */
-    function main(rootMd5, markerMd5) {
+    function main(rootMd5, markerMd5, searchMd5) {
         /* Load the site config first (it may set the login API endpoint), then
          * start the app. loadClientConf always calls back, even if cb.conf is
          * absent, so startup is never blocked by a missing config file. */
@@ -22764,11 +22767,13 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             // that md5 describes the wrong file: it would pin the cache-buster to
             // a value that never changes when the real one does, hiding new
             // datasets. Drop it and let loadConfig() fall back to a random buster.
-            // the same for the md5 of the marker database index
+            // the same for the md5s of the marker database index and the search index
             gMarkerMd5 = markerMd5 || null;
+            gSearchMd5 = searchMd5 || null;
             if (cbUtil.dataRoot !== "") {
                 rootMd5 = null;
                 gMarkerMd5 = null;
+                gSearchMd5 = null;
             }
             loadProjectSubdomains(function() {
                 mainInit(rootMd5);
