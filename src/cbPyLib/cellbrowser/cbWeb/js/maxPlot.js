@@ -130,10 +130,16 @@ class CellSelection {
     }
 }
 
+var gWebgl2Checked = false; // webgl2FailReason() has found that WebGL2 works, no need to check again
+
 function webgl2FailReason() {
     /* return null if this browser can draw with WebGL2, otherwise a short reason why not.
      * The usual causes: WebGL switched off in the browser, a blocklisted GPU or driver,
-     * hardware acceleration disabled, or a remote desktop / VM without a GPU. */
+     * hardware acceleration disabled, or a remote desktop / VM without a GPU.
+     * Creating the test context is slow, so once it worked, it is not done again, e.g. for each
+     * panel of a grid. A failure is checked again. */
+    if (gWebgl2Checked)
+        return null;
     if (!window.WebGL2RenderingContext)
         return "no-webgl2-support";
     try {
@@ -148,6 +154,7 @@ function webgl2FailReason() {
     } catch (err) {
         return "webgl2-error";
     }
+    gWebgl2Checked = true;
     return null;
 }
 
@@ -183,6 +190,8 @@ function MaxPlot(div, top, left, width, height, args) {
     const gButtonDarkBackgroundClicked = "rgba(50, 50, 50, 0.6)";
     const gButtonBackgrounds = [gButtonBackground, gButtonDarkBackground, gButtonBackgroundClicked, gButtonDarkBackgroundClicked];
     const gCloseButtonFromRight = 60; // distance of "close" button from right edge
+    const gToolbarHeight = 36; // height of the bar above the panels in grid mode, see setToolbar()
+    const gToolbarCloseFromRight = 30; // distance of the smaller close button from right edge in grid mode
 
     const nonFatColor = "F9F9F9"; // color used in fattening mode for all non-fat cells
     const nonFatColorRect = "DDDDDD"; // rectangle mode: color used in fattening mode for all non-fat cells
@@ -244,7 +253,8 @@ function MaxPlot(div, top, left, width, height, args) {
         $(self.alphaSlider).css('background', this.isLight() ? '' : 'rgba(120,120,120,0.6)');
         $(self.radiusSlider).css('background', this.isLight() ? '' : 'rgba(120,120,120,0.6)');
 
-        if (self.sliderDiv) self.sliderDiv.style.backgroundColor = this.isLight() ? "rgba(255,255,255,0.75)" : "rgba(30,30,30,0.7)";
+        if (self.sliderDiv) self.sliderDiv.style.backgroundColor = hasToolbar() ? "transparent" : (this.isLight() ? "rgba(255,255,255,0.75)" : "rgba(30,30,30,0.7)");
+        if (hasToolbar()) self.group.bar.style.backgroundColor = self.isLight() ? "rgb(240, 240, 240)" : "rgb(25, 25, 25)";
         $(`#${this.div.id} > #tpWatermark`).css('color', this.isLight() ? 'black' : 'white');
         $('#mpProgressLabel').css('color', this.isLight() ? 'black' : 'white');
 
@@ -267,13 +277,14 @@ function MaxPlot(div, top, left, width, height, args) {
             canvas.style.backgroundColor = this.isLight() ? "white" : "black";
         }
 
-        if (this.childPlot) {
+        if (self.group && self.group.active===self) {
             const _b = `3px solid ${this.isLight() ? "black" : "white"}`;
             this.activeBorderDiv.style.borderTop    = _b;
             this.activeBorderDiv.style.borderRight  = _b;
             this.activeBorderDiv.style.borderBottom = _b;
             this.activeBorderDiv.style.borderLeft   = _b;
-            this.childPlot.setLightMode(mode);
+            for (const other of self.otherPlots())
+                other.setLightMode(mode);
         }
 
         self._labelCache = null; // label colors changed, invalidate bitmap cache
@@ -437,9 +448,11 @@ function MaxPlot(div, top, left, width, height, args) {
             self.selectBox = selectDiv; // we need this later
             self.setupMouse();
 
-            // connected plots
-            self.childPlot = null;    // plot that is syncing from us, see split()
-            self.parentPlot = null;   // plot that syncs to us, see split()
+            // connected plots: all panels of a split screen or grid share one group object,
+            // {plots: [...], active: plot, width, height}. plots[0] is the top-left panel, the
+            // active panel has the zoom buttons and forwards zoom, mode and redraws to the others.
+            // null when this plot is alone. See addPanel().
+            self.group = null;
 
         }
 
@@ -519,7 +532,7 @@ function MaxPlot(div, top, left, width, height, args) {
         outCtx.drawImage(self.bgCanvas, 0, 0);
 
         // WebGL clears its buffer after showing a frame, so draw again and copy it in the same task
-        self.drawDots();
+        self.drawDotsNow();
         const dots = document.createElement("canvas");
         dots.width = width;
         dots.height = height;
@@ -983,6 +996,17 @@ function MaxPlot(div, top, left, width, height, args) {
         var elem = document.createElement('div');
         elem.id = "tpWatermark";
         elem.style.cssText = `pointer-events: none;position: absolute; width: 1000px; opacity: 0.8; top: 10px; left: 45px; text-align: left; vertical-align: top; color: ${this.isLight() ? 'black' : 'white'}; font-size: 20px; font-weight:bold; font-style:oblique`;
+        if (hasToolbar()) {
+            // grid mode: the buttons are not on the panel, so the title can start at the left. Small panels
+            // get a smaller title, cut at the close button.
+            elem.style.left = "8px";
+            elem.style.top = "6px";
+            elem.style.fontSize = "15px";
+            elem.style.width = `calc(100% - ${gToolbarCloseFromRight+16}px)`;
+            elem.style.whiteSpace = "nowrap";
+            elem.style.overflow = "hidden";
+            elem.style.textOverflow = "ellipsis";
+        }
         elem.textContent = text;
         self.div.appendChild(elem);
         self.watermark = elem;
@@ -1166,8 +1190,9 @@ function MaxPlot(div, top, left, width, height, args) {
         if(DEBUG) console.log("alphaMult: "+target.port.alphaMult);
         target.calcRadius();
         target.drawDots();
-        var other = target.childPlot || target.parentPlot;
-        if (other && target.coords === other.coords) {
+        for (const other of target.otherPlots()) {
+            if (target.coords !== other.coords)
+                continue;
             other.port.alphaMult = multMap[sliderVal];
             other.calcRadius();
             other.drawDots();
@@ -1190,8 +1215,9 @@ function MaxPlot(div, top, left, width, height, args) {
         target.port.radiusMult = multMap[sliderVal];
         target.calcRadius();
         target.drawDots();
-        var other = target.childPlot || target.parentPlot;
-        if (other && target.coords === other.coords) {
+        for (const other of target.otherPlots()) {
+            if (target.coords !== other.coords)
+                continue;
             other.port.radiusMult = multMap[sliderVal];
             other.calcRadius();
             other.drawDots();
@@ -1336,7 +1362,7 @@ function MaxPlot(div, top, left, width, height, args) {
     }
 
     function addChildControls(top, left) {
-        addCloseButton(top, left);
+        return addCloseButton(top, left);
     }
 
     function appendButton(parentDiv, id, title, imgName) {
@@ -1648,8 +1674,9 @@ function MaxPlot(div, top, left, width, height, args) {
         for (var i = 0; i < coords.length/2; i++) {
             var x = coords[i*2];
             var y = coords[i*2+1];
-            // set everything outside of current zoom range to hidden
-            if ((x < minX) || (x > maxX) || (y < minY) || (y > maxY)) {
+            // set everything outside of current zoom range to hidden, and cells without a coordinate,
+            // which can be inside of the zoom range, e.g. in spatial layouts
+            if ((x < minX) || (x > maxX) || (y < minY) || (y > maxY) || (x===HIDCOORD && y===HIDCOORD)) {
                 pixelCoords[2*i] = HIDCOORD; // see isHidden()
                 pixelCoords[2*i+1] = HIDCOORD;
             }
@@ -2731,18 +2758,19 @@ function MaxPlot(div, top, left, width, height, args) {
     };
 
     this.syncChildProjection = function() {
-        /* spatial split screen: the child panel has its own projection, copy our zoom/pan to it
-         * if it shows the same layout */
-        const child = self.childPlot;
-        if (!child || child.port.projection === self.port.projection || child.coords.orig !== self.coords.orig)
-            return;
-        // the panels can have different clip spaces (different canvas sizes), so go through data coordinates
+        /* spatial split screen: the other panels have their own projection, copy our zoom/pan to
+         * the ones that show the same layout */
         const zr = self.port.projection.pxBounds(self.glRange(), self.canvas.width, self.canvas.height);
-        const gr = child.glRange();
-        const toGlX = (x) => 2 * (x - gr.minX) / (gr.maxX - gr.minX) - 1;
-        const toGlY = (y) => 2 * (y - gr.minY) / (gr.maxY - gr.minY) - 1;
-        child.port.projection.setBounds(toGlX(zr.minX), toGlX(zr.maxX), toGlY(zr.maxY), toGlY(zr.minY), false);
-        child.calcRadius();
+        for (const child of self.syncPlots()) {
+            if (child.port.projection === self.port.projection)
+                continue;
+            // the panels can have different clip spaces (different canvas sizes), so go through data coordinates
+            const gr = child.glRange();
+            const toGlX = (x) => 2 * (x - gr.minX) / (gr.maxX - gr.minX) - 1;
+            const toGlY = (y) => 2 * (y - gr.minY) / (gr.maxY - gr.minY) - 1;
+            child.port.projection.setBounds(toGlX(zr.minX), toGlX(zr.maxX), toGlY(zr.maxY), toGlY(zr.minY), false);
+            child.calcRadius();
+        }
     };
 
     this.glRange = function() {
@@ -2766,9 +2794,11 @@ function MaxPlot(div, top, left, width, height, args) {
             self.scaleData();
         }
         // a split from the URL happens before the image is loaded, so the image arrives here later
-        const other = self.childPlot || self.parentPlot;
-        if (other && !noShare && self.shareBackground && other.shareBackground)
-            other.setBackground(img, true);
+        if (noShare || !self.shareBackground)
+            return;
+        for (const other of self.otherPlots())
+            if (other.shareBackground)
+                other.setBackground(img, true);
     };
 
     function getSafeRect(width, height, sx, sy, sw, sh, dx, dy, dw, dh)  {
@@ -3020,15 +3050,158 @@ function MaxPlot(div, top, left, width, height, args) {
         self.setSize(self.width, self.height, false); // resize the various buttons
     }
 
-    this.quickResize = function(width, height) {
-       /* resize the canvas and move the status line, don't rescale or draw  */
+    function gridShape(n, width, height) {
+        /* return {cols, rows} for n panels in width x height: the shape that gives the panels the
+         * largest smaller side. Two panels are always side by side, like split screen always was. */
+        if (n <= 2)
+            return {cols: n, rows: 1};
+        let best = null;
+        for (let cols = 1; cols <= n; cols++) {
+            const rows = Math.ceil(n / cols);
+            const side = Math.min(width / cols, height / rows);
+            if (best===null || side >= best.side)
+                best = {cols, rows, side};
+        }
+        return {cols: best.cols, rows: best.rows};
+    }
 
-       // if in split screen mode, halve width first so all sizing below uses
-       // the correct per-panel width, then pass the resize to the child plot
-       if (self.childPlot) {
-           width = width/2;
-           self.childPlot.setPos(null, self.left+width);
-           self.childPlot.setSize(width, height, true);
+    function hasToolbar() {
+        /* true if our group shows its controls in a bar above the panels, see setToolbar() */
+        return Boolean(self.group && self.group.bar);
+    }
+
+    function groupPanelsHeight() {
+        /* height of the panels of our group together, without the toolbar */
+        return self.group.height - (hasToolbar() ? gToolbarHeight : 0);
+    }
+
+    function moveControls(plot, toBar) {
+        /* move the tool and zoom buttons of a panel into our group's toolbar, laid out in a row,
+         * or back onto the panel, where they are shown only if it is the active one */
+        const g = self.group;
+        for (const ctrlDiv of [plot.toolDiv, plot.zoomDiv]) {
+            // the buttons are separated by a line, at the bottom when in a column, at the right in a row
+            for (const button of ctrlDiv.children) {
+                const sep = toBar ? button.style.borderBottom : button.style.borderRight;
+                button.style.borderBottom = toBar ? "" : sep;
+                button.style.borderRight = toBar ? sep : "";
+            }
+            if (toBar) {
+                ctrlDiv.style.position = "static";
+                ctrlDiv.style.display = "flex";
+                g.barCtrls.appendChild(ctrlDiv);
+            } else {
+                ctrlDiv.style.position = "absolute";
+                ctrlDiv.style.display = (plot===g.active) ? "block" : "none";
+                plot.div.appendChild(ctrlDiv);
+            }
+        }
+    }
+
+    function moveSliders(plot, toBar) {
+        /* move the radius/transparency sliders of a panel into our group's toolbar, side by side, or back */
+        const sliderDiv = plot.sliderDiv;
+        const [radiusCont, alphaCont] = sliderDiv.children;
+        if (toBar) {
+            sliderDiv.style.position = "relative";
+            sliderDiv.style.top = "";
+            sliderDiv.style.right = "";
+            sliderDiv.style.width = "380px";
+            sliderDiv.style.height = "20px";
+            sliderDiv.style.backgroundColor = "transparent";
+            alphaCont.style.top = "5px";
+            alphaCont.style.left = "195px";
+            self.group.bar.insertBefore(sliderDiv, self.group.barHint);
+        } else {
+            sliderDiv.style.position = "absolute";
+            sliderDiv.style.right = "5px";
+            sliderDiv.style.width = "200px";
+            sliderDiv.style.height = "41px";
+            sliderDiv.style.backgroundColor = plot.isLight() ? "rgba(255,255,255,0.75)" : "rgba(30,30,30,0.7)";
+            alphaCont.style.top = "23px";
+            alphaCont.style.left = "5px";
+            plot.div.appendChild(sliderDiv);
+        }
+    }
+
+    this.setToolbar = function(show) {
+        /* grid mode: show the tool, zoom and slider controls in one bar above all panels, so they
+         * do not cover the panels when these are small. The zoom buttons act on the active panel,
+         * the others on all panels. show=false puts them back onto the panels. */
+        const g = self.group;
+        if (g===null || show===hasToolbar())
+            return;
+        const sliderPlot = g.plots.find((p) => p.sliderDiv);
+        if (show) {
+            const bar = document.createElement('div');
+            bar.id = "mpToolbar";
+            bar.style.cssText = "position:absolute; display:flex; align-items:center; gap:12px; padding:0 4px; box-sizing:border-box; overflow:hidden";
+            bar.style.height = gToolbarHeight+"px";
+            bar.style.backgroundColor = self.isLight() ? "rgb(240, 240, 240)" : "rgb(25, 25, 25)";
+
+            const ctrls = document.createElement('div');
+            ctrls.style.cssText = "display:flex; gap:12px";
+            bar.appendChild(ctrls);
+
+            const hint = document.createElement('div');
+            hint.style.cssText = "margin-left:auto; font-size:11px; color:#888; white-space:nowrap";
+            hint.textContent = "Zoom buttons and mouse wheel apply to the outlined panel";
+            bar.appendChild(hint);
+
+            g.plots[0].div.parentNode.appendChild(bar);
+            g.bar = bar;
+            g.barCtrls = ctrls;
+            g.barHint = hint;
+            moveControls(g.active, true);
+            if (sliderPlot)
+                moveSliders(sliderPlot, true);
+        } else {
+            moveControls(g.active, false);
+            if (sliderPlot)
+                moveSliders(sliderPlot, false);
+            g.bar.remove();
+            g.bar = null;
+        }
+
+        for (const p of g.plots) {
+            if (p.closeButton) {
+                p.closeButton.textContent = show ? "\u00d7" : "Close";
+                p.closeButton.title = show ? "Close this panel" : "";
+                p.closeButton.style.top = show ? "4px" : "10px";
+                p.closeButton.style.padding = show ? "0px 6px" : "3px";
+            }
+            if (p.watermark)
+                p.setWatermark(p.watermark.textContent);
+        }
+        self.setSize(g.width, g.height, true);
+    };
+
+    this.quickResize = function(width, height, onePanel) {
+       /* resize the canvas and move the status line, don't rescale or draw.
+        * In a group of panels, width and height are the size of all panels together: they are laid
+        * out as a grid from the position of the first panel, and each is resized to its cell.
+        * onePanel=true is used for that, to resize only this panel. */
+       if (self.group && !onePanel) {
+           const g = self.group;
+           g.width = width;
+           g.height = height;
+           const barHeight = hasToolbar() ? gToolbarHeight : 0;
+           if (hasToolbar()) {
+               g.bar.style.top = g.top+"px";
+               g.bar.style.left = g.left+"px";
+               g.bar.style.width = width+"px";
+           }
+           const shape = gridShape(g.plots.length, width, height-barHeight);
+           width = width / shape.cols;
+           height = (height-barHeight) / shape.rows;
+           const top = g.top + barHeight;
+           const left = g.left;
+           g.plots.forEach((p, i) => {
+               p.setPos(top + Math.floor(i / shape.cols) * height, left + (i % shape.cols) * width);
+               p.statusLine.style.display = (i===0 ? "" : "none");
+               if (p!==self)
+                   p.setSize(width, height, true, true);
+           });
        }
 
        let canvHeight = height - gStatusHeight;
@@ -3041,7 +3214,7 @@ function MaxPlot(div, top, left, width, height, args) {
        self.canvDiv.style.height = canvHeight+"px";
 
        if (self.closeButton) {
-           self.closeButton.style.left = width - gCloseButtonFromRight;
+           self.closeButton.style.left = (width - (hasToolbar() ? gToolbarCloseFromRight : gCloseButtonFromRight))+"px";
        }
 
        // css and actual canvas sizes: these must be identical, otherwise canvas gets super slow
@@ -3066,12 +3239,12 @@ function MaxPlot(div, top, left, width, height, args) {
        self.zoomDiv.style.left = (gZoomFromLeft)+"px";
 
        // move status line, dataset name and radius/transparency sliders
-       // in split mode the status bar spans both panels, so use double width
+       // with several panels, only the first one shows its status bar, below all panels
        var statusDiv = self.statusLine;
-       statusDiv.style.top = (height-gStatusHeight)+"px";
-       statusDiv.style.width = (self.childPlot ? width*2 : width)+"px";
+       statusDiv.style.top = ((self.group ? groupPanelsHeight() : height)-gStatusHeight)+"px";
+       statusDiv.style.width = (self.group ? self.group.width : width)+"px";
 
-       self.titleDiv.style.top = (height-gStatusHeight-gTitleSize-4)+"px";
+       self.titleDiv.style.top = ((self.group ? groupPanelsHeight() : height)-gStatusHeight-gTitleSize-4)+"px";
 
        if (self.sliderDiv)
            self.refreshSliderPos(false);
@@ -3087,7 +3260,7 @@ function MaxPlot(div, top, left, width, height, args) {
     this.refreshSliderPos = function(nearBottom) {
         /* reposition the slider div. nearBottom=true: just above status bar (single mode / right panel).
          * nearBottom=false: above the dataset title (left panel in split mode). */
-        if (!self.sliderDiv) return;
+        if (!self.sliderDiv || hasToolbar()) return;
         self.sliderDiv.style.bottom = "";
         if (nearBottom) {
             var sliderH = self.sliderDiv.offsetHeight || 38;
@@ -3109,13 +3282,14 @@ function MaxPlot(div, top, left, width, height, args) {
        }
     }
 
-    this.setSize = function(width, height, doRedraw) {
-        /* resize canvas on the page re-scale the data and re-draw, unless doRedraw is false */
+    this.setSize = function(width, height, doRedraw, onePanel) {
+        /* resize canvas on the page re-scale the data and re-draw, unless doRedraw is false.
+         * In a group, the size is that of all panels, unless onePanel is true, see quickResize() */
         if (width===null) {
             width = self.div.getBoundingClientRect().width;
         }
 
-        self.quickResize(width, height);
+        self.quickResize(width, height, onePanel);
 
         if(self.usesWebGL()) {
             // If we're drawing using WebGL, we have to reset the viewport
@@ -3217,12 +3391,24 @@ function MaxPlot(div, top, left, width, height, args) {
             // Initialize per-cell selection and hidden buffers
             self._bindSelected();
 
-            self.coords.hidden = new Uint8Array(this.getCount());
+            self.coords.hidden = missingCoordFlags();
             self.bindBuffer(1, self.a_Hidden, self.coords.hidden, self.ctx.UNSIGNED_BYTE);
         } else {
             self.scaleData();
         }
     };
+
+    function missingCoordFlags() {
+        /* return 1 for each cell without a coordinate in this layout (HIDCOORD), 0 otherwise. In WebGL,
+         * these cells are hidden with the a_Hidden flags, otherwise they would all be drawn and
+         * selected at the point (HIDCOORD,HIDCOORD), which is inside large layouts, e.g. spatial ones. */
+        const orig = self.coords.orig;
+        const flags = new Uint8Array(self.getCount());
+        for (let i = 0; i < flags.length; i++)
+            if (orig[2*i]===HIDCOORD && orig[2*i+1]===HIDCOORD)
+                flags[i] = 1;
+        return flags;
+    }
 
     this.setLabelCoords = function(labelCoords) {
         /* set the label coords and return true if there were any labels before */
@@ -3242,6 +3428,10 @@ function MaxPlot(div, top, left, width, height, args) {
         // split screen panels that always show the same colors, see cellBrowser.js twoValLinkColors()
         if (self.colorTwin && !fromTwin)
             self.colorTwin.setColorArr(colorArr, true);
+        if (!fromTwin)
+            for (const other of self.colorPlots())
+                if (other!==self)
+                    other.setColorArr(colorArr, true);
     };
 
     this.setColors = function(colors, fromTwin) {
@@ -3250,6 +3440,10 @@ function MaxPlot(div, top, left, width, height, args) {
        self.col.pal = colors;
        if (self.colorTwin && !fromTwin)
            self.colorTwin.setColors(colors, true);
+       if (!fromTwin)
+           for (const other of self.colorPlots())
+               if (other!==self)
+                   other.setColors(colors, true);
 
        if (self.flipBookEl) {
            $(self.flipBookEl).slider({
@@ -3399,7 +3593,22 @@ function MaxPlot(div, top, left, width, height, args) {
     }
 
     this.drawDots = function(doSvg) {
-        /* draw coordinates to canvas with current colors */
+        /* draw coordinates to canvas with current colors. In a group of panels, a change often redraws
+         * all of them, e.g. adding a panel or loading a layout into one, so there the drawing is done
+         * only once, at the next frame. */
+        if (self.group===null || doSvg!==undefined)
+            return self.drawDotsNow(doSvg);
+        self.drawCount = (self.drawCount || 0) + 1; // see drawDotsNow
+        if (!self.drawFrame)
+            self.drawFrame = requestAnimationFrame(function() {
+                self.drawFrame = null;
+                if (self.div.isConnected) // not if the panel was closed in the meantime
+                    self.drawDotsNow();
+            });
+    };
+
+    this.drawDotsNow = function(doSvg) {
+        /* draw coordinates to canvas with current colors, right away */
         if (self._suppressDraw) return;
         // nothing can be drawn with WebGL until the browser restores the context. SVG export does not need it.
         if (self.glContextLost && doSvg===undefined) return;
@@ -3486,8 +3695,9 @@ function MaxPlot(div, top, left, width, height, args) {
         if (self.axes)
             self.drawAxes();
 
-        if (self.childPlot)
-            self.childPlot.drawDots();
+        if (self.group && self.group.active===self)
+            for (const other of self.otherPlots())
+                other.drawDots();
     };
 
     this.setAxes = function(axes) {
@@ -3697,21 +3907,23 @@ function MaxPlot(div, top, left, width, height, args) {
         self.resetAlpha();
         self.resetRadius();
 
-        // Sync the child panel (split screen).
-        if (self.childPlot) {
-            if (self.usesWebGL()) {
-                // Spatial datasets give the child its own projection — reset it too.
-                if (self.childPlot.port.projection !== self.port.projection)
-                    self.childPlot.port.projection.reset();
-                self.childPlot.port.alphaMult  = 1.0;
-                self.childPlot.port.radiusMult = 1.0;
-                self.childPlot.calcRadius();
-            } else {
-                // Canvas-2D: reset child zoomRange and recompute its background/coord scaling.
-                // Use the child's own initZoom, not the parent's — in split-screen datasets
-                // the two panels can have different coordinate systems (e.g. UMAP vs Spatial).
-                copyObj(self.childPlot.port.initZoom, self.childPlot.port.zoomRange);
-                self.childPlot.scaleData();
+        // Sync the other panels (split screen).
+        if (self.group && self.group.active===self) {
+            for (const child of self.otherPlots()) {
+                if (self.usesWebGL()) {
+                    // Spatial datasets give the child its own projection — reset it too.
+                    if (child.port.projection !== self.port.projection)
+                        child.port.projection.reset();
+                    child.port.alphaMult  = 1.0;
+                    child.port.radiusMult = 1.0;
+                    child.calcRadius();
+                } else {
+                    // Canvas-2D: reset child zoomRange and recompute its background/coord scaling.
+                    // Use the child's own initZoom, not the parent's — in split-screen datasets
+                    // the two panels can have different coordinate systems (e.g. UMAP vs Spatial).
+                    copyObj(child.port.initZoom, child.port.zoomRange);
+                    child.scaleData();
+                }
             }
         }
     };
@@ -3748,8 +3960,10 @@ function MaxPlot(div, top, left, width, height, args) {
 
             // Recalculate radius
             this.calcRadius();
-            if (self.childPlot && self.childPlot.port.projection !== p)
-                self.childPlot.calcRadius();
+            if (self.group && self.group.active===self)
+                for (const child of self.otherPlots())
+                    if (child.port.projection !== p)
+                        child.calcRadius();
             self.syncChildProjection();
 
             // Redraw
@@ -3836,11 +4050,13 @@ function MaxPlot(div, top, left, width, height, args) {
         }
 
         // a special case for connected plots that are not sharing our pixel coordinates
-        if (self.childPlot && self.coords.orig===self.childPlot.coords.orig) {
-            if (self.usesWebGL()) {
-                self.childPlot.calcRadius();
-            } else {
-                self.childPlot.zoomBy(zoomFact, xPx, yPx);
+        if (self.group && self.group.active===self) {
+            for (const child of self.syncPlots()) {
+                if (self.usesWebGL()) {
+                    child.calcRadius();
+                } else {
+                    child.zoomBy(zoomFact, xPx, yPx);
+                }
             }
         }
 
@@ -4145,11 +4361,17 @@ function MaxPlot(div, top, left, width, height, args) {
     };
 
     this.selectOnlyShow = function() {
-    /* the opposite of selectHide() = remove all coords that are not selected */
-        var selCells = self.selCells;
-        if (selCells.size===0)
+    /* the opposite of selectHide() = remove all coords that are not selected. In a grid, on all panels. */
+        if (self.selCells.size===0)
             return;
+        for (const plot of self.colorPlots())
+            plot._onlyShowSelected();
+        self._selUpdate();
+    }
 
+    this._onlyShowSelected = function() {
+        /* hide the cells that are not selected on this panel */
+        var selCells = self.selCells;
         if (self.coords.origAll===undefined)
             self.coords.origAll = cloneArray(self.coords.orig);
         var coords = self.coords.orig;
@@ -4175,12 +4397,21 @@ function MaxPlot(div, top, left, width, height, args) {
             }
         }
         self.scaleData();
-        self._selUpdate();
     }
 
 
     this.selectHide = function() {
-    /* remove all coords that are selected */
+    /* remove all coords that are selected. In a grid, on all panels. */
+        for (const plot of self.colorPlots())
+            plot._hideSelected();
+
+        // Unselect all cells
+        self.selectSet([]);
+        self._selUpdate();
+    }
+
+    this._hideSelected = function() {
+        /* hide the selected cells on this panel */
         if (self.coords.origAll===undefined)
             self.coords.origAll = cloneArray(self.coords.orig);
 
@@ -4208,16 +4439,18 @@ function MaxPlot(div, top, left, width, height, args) {
 
             self.scaleData();
         }
-
-        // Unselect all cells
-        self.selectSet([]);
-        self._selUpdate();
-    }   
+    }
 
     this.unhideAll = function() {
-        /* undo the hide operation */
+        /* undo the hide operation. In a grid, on all panels. */
+        for (const plot of self.colorPlots())
+            plot._unhide();
+    }
+
+    this._unhide = function() {
+        /* undo the hide operation on this panel */
         if(self.usesWebGL()) {
-            this.coords.hidden.fill(0);
+            this.coords.hidden.set(missingCoordFlags());
             this.bindBuffer(1, this.a_Hidden, this.coords.hidden, self.ctx.UNSIGNED_BYTE);
         } else {
             if (self.coords.origAll!==undefined) {
@@ -4231,6 +4464,17 @@ function MaxPlot(div, top, left, width, height, args) {
     this.getCount = function() {
         /* return maximum number of cells in dataset, may include hidden cells, see isHidden() */
         return self.coords.orig.length / 2;
+    };
+
+    this.getLayoutCount = function() {
+        /* return number of cells that have a coordinate in this layout, hidden or not. In spatial
+         * datasets, a layout is often one section, with only some of the cells. */
+        const orig = self.coords.origAll || self.coords.orig; // origAll: before cells were hidden, canvas-2D only
+        let count = 0;
+        for (let i = 0; i < orig.length/2; i++)
+            if (!(orig[2*i]===HIDCOORD && orig[2*i+1]===HIDCOORD))
+                count++;
+        return count;
     };
 
     this.getVisibleCount = function() {
@@ -4252,7 +4496,8 @@ function MaxPlot(div, top, left, width, height, args) {
 
         if(self.usesWebGL()) {
             this._bindSelected();
-            if(self.childPlot) self.childPlot._bindSelected();
+            for (const other of self.otherPlots())
+                other._bindSelected();
         }
 
         if (self.onSelChange!==null)
@@ -4276,9 +4521,9 @@ function MaxPlot(div, top, left, width, height, args) {
         self.scaleData();
 
         // a special case for connected plots that are not sharing our pixel coordinates
-        if (self.childPlot && self.coords.orig===self.childPlot.coords.orig) {
-            self.childPlot.moveBy(xDiff, yDiff);
-        }
+        if (self.group && self.group.active===self)
+            for (const child of self.syncPlots())
+                child.moveBy(xDiff, yDiff);
     };
 
     this.labelAt = function(x, y) {
@@ -4413,28 +4658,31 @@ function MaxPlot(div, top, left, width, height, args) {
 
     this.activatePlot = function() {
         /* draw black border around plot, remove black border from all connected plots, call onActive */
-        if (self.parentPlot===null)
+        // only need to do something if we're not already the active plot
+        if (self.group===null || self.group.active===self)
             return false;
 
-        // only need to do something if we're not already the active plot
         const _bs = `3px solid ${this.isLight() ? "black" : "white"}`;
         self.activeBorderDiv.style.borderTop    = _bs;
         self.activeBorderDiv.style.borderRight  = _bs;
         self.activeBorderDiv.style.borderBottom = _bs;
         self.activeBorderDiv.style.borderLeft   = _bs;
-        self.parentPlot.activeBorderDiv.style.border = "none";
+        const prevActive = self.group.active;
+        self.group.active = self;
 
-        // flip the parent/child relationship
-        self.childPlot = self.parentPlot;
-        self.childPlot.parentPlot = self;
-        self.parentPlot = null;
-        self.childPlot.childPlot = null;
-
-        // hide/show the tool and zoom buttons
-        self.childPlot.zoomDiv.style.display = "none";
-        self.childPlot.toolDiv.style.display = "none";
-        self.zoomDiv.style.display = "block";
-        self.toolDiv.style.display = "block";
+        // only the active plot has the tool and zoom buttons
+        for (const other of self.otherPlots()) {
+            other.activeBorderDiv.style.border = "none";
+            other.zoomDiv.style.display = "none";
+            other.toolDiv.style.display = "none";
+        }
+        if (hasToolbar()) {
+            moveControls(prevActive, false);
+            moveControls(self, true);
+        } else {
+            self.zoomDiv.style.display = "block";
+            self.toolDiv.style.display = "block";
+        }
 
         // notify the UI
         self.onActiveChange(self);
@@ -4442,9 +4690,48 @@ function MaxPlot(div, top, left, width, height, args) {
     }
 
     this.isSplit = function() {
-        /* return true if this renderer has either a parent or a child plot = is in split screen mode */
-        return (isValid(self.parentPlot) || isValid(self.childPlot))
+        /* return true if this renderer is one of several panels = is in split screen or grid mode */
+        return self.group!==null;
     }
+
+    this.isActivePlot = function() {
+        /* true if this plot is alone or the active panel of its group */
+        return self.group===null || self.group.active===self;
+    }
+
+    this.otherPlots = function() {
+        /* return the other panels of our group, in layout order */
+        if (self.group===null)
+            return [];
+        return self.group.plots.filter((p) => p!==self);
+    }
+
+    this.colorPlots = function() {
+        /* the panels that show the same colors and hidden cells as we do: all panels of a grid
+         * (group.shareColors), otherwise just us. Split screen panels have their own colors. */
+        if (self.group && self.group.shareColors)
+            return self.group.plots;
+        return [self];
+    }
+
+    this.syncPlots = function() {
+        /* return the other panels that show the same layout as we do and so follow our zoom and pan */
+        return self.otherPlots().filter((p) => p.coords && self.coords && p.coords.orig===self.coords.orig);
+    }
+
+    /* The split screen code in cellBrowser.js was written for two panels: from the active plot,
+     * childPlot is the other one, from the inactive one, parentPlot is the active one. With more
+     * than two panels, childPlot is the first inactive one. */
+    Object.defineProperty(this, "childPlot", {get: function() {
+        if (self.group===null || self.group.active!==self)
+            return null;
+        return self.otherPlots()[0] || null;
+    }});
+    Object.defineProperty(this, "parentPlot", {get: function() {
+        if (self.group===null || self.group.active===self)
+            return null;
+        return self.group.active;
+    }});
 
     // https://stackoverflow.com/questions/73187456/canvas-determine-if-point-is-on-line
     //function distancePointFromLine(x0, y0, x1, y1, x2, y2) {
@@ -4791,7 +5078,7 @@ function MaxPlot(div, top, left, width, height, args) {
 
     this.onWheel = function(ev) {
         /* called when the user moves the mouse wheel */
-        if (self.parentPlot!==null)
+        if (!self.isActivePlot())
             return;
         debug(ev);
         var normWheel = normalizeWheel(ev);
@@ -4951,8 +5238,9 @@ function MaxPlot(div, top, left, width, height, args) {
                 self.lassoCtx.clearRect(0, 0, self.lassoCanvas.width, self.lassoCanvas.height);
             }
         }
-        if (self.childPlot)
-            self.childPlot.activateMode(modeName);
+        if (self.group && self.group.active===self)
+            for (const other of self.otherPlots())
+                other.activateMode(modeName);
     }
 
     this.randomDots = function(n, radius, mode) {
@@ -4980,18 +5268,31 @@ function MaxPlot(div, top, left, width, height, args) {
     };
 
     this.split = function() {
-        /* reduce width of renderer, create new renderer and place both side-by-side.
+        /* split screen: add a second panel. Returns the new panel. */
+        return self.addPanel();
+    };
+
+    this.addPanel = function(ownProjection) {
+        /* create a new renderer that is a copy of this one and add it to our group of panels, after
+         * the last one. All panels share the space this plot or its group had, see quickResize().
          * They initially share the .coords but setCoords() can break that relationship.
+         * ownProjection=true: the panel zooms on its own, for a panel that will show another layout.
+         * Returns the new panel.
          * */
-        var canvHeight  = self.canvas.height;
-        var canvLeft    = self.left;
-        var newWidth = self.width/2;
-        var newTop   = self.top;
-        var newLeft  = self.left+newWidth;
-        var newHeight = canvHeight+gStatusHeight;
+        var totalWidth  = self.group ? self.group.width  : self.width;
+        var totalHeight = self.group ? self.group.height : self.canvas.height+gStatusHeight;
+        var plotCount   = self.group ? self.group.plots.length : 1;
+        var first       = self.group ? self.group.plots[0] : self;
+
+        // the new panel is created at its final place, the others are moved further down
+        var shape = gridShape(plotCount+1, totalWidth, totalHeight);
+        var newWidth  = totalWidth / shape.cols;
+        var newHeight = totalHeight / shape.rows;
+        var newTop    = first.top  + Math.floor(plotCount / shape.cols) * newHeight;
+        var newLeft   = first.left + (plotCount % shape.cols) * newWidth;
 
         var newDiv = document.createElement('div');
-        newDiv.id = "mpPlot2";
+        newDiv.id = "mpPlot"+(plotCount+1);
         document.body.appendChild(newDiv);
 
         var opts = cloneObj(self.globalOpts);
@@ -5017,7 +5318,7 @@ function MaxPlot(div, top, left, width, height, args) {
         // without the panels interfering with each other.  Zoom/pan operations explicitly
         // mirror the parent's state onto the child projection (see zoomBy, zoom100, etc.).
         // For non-spatial datasets the original shared-projection behaviour is preserved.
-        if (self.background && self.usesWebGL()) {
+        if ((self.background || ownProjection) && self.usesWebGL()) {
             const p = self.port.projection;
             plot2.port.projection = new Matrix4();
             plot2.port.projection.setBounds(p.left, p.right, p.top, p.bottom, false);
@@ -5049,9 +5350,6 @@ function MaxPlot(div, top, left, width, height, args) {
         self.shareBackground = true;
         plot2.shareBackground = true;
 
-        self.setSize(newWidth, newHeight, false); // will call scaleData(), but not redraw.
-        self.statusLine.style.width = (newWidth * 2) + "px"; // span both panels
-
         plot2.onLabelClick = self.onLabelClick;
         plot2.onCellClick = self.onCellClick;
         plot2.onCellHover = self.onCellHover;
@@ -5076,20 +5374,27 @@ function MaxPlot(div, top, left, width, height, args) {
             plot2.bindBuffer(1, plot2.a_Hidden, plot2.coords.hidden, plot2.ctx.UNSIGNED_BYTE);
         }
 
-        self.childPlot = plot2;
-        plot2.parentPlot = self;
-        if (self.usesWebGL())
-            self.syncChildProjection(); // start the child at our view
+        if (self.group===null)
+            self.group = {plots: [self], active: self, width: totalWidth, height: totalHeight, top: self.top, left: self.left, bar: null};
+        self.group.plots.push(plot2);
+        plot2.group = self.group;
+
+        // lay out all panels; will call scaleData()
+        self.setSize(totalWidth, totalHeight, false);
+
+        const active = self.group.active;
+        if (active.usesWebGL())
+            active.syncChildProjection(); // start the new panel at the view of the active one
 
         plot2.drawDots();
 
-        const _borderStyle = `3px solid ${this.isLight() ? "black" : "white"}`;
-        self.activeBorderDiv.style.borderTop    = _borderStyle;
-        self.activeBorderDiv.style.borderRight  = _borderStyle;
-        self.activeBorderDiv.style.borderBottom = _borderStyle;
-        self.activeBorderDiv.style.borderLeft   = _borderStyle;
-        self.childPlot.zoomDiv.style.display = "none";
-        self.childPlot.toolDiv.style.display = "none";
+        const _borderStyle = `3px solid ${active.isLight() ? "black" : "white"}`;
+        active.activeBorderDiv.style.borderTop    = _borderStyle;
+        active.activeBorderDiv.style.borderRight  = _borderStyle;
+        active.activeBorderDiv.style.borderBottom = _borderStyle;
+        active.activeBorderDiv.style.borderLeft   = _borderStyle;
+        plot2.zoomDiv.style.display = "none";
+        plot2.toolDiv.style.display = "none";
 
         return plot2;
     };
@@ -5130,27 +5435,42 @@ function MaxPlot(div, top, left, width, height, args) {
         if (self.flipBookCont) self.flipBookCont.style.display = "";
     }
 
-    this.unsplit = function() {
-        /* remove the connected non-active renderer */
-        //var canvWidth = window.innerWidth - canvLeft - legendBarWidth;
-        var otherRend = self.childPlot;
-        self.childPlot = undefined;
-        if (!otherRend) {
-            otherRend = self.parentPlot;
-            self.parentPlot = undefined;
-        }
-        self.setSize(self.width*2, self.height, false);
+    this.removePanel = function(plot) {
+        /* remove a panel from our group, the others share its space. The active panel cannot be
+         * removed, activate another one first. Returns true if the panel was removed. */
+        const g = self.group;
+        if (g===null || plot===g.active || g.plots.indexOf(plot)===-1)
+            return false;
+        g.plots = g.plots.filter((p) => p!==plot);
+        plot.group = null;
+        plot.stopWebglWatch();
+        plot.div.remove();
 
-        otherRend.stopWebglWatch();
-        otherRend.div.remove();
-        self.activeBorderDiv.style.border = "none";
-        return;
+        const first = g.plots[0];
+        first.setPos(g.top, g.left);
+        if (g.plots.length===1) {
+            first.setToolbar(false);
+            first.group = null;
+            first.activeBorderDiv.style.border = "none";
+            first.statusLine.style.display = "";
+        }
+        first.setSize(g.width, g.height, false);
+        return true;
+    }
+
+    this.unsplit = function() {
+        /* remove all other panels, this one gets all their space */
+        if (self.group===null)
+            return;
+        self.activatePlot();
+        for (const other of self.otherPlots())
+            self.removePanel(other);
     }
 
     this.getWidth = function() {
         /* return total size of renderer, including any split child renderers */
-        if (self.childPlot)
-            return self.width + self.childPlot.width;
+        if (self.group)
+            return self.group.width;
         else
             return self.width;
     }

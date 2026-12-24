@@ -90,6 +90,14 @@ showTwoValPlot=off
 #   off / anything / absent   = hide it
 showGeneSets=off
 
+# Show "Sections side by side..." in the View menu, for datasets with several spatial
+# layouts (e.g. one per tissue section): shows up to 12 of them next to each other,
+# with shared coloring, legend and selection. Redmine #39049.
+# A feature flag like showLogin, defaults to OFF.
+#   on / true / 1 / yes       = show it
+#   off / anything / absent   = hide it
+showSectionGrid=off
+
 # Endpoint for the on-the-fly differential expression backend (Redmine #24912).
 # The frontend POSTs a DE job spec here and polls the same URL for status and
 # results. This is a site-wide service (one backend per server), so it belongs

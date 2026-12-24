@@ -2656,12 +2656,13 @@ var cellbrowser = function() {
         if (!el || !renderer) return;
         var visCount   = renderer.getVisibleCount();
         var totalCount = renderer.getCount();
+        var layoutCount = renderer.getLayoutCount(); // cells in this layout, e.g. in one spatial section
         var selCount   = renderer.getSelection().length;
         var parts = [];
-        if (visCount < totalCount)
-            parts.push(prettyNumber(visCount) + " of " + prettyNumber(totalCount) + " " + gSampleDesc + "s shown");
+        if (visCount < layoutCount)
+            parts.push(prettyNumber(visCount) + " of " + prettyNumber(layoutCount) + " " + gSampleDesc + "s shown");
         else
-            parts.push(prettyNumber(totalCount) + " " + gSampleDesc + "s");
+            parts.push(prettyNumber(layoutCount) + " " + gSampleDesc + "s");
         if (selCount > 0) {
             var pct = totalCount > 0 ? Math.round(selCount / totalCount * 100) : 0;
             parts.push(prettyNumber(selCount) + " selected (" + pct + "%)");
@@ -2672,8 +2673,7 @@ var cellbrowser = function() {
     function updateSelectionButtons() {
         /* remove the selection buttons if that's possible */
         let visCount = renderer.getVisibleCount();
-        let totalCount = renderer.getCount();
-        let hiddenCount = totalCount - visCount;
+        let hiddenCount = renderer.getLayoutCount() - visCount;
 
         if (hiddenCount===0)
             $("#tpShowAll").hide();
@@ -4416,6 +4416,14 @@ var cellbrowser = function() {
         return (v === "on" || v === "true" || v === "1" || v === "yes");
     }
 
+    function cbGridEnabled() {
+        /* Sections side by side (grid of spatial layouts), gated behind "showSectionGrid" in cb.conf, off by default */
+        if (gClientConf === null)
+            return false;
+        var v = (gClientConf["showSectionGrid"] || "").trim().toLowerCase();
+        return (v === "on" || v === "true" || v === "1" || v === "yes");
+    }
+
     function cbPropCmpEnabled() {
         /* Are the Proportion plot and Compare datasets tools turned on for this
          * site? Gated behind the "showPropCompare" flag in cb.conf, like
@@ -5512,6 +5520,7 @@ var cellbrowser = function() {
          htmls.push('<li><a href="#" id="tpZoomMinus" class="dropmenu-item"><span class="dropmenu-item-label">Zoom out</span><span class="dropmenu-item-content">-</span></a></li>');
          htmls.push('<li><a href="#" id="tpZoom100Menu" class="dropmenu-item"><span class="dropmenu-item-label">Zoom 100%</span><span class="dropmenu-item-content">space</span></a></li>');
          htmls.push('<li><a href="#" id="tpSplitMenu" class="dropmenu-item"><span id="tpSplitMenuEntry" class="dropmenu-item-label">Split screen</span><span class="dropmenu-item-content">t</span></a></li>');
+         htmls.push('<li id="tpGridMenuItem" style="display:none"><a href="#" id="tpGridMenu" class="dropmenu-item"><span id="tpGridMenuEntry" class="dropmenu-item-label">Sections side by side...</span><span class="dropmenu-item-content"></span></a></li>');
          htmls.push('<li><a href="#" id="tpHeatMenu" class="dropmenu-item"><span id="tpHeatMenuEntry" class="dropmenu-item-label">Toggle Heatmap</span><span class="dropmenu-item-content">h</span></a></li>');
 
          htmls.push('<li><hr class="half-rule"></li>');
@@ -5586,6 +5595,7 @@ var cellbrowser = function() {
        //$('#tpOnlySelectedButton').click( onShowOnlySelectedClick );
        $('#tpZoom100Menu').click( onZoom100Click );
        $('#tpSplitMenu').click( onSplitClick );
+       $('#tpGridMenu').click( onGridClick );
        $('#tpHeatMenu').click( onHeatClick );
        $('#tpZoomPlus').click( onZoomInClick );
        $('#tpZoomMinus').click( onZoomOutClick );
@@ -6419,9 +6429,19 @@ var cellbrowser = function() {
             myRend = renderer;
         if (myRend.colorTwin && !fromTwin)
             buildWatermark(myRend.colorTwin, showWatermark, true);
+        if (!fromTwin)
+            for (const other of myRend.colorPlots())
+                if (other!==myRend)
+                    buildWatermark(other, showWatermark, true);
 
         if (!myRend.isSplit() && !showWatermark) {
             myRend.setWatermark("");
+            return;
+        }
+
+        // in grid mode, the panels are small and all colored the same way, which the legend shows
+        if (gGridActive) {
+            myRend.setWatermark(myRend.coords.coordInfo.shortLabel);
             return;
         }
 
@@ -6940,12 +6960,16 @@ var cellbrowser = function() {
                    //renderer.drawDots();
                    changeUrl({"layout":null, "meta":null, "gene":null, "geneSet":null});
                    renderer.drawDots();
+               } else if (getVar("grid")!==undefined && gridAvailable()) {
+                   gridFromUrl(getVar("grid"));
+                   renderer.drawDots();
                } else if (getVar("split") === "1") {
                    activateSplit();
                    renderer.drawDots();
                } else {
                     $("#splitJoinDiv").hide();
                }
+               $("#tpGridMenuItem").toggle(gridAvailable());
                if (getVar("xy")!==undefined)
                    twoValFromUrl(getVar("xy"));
                cbTiming("render");
@@ -9315,6 +9339,8 @@ var cellbrowser = function() {
             layoutComboSet(renderer);
             return;
         }
+        if (gGridActive)
+            removeSplit(renderer); // the two-value plot is a split screen, not part of a grid
         if (renderer.isSplit()) {
             // the user picked it for the active side
             twoValShow(renderer, defs.x, defs.y);
@@ -9662,7 +9688,12 @@ var cellbrowser = function() {
         }
         $("#tpLayoutCombo_chosen").removeClass("tpLayoutIsTwoVal");
         var coordIdx = parseInt(params.selected);
-        changeLayout(coordIdx);
+        if (gGridActive) {
+            // grid: the active panel shows the new layout, the others stay
+            loadCoordSet(coordIdx, null, renderer, null);
+            gridSaveUrl(renderer, coordIdx);
+        } else
+            changeLayout(coordIdx);
 
         // remove the focus from the combo box
         removeFocus();
@@ -9899,7 +9930,7 @@ var cellbrowser = function() {
 
         if (db!==null && db.heatmap)
             removeHeatmap();
-        removeSplit(renderer);
+        removeSplit(renderer, true);
 
         db = new CbDbFile(datasetName);
         cellbrowser.db = db; // easier debugging
@@ -21564,15 +21595,15 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
     function onActRendChange(otherRend) {
         /* called after the user has activated a view with a click */
         renderer.legend = gLegend;
-        if (otherRend.colorTwin===renderer)
-            otherRend.legend = gLegend; // the two-value plot and the other side share colors and legend
+        if (otherRend.colorTwin===renderer || gGridActive)
+            otherRend.legend = gLegend; // the two-value plot and the other side share colors and legend, so do grid panels
         // move flipbook to the newly active panel
         var prevRend = renderer;
         renderer = otherRend;
         gLegend = otherRend.legend;
         if (mainRenderer) {
             mainRenderer.sliderTarget = otherRend;
-            if (mainRenderer.sliderDiv) {
+            if (mainRenderer.sliderDiv && !gGridActive) { // in grid mode, they stay in the toolbar
                 otherRend.div.appendChild(mainRenderer.sliderDiv);
                 mainRenderer.refreshSliderPos(otherRend !== mainRenderer);
             }
@@ -21590,8 +21621,8 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         buildLegendBar();
     }
 
-    function removeSplit(renderer) {
-        /* stop split screen mode */
+    function removeSplit(renderer, datasetChange) {
+        /* stop split screen mode. datasetChange: a new dataset is about to be loaded */
         if (!renderer)
             return;
         if (!renderer.childPlot && !renderer.parentPlot)
@@ -21614,6 +21645,7 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         if (mainCount) mainCount.classList.remove("split");
 
         $("#tpSplitMenuEntry").text("Split Screen");
+        endGrid(datasetChange);
         if (!renderer.twoVal)
             changeUrl({"xy": null});
         buildWatermark(renderer); // clears the watermark now that isSplit() is false
@@ -21647,6 +21679,165 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
         $("#mpCloseButton").click( function() { removeSplit(renderer);} );
         $("#tpSplitOnGene").text(splitButtonLabel(false));
 
+    }
+
+    /* Sections side by side: a grid of panels, one per spatial layout of the dataset, e.g. one per tissue
+     * section. Unlike split screen, the panels always share the coloring, the legend and the hidden cells; the
+     * selection is shared in both modes. Each panel zooms on its own. In the URL: grid=0.3.5 (layout indexes) */
+
+    const cGridMaxPanels = 12; // each panel is a WebGL context, browsers allow about 16 per page
+    const cGridDefaultPanels = 9; // how many layouts the dialog checks by default
+    var gGridActive = false;
+
+    function gridLayoutIdxs() {
+        /* the indexes of the layouts that can be shown in the grid: the spatial ones, they have an image */
+        var idxs = [];
+        db.conf.coords.forEach(function(c, i) {
+            if (c.images && c.images.length > 0)
+                idxs.push(i);
+        });
+        return idxs;
+    }
+
+    function gridAvailable() {
+        return cbGridEnabled() && db!==null && db.conf.coords!==undefined && gridLayoutIdxs().length > 1;
+    }
+
+    function gridSaveUrl(newRend, newIdx) {
+        /* save the layouts of the panels to the URL. newRend is about to show layout newIdx, its coordinates
+         * may still be loading. */
+        var idxs = renderer.group.plots.map(function(p) {
+            return (p===newRend) ? newIdx : db.findCoordIdx(p.coords.coordInfo.shortLabel);
+        });
+        changeUrl({"grid": idxs.join("."), "layout": null, "split": null});
+    }
+
+    function gridClosePanel(rend) {
+        /* user clicked the Close button of a grid panel */
+        var group = rend.group;
+        if (!group)
+            return;
+        if (group.plots.length <= 2) {
+            removeSplit(renderer);
+            return;
+        }
+        if (rend===group.active)
+            group.plots[0].activatePlot();
+        group.active.removePanel(rend);
+        gridSaveUrl();
+    }
+
+    function startGrid(coordIdxs) {
+        /* show the layouts coordIdxs side by side, the first one in the current panel */
+        coordIdxs = coordIdxs.slice(0, cGridMaxPanels);
+        if (coordIdxs.length < 2)
+            return;
+        if (renderer.isSplit())
+            removeSplit(renderer);
+        twoValClear(renderer);
+
+        $("#splitJoinDiv").hide();
+        renderer.onActiveChange = onActRendChange;
+        var mainCount = getById("tpCellCount");
+        if (mainCount) mainCount.classList.add("split");
+
+        renderer.legend = gLegend;
+        renderer.isMain = true;
+        mainRenderer = renderer;
+
+        var rends = [renderer];
+        for (var i = 1; i < coordIdxs.length; i++) {
+            var rend = renderer.addPanel(true);
+            rend.legend = gLegend;
+            rend.onSliderChange = onSliderChange;
+            rends.push(rend);
+        }
+        renderer.group.shareColors = true;
+        gGridActive = true;
+        renderer.setToolbar(true);
+
+        rends.forEach(function(rend, i) {
+            if (rend.closeButton)
+                rend.closeButton.addEventListener("click", function() { gridClosePanel(rend); });
+            if (db.findCoordIdx(rend.coords.coordInfo.shortLabel)!==coordIdxs[i])
+                loadCoordSet(coordIdxs[i], null, rend, null);
+            else
+                buildWatermark(rend, true, true);
+        });
+
+        $("#tpSplitMenuEntry").text("Unsplit Screen");
+        $("#tpGridMenuEntry").text("Hide sections side by side");
+        layoutComboSet(renderer);
+        changeUrl({"grid": coordIdxs.join("."), "layout": null, "split": null});
+    }
+
+    function endGrid(datasetChange) {
+        /* called by removeSplit() when the grid is closed: the main panel keeps its layout */
+        if (!gGridActive)
+            return;
+        gGridActive = false;
+        $("#tpGridMenuEntry").text("Sections side by side...");
+        if (datasetChange) {
+            changeUrl({"grid": null});
+            return;
+        }
+        changeUrl({"grid": null, "layout": db.findCoordIdx(renderer.coords.coordInfo.shortLabel)});
+        layoutComboSet(renderer);
+    }
+
+    function gridFromUrl(gridStr) {
+        /* restore the grid from the URL */
+        var count = db.conf.coords.length;
+        var idxs = gridStr.split(".").map(Number).filter(function(i) { return Number.isInteger(i) && i>=0 && i<count; });
+        if (idxs.length < 2) {
+            changeUrl({"grid": null});
+            return;
+        }
+        startGrid(idxs);
+    }
+
+    function onGridClick() {
+        /* user clicked View > Sections side by side: pick the layouts, or close the grid */
+        if (gGridActive) {
+            removeSplit(renderer);
+            return;
+        }
+        if (!gridAvailable()) {
+            alert("This dataset does not have more than one spatial layout to show side by side.");
+            return;
+        }
+
+        var idxs = gridLayoutIdxs();
+        var htmls = [];
+        htmls.push("<p>Show these layouts next to each other. They share the coloring, the legend and the selection, ");
+        htmls.push("and each one can be zoomed on its own. At most "+cGridMaxPanels+" can be shown at the same time.</p>");
+        htmls.push("<p><a href='#' id='tpGridAll'>Select all</a> &middot; <a href='#' id='tpGridNone'>Select none</a></p>");
+        htmls.push("<div style='column-width:180px; max-height:400px; overflow-y:auto'>");
+        idxs.forEach(function(coordIdx, i) {
+            var checked = (i < cGridDefaultPanels) ? " checked" : "";
+            htmls.push("<label style='display:block; font-weight:normal'><input type='checkbox' class='tpGridBox' value='"+coordIdx+"'"+checked+"> ");
+            htmls.push(htmlEscape(db.conf.coords[coordIdx].shortLabel)+"</label>");
+        });
+        htmls.push("</div>");
+        htmls.push("<p id='tpGridNote' style='color:#a00'></p>");
+
+        var buttons = [{text: "OK", click: function() {
+            var picked = $(".tpGridBox:checked").map(function() { return parseInt(this.value); }).get();
+            if (picked.length < 2) {
+                $("#tpGridNote").text("Please select at least two layouts.");
+                return;
+            }
+            if (picked.length > cGridMaxPanels) {
+                $("#tpGridNote").text("Please select at most "+cGridMaxPanels+" layouts.");
+                return;
+            }
+            $(this).dialog("close");
+            startGrid(picked);
+            renderer.drawDots();
+        }}];
+        showDialogBox(htmls, "Sections side by side", {showClose: true, width: 650, buttons: buttons});
+        $("#tpGridAll").click(function(ev) { $(".tpGridBox").prop("checked", true); ev.preventDefault(); });
+        $("#tpGridNone").click(function(ev) { $(".tpGridBox").prop("checked", false); ev.preventDefault(); });
     }
 
     function onSplitClick() {
