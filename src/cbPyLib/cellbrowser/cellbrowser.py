@@ -4468,10 +4468,295 @@ def justPoints(coords):
         points.append( (x,y) )
     return points
 
+def wkbPolygons(wkb):
+    """ return the polygons in a WKB geometry (Polygon or MultiPolygon, 2D or with Z, ISO or EWKB) as a list of
+    rings, each a list of (x, y). Only the outer ring of each polygon is returned, holes are skipped. """
+    polygons = []
+
+    def parseGeom(pos):
+        order = "<" if wkb[pos]==1 else ">"
+        geomType = struct.unpack_from(order+"I", wkb, pos+1)[0]
+        pos += 5
+        hasZ = bool(geomType & 0x80000000) or (geomType % 10000) // 1000 in (1, 3)
+        hasM = bool(geomType & 0x40000000) or (geomType % 10000) // 1000 in (2, 3)
+        if geomType & 0x20000000: # EWKB with an SRID
+            pos += 4
+        baseType = (geomType & 0x0fffffff) % 1000
+        dims = 2 + int(hasZ) + int(hasM)
+        if baseType==3: # polygon
+            ringCount = struct.unpack_from(order+"I", wkb, pos)[0]
+            pos += 4
+            for ringIdx in range(ringCount):
+                pointCount = struct.unpack_from(order+"I", wkb, pos)[0]
+                pos += 4
+                vals = struct.unpack_from(order+"%dd" % (pointCount*dims), wkb, pos)
+                pos += 8*pointCount*dims
+                if ringIdx==0:
+                    polygons.append([(vals[i], vals[i+1]) for i in range(0, len(vals), dims)])
+        elif baseType==6: # multipolygon: a list of polygons, each with its own header
+            partCount = struct.unpack_from(order+"I", wkb, pos)[0]
+            pos += 4
+            for partIdx in range(partCount):
+                pos = parseGeom(pos)
+        else:
+            errAbort("Cell outlines: only Polygon and MultiPolygon geometries are supported, found WKB type %d" % geomType)
+        return pos
+
+    parseGeom(0)
+    return polygons
+
+def ringArea(points):
+    " return the area of a polygon given as a list of (x, y), shoelace formula "
+    area = 0.0
+    for i in range(len(points)):
+        x1, y1 = points[i-1]
+        x2, y2 = points[i]
+        area += x1*y2 - x2*y1
+    return abs(area)/2.0
+
+def parseParquetOutlines(fname):
+    """ parse cell outlines from a parquet file: either Xenium's cell_boundaries.parquet (cell_id, vertex_x,
+    vertex_y) or Vizgen's cell boundaries (EntityID, Geometry as WKB, ZIndex), e.g. cell_boundaries.parquet or
+    cellpose_micron_space.parquet. Vizgen has an outline for each z-plane, the middle one is used, and of a cell
+    made of several polygons, the largest. Returns a dict cellId -> list of (x, y) """
+    try:
+        import pyarrow.parquet
+    except ImportError:
+        errAbort("%s: reading parquet files needs the Python package pyarrow. Install it with 'pip install pyarrow' "
+            "or convert the file to .csv.gz with the columns cellId, x, y" % fname)
+
+    table = pyarrow.parquet.read_table(fname)
+    cols = table.column_names
+    outlines = OrderedDict()
+    if "vertex_x" in cols:
+        idCol = "cell_id" if "cell_id" in cols else cols[0]
+        cellIds = table.column(idCol).to_pylist()
+        xs = table.column("vertex_x").to_pylist()
+        ys = table.column("vertex_y").to_pylist()
+        for cellId, x, y in zip(cellIds, xs, ys):
+            if isinstance(cellId, bytes):
+                cellId = cellId.decode("utf8")
+            outlines.setdefault(str(cellId), []).append((float(x), float(y)))
+    elif "Geometry" in cols and "EntityID" in cols:
+        cellIds = table.column("EntityID").to_pylist()
+        geoms = table.column("Geometry").to_pylist()
+        if "ZIndex" in cols:
+            zIdxs = table.column("ZIndex").to_pylist()
+            allZ = sorted(set(zIdxs))
+            midZ = allZ[len(allZ)//2]
+        else:
+            zIdxs = [0]*len(cellIds)
+            midZ = 0
+        # for each cell, the polygon on the z-plane closest to the middle one
+        bestDist = {}
+        for cellId, geom, z in zip(cellIds, geoms, zIdxs):
+            if geom is None:
+                continue
+            cellId = str(cellId)
+            dist = abs(z-midZ)
+            if cellId in bestDist and bestDist[cellId] <= dist:
+                continue
+            polygons = wkbPolygons(geom)
+            if len(polygons)==0:
+                continue
+            bestDist[cellId] = dist
+            outlines[cellId] = max(polygons, key=ringArea)
+        logging.info("Vizgen outlines: using the polygons on z-plane %s or the closest one" % midZ)
+    else:
+        errAbort("%s: unknown parquet format for cell outlines. Expected the columns cell_id, vertex_x, vertex_y "
+            "(Xenium) or EntityID, Geometry (Vizgen). Found: %s" % (fname, ", ".join(cols)))
+    return outlines
+
+def parseOutlines(fname):
+    """ parse a table with cell outlines (segmentation polygons). Either a .csv or .tsv file, optionally
+    gzipped, with a header line and one row per point: cell ID, x and y, like Xenium's cell_boundaries.csv.gz.
+    The points of a cell must be on consecutive lines, in drawing order. Or a parquet file from Xenium or
+    Vizgen, see parseParquetOutlines(). A last point that repeats the first one, as Xenium writes it, is removed.
+    Returns a dict cellId -> list of (x, y) """
+    if fname.endswith(".parquet"):
+        outlines = parseParquetOutlines(fname)
+    else:
+        sep = "," if ".csv" in basename(fname) else "\t"
+        outlines = OrderedDict()
+        fh = openFile(fname)
+        reader = csv.reader(fh, delimiter=sep)
+        next(reader) # skip the header
+        for row in reader:
+            if len(row)<3:
+                continue
+            cellId = row[0]
+            outlines.setdefault(cellId, []).append((float(row[1]), float(row[2])))
+    for cellId, points in iterItems(outlines):
+        if len(points)>1 and points[0]==points[-1]:
+            points.pop()
+    logging.info("Read outlines for %d cells from %s" % (len(outlines), fname))
+    return outlines
+
+def prepareOutlines(outlines, sampleNames, coordDict, limits):
+    """ scale the outlines like the coordinates. Returns a list with one entry per cell in the order of
+    sampleNames, None or ((centerX, centerY), points), the step size (1/50 of the mean cell radius, see
+    encodeOutlineSteps), the mean cell radius and the largest distance of a point from its cell's center. """
+    minX, maxX, minY, maxY, scaleX, scaleY, useTwoBytes, flipY = limits
+    cellPoints = []
+    maxOffset = 0
+    radiusSum = 0.0
+    cellCount = 0
+    for sampleName in sampleNames:
+        center = coordDict.get(sampleName)
+        points = outlines.get(sampleName)
+        if center is None or not points:
+            cellPoints.append(None)
+            continue
+        if len(points) > 255: # the count is a uint8: keep every n-th point
+            points = points[::int(math.ceil(len(points)/255.0))]
+        points = [scalePoint(scaleX, scaleY, minX, maxX, minY, maxY, flipY, useTwoBytes, x, y) for x, y in points]
+        cellPoints.append((center, points))
+        cellOffset = 0
+        for x, y in points:
+            cellOffset = max(cellOffset, abs(x-center[0]), abs(y-center[1]))
+        maxOffset = max(maxOffset, cellOffset)
+        radiusSum += cellOffset
+        cellCount += 1
+    radius = radiusSum/max(1, cellCount)
+    # the escape's int16 must hold a step, which is at most two times maxOffset
+    scale = max(radius / 50.0, maxOffset / 16000.0) or 1.0
+    return cellPoints, scale, radius, maxOffset
+
+def encodeOutlineSteps(cellInfos, scale):
+    """ return the points of cells as x,y steps, a bytearray: the first step from the cell's coordinate, the others
+    from the point before. A step of 1 is 'scale' coordinate units, so a step is usually a single int8. A pair
+    that does not fit is written as the byte -128 and then two little-endian int16. This is about 40% the size of
+    float32 points and the rounding is at most 1% of the radius. cellInfos: ((centerX, centerY), points) """
+    steps = bytearray()
+    for (centerX, centerY), points in cellInfos:
+        lastX, lastY = 0, 0
+        for x, y in points:
+            ix = int(round((x-centerX)/scale))
+            iy = int(round((y-centerY)/scale))
+            dx, dy = ix-lastX, iy-lastY
+            if -127 <= dx <= 127 and -127 <= dy <= 127:
+                steps.extend(struct.pack("<bb", dx, dy))
+            else:
+                steps.extend(struct.pack("<bhh", -128, dx, dy))
+            lastX, lastY = ix, iy
+    return steps
+
+def padTo4(arr):
+    " pad a uint8 array.array with zeros to a multiple of 4 bytes "
+    while len(arr) % 4 != 0:
+        arr.append(0)
+    return arr
+
+def writeOutlines(cellPoints, scale, outFname):
+    """ write all cell outlines to one gzipped binary file: one uint8 per cell with its number of points
+    (0 = no outline), padded to a multiple of 4 bytes, then the steps of all cells, see encodeOutlineSteps """
+    counts = padTo4(array.array("B", [0 if c is None else len(c[1]) for c in cellPoints]))
+    steps = encodeOutlineSteps([c for c in cellPoints if c is not None], scale)
+    tmpFname = outFname+".tmp"
+    ofh = gzip.GzipFile(tmpFname, "wb", mtime=0) # no time in the header, so the md5 only changes with the data
+    ofh.write(counts.tobytes())
+    ofh.write(bytes(steps))
+    ofh.close()
+    renameFile(tmpFname, outFname)
+
+OUTLINE_TILE_MIN_CELLS = 100000 # from this many cells with outlines, they are written as tiles
+OUTLINE_TILE_CELLS = 2000 # the tile size is chosen to have about this many cells per tile on average
+
+def writeOutlineTiles(cellPoints, scale, maxOffset, binFname, indexFname):
+    """ write the cell outlines as square tiles, so the browser can load only the tiles in view, with byte range
+    requests. A cell is in the tile of its center. binFname holds the tiles one after the other, row by row, each
+    gzipped on its own: uint32 cell count n, n uint32 cell indexes, n uint8 point counts padded to a multiple of
+    4 bytes, then the steps of the cells, see encodeOutlineSteps. indexFname is a JSON file with the grid and the
+    [offset, length] of each tile in binFname, [0, 0] for an empty tile. Returns the number of tiles. """
+    cells = [(i, c) for i, c in enumerate(cellPoints) if c is not None]
+    xs = [c[0][0] for i, c in cells]
+    ys = [c[0][1] for i, c in cells]
+    minX, maxX, minY, maxY = min(xs), max(xs), min(ys), max(ys)
+    area = max(maxX-minX, 1e-9) * max(maxY-minY, 1e-9)
+    tileSize = math.sqrt(area * OUTLINE_TILE_CELLS / len(cells))
+    cols = int((maxX-minX) / tileSize) + 1
+    rows = int((maxY-minY) / tileSize) + 1
+
+    tileCells = {}
+    for i, c in cells:
+        col = int((c[0][0]-minX) / tileSize)
+        row = int((c[0][1]-minY) / tileSize)
+        tileCells.setdefault(row*cols+col, []).append((i, c))
+
+    tiles = []
+    tmpFname = binFname+".tmp"
+    ofh = open(tmpFname, "wb")
+    offset = 0
+    for tileIdx in range(rows*cols):
+        tc = tileCells.get(tileIdx)
+        if not tc:
+            tiles.append([0, 0])
+            continue
+        data = struct.pack("<I", len(tc))
+        data += array.array("I", [i for i, c in tc]).tobytes() if sys.byteorder=="little" else struct.pack("<%dI" % len(tc), *[i for i, c in tc])
+        data += padTo4(array.array("B", [len(c[1]) for i, c in tc])).tobytes()
+        data += bytes(encodeOutlineSteps([c for i, c in tc], scale))
+        comp = gzip.compress(data, mtime=0)
+        ofh.write(comp)
+        tiles.append([offset, len(comp)])
+        offset += len(comp)
+    ofh.close()
+    renameFile(tmpFname, binFname)
+
+    index = OrderedDict()
+    index["minX"] = minX
+    index["minY"] = minY
+    index["tileSize"] = tileSize
+    index["cols"] = cols
+    index["rows"] = rows
+    index["maxOffset"] = maxOffset # cells reach this far over the edge of their tile
+    index["tiles"] = tiles
+    json.dump(index, open(indexFname, "w"), separators=(",", ":"))
+    logging.info("Wrote %d tiles (%d x %d, %d not empty) of cell outlines to %s, %d bytes" % \
+        (rows*cols, cols, rows, len(tileCells), binFname, offset))
+    return rows*cols
+
+def convertOutlines(inCoordInfo, coordInfo, sampleNames, coordDict, limits, coordDir):
+    """ if the layout has cell outlines, write them to coordDir and add 'outlines' to coordInfo. Above
+    OUTLINE_TILE_MIN_CELLS cells, or if the layout says outlineTiles=True, they are written as tiles. """
+    fname = inCoordInfo.get("outlines")
+    if fname is None:
+        return
+    outlines = parseOutlines(fname)
+    cellPoints, scale, radius, maxOffset = prepareOutlines(outlines, sampleNames, coordDict, limits)
+    cellCount = len([c for c in cellPoints if c is not None])
+    if cellCount==0:
+        errAbort("%s: none of the cell IDs in this file are in the meta data and the layout. Examples from the "
+            "file: %s, from the meta data: %s" % (fname, list(outlines)[:3], sampleNames[:3]))
+
+    outlineInfo = OrderedDict()
+    outlineInfo["cellCount"] = cellCount
+    outlineInfo["scale"] = scale
+    outlineInfo["radius"] = radius # the frontend draws outlines once a cell of this radius is big enough on the screen
+    outlineInfo["stepBytes"] = 1 # see encodeOutlineSteps(), for a change of the format later
+
+    for oldName in ["outlines.bin.gz", "outlines.bin", "outlines.json"]: # from an earlier build
+        if isfile(join(coordDir, oldName)):
+            os.remove(join(coordDir, oldName))
+    if inCoordInfo.get("outlineTiles", cellCount >= OUTLINE_TILE_MIN_CELLS):
+        binFname = join(coordDir, "outlines.bin")
+        indexFname = join(coordDir, "outlines.json")
+        writeOutlineTiles(cellPoints, scale, maxOffset, binFname, indexFname)
+        outlineInfo["tiled"] = True
+        addMd5(outlineInfo, binFname)
+        addMd5(outlineInfo, indexFname, keyName="indexMd5")
+    else:
+        outFname = join(coordDir, "outlines.bin.gz")
+        writeOutlines(cellPoints, scale, outFname)
+        addMd5(outlineInfo, outFname)
+        logging.info("Wrote outlines of %d cells to %s" % (cellCount, outFname))
+    coordInfo["outlines"] = outlineInfo
+
 def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
     " convert the coordinates "
     coordFnames = makeAbsDict(inConf, "coords")
     coordFnames = makeAbsDict(inConf, "coords", fnameKey="lineFile")
+    coordFnames = makeAbsDict(inConf, "coords", fnameKey="outlines")
 
     useTwoBytes = False # to save space, coordinates are reduced to the range 0-65535
 
@@ -4556,6 +4841,7 @@ def convertCoords(inDir, inConf, outConf, sampleNames, outMeta, outDir):
         outFnames.append(textOutBase)
         coordInfo, xVals, yVals = writeCoords(coordLabel, coordDict, sampleNames, coordBin, \
                 coordInfo, textOutName, limits)
+        convertOutlines(inCoordInfo, coordInfo, sampleNames, coordDict, limits, coordDir)
 
         clusterInfo = {}
         if hasLines:

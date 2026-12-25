@@ -881,6 +881,142 @@ function CbDbFile(url) {
         cbUtil.loadJson(jsonUrl, jsonDone, true);
     };
 
+    function decodeOutlineSteps(data, pos, total) {
+        /* decode the x,y steps written by encodeOutlineSteps() in cellbrowser.py, starting at byte pos of the
+         * Uint8Array data: one int8 per step, or the escape -128 followed by an x,y pair as little-endian int16.
+         * Returns an Int16Array with 2*total values. */
+        const steps = new Int16Array(2*total);
+        for (let k = 0; k < 2*total; k += 2) {
+            const b = data[pos++];
+            if (b===128) {
+                steps[k] = (data[pos] | (data[pos+1] << 8)) << 16 >> 16;
+                steps[k+1] = (data[pos+2] | (data[pos+3] << 8)) << 16 >> 16;
+                pos += 4;
+            } else {
+                steps[k] = b << 24 >> 24;
+                steps[k+1] = data[pos++] << 24 >> 24;
+            }
+        }
+        return steps;
+    }
+
+    function makeOutlineSet(cells, counts, steps, scale) {
+        /* return a set of cell outlines: cells has the cell indexes (null = all cells, in order), counts the number
+         * of points per cell, starts the index of each cell's first step in steps, steps the x,y steps in units of
+         * scale: the first from the cell's coordinate, the others from the point before. */
+        const starts = new Uint32Array(counts.length);
+        let total = 0;
+        for (let i = 0; i < counts.length; i++) {
+            starts[i] = total;
+            total += counts[i];
+        }
+        return {cells, counts, starts, steps, scale, total};
+    }
+
+    this.loadOutlines = function(coordInfo, onDone, onError) {
+        /* load the cell outlines of a layout that are all in one file, written by writeOutlines() in
+         * cellbrowser.py, and call onDone(outlineSet), see makeOutlineSet(). Loaded once per layout. */
+        if (!self.outlineCache)
+            self.outlineCache = {};
+        const cached = self.outlineCache[coordInfo.name];
+        if (cached) {
+            onDone(cached);
+            return;
+        }
+        const cellCount = self.conf.sampleCount;
+        var url = cbUtil.joinPaths([self.url, "coords", coordInfo.name, "outlines.bin.gz"]);
+        if (coordInfo.outlines.md5)
+            url += "?"+coordInfo.outlines.md5;
+        cbUtil.loadFile(url, Uint8Array, function(data) {
+            const countBytes = Math.ceil(cellCount / 4) * 4;
+            const counts = data.subarray(0, cellCount);
+            let total = 0;
+            for (let i = 0; i < cellCount; i++)
+                total += counts[i];
+            const outlines = makeOutlineSet(null, counts, decodeOutlineSteps(data, countBytes, total), coordInfo.outlines.scale);
+            self.outlineCache[coordInfo.name] = outlines;
+            onDone(outlines);
+        }, undefined, undefined, undefined, undefined, onError);
+    };
+
+    this.loadOutlineIndex = function(coordInfo, onDone) {
+        /* load the tile index of a layout with tiled cell outlines, see writeOutlineTiles() in cellbrowser.py, and
+         * call onDone(index). Loaded once per layout. */
+        if (!self.outlineIndexes)
+            self.outlineIndexes = {};
+        const cached = self.outlineIndexes[coordInfo.name];
+        if (cached) {
+            onDone(cached);
+            return;
+        }
+        var url = cbUtil.joinPaths([self.url, "coords", coordInfo.name, "outlines.json"]);
+        if (coordInfo.outlines.indexMd5)
+            url += "?"+coordInfo.outlines.indexMd5;
+        cbUtil.loadJson(url, function(index) {
+            self.outlineIndexes[coordInfo.name] = index;
+            onDone(index);
+        });
+    };
+
+    this.loadOutlineTiles = function(coordInfo, index, tileIdxs, onTile, onError) {
+        /* load tiles of cell outlines with byte range requests and call onTile(tileIdx, outlineSet) for each, see
+         * makeOutlineSet(). Tiles next to each other in the file, e.g. in one row of the view, are loaded with
+         * a single request. Each tile is gzipped on its own. Loaded tiles are kept, e.g. for the other panels. */
+        if (!self.outlineTileCache)
+            self.outlineTileCache = {};
+        if (!self.outlineTileCache[coordInfo.name])
+            self.outlineTileCache[coordInfo.name] = new Map();
+        const cache = self.outlineTileCache[coordInfo.name];
+        const toLoad = [];
+        for (const tileIdx of tileIdxs) {
+            if (cache.has(tileIdx))
+                onTile(tileIdx, cache.get(tileIdx));
+            else
+                toLoad.push(tileIdx);
+        }
+        var url = cbUtil.joinPaths([self.url, "coords", coordInfo.name, "outlines.bin"]);
+        if (coordInfo.outlines.md5)
+            url += "?"+coordInfo.outlines.md5;
+        const sorted = toLoad.sort((a, b) => index.tiles[a][0] - index.tiles[b][0]);
+        let group = [];
+        function loadGroup(group) {
+            const start = index.tiles[group[0]][0];
+            const last = index.tiles[group[group.length-1]];
+            cbUtil.loadFile(url, Uint8Array, function(data) {
+                for (const tileIdx of group) {
+                    const [offset, length] = index.tiles[tileIdx];
+                    const raw = pako.ungzip(data.subarray(offset - start, offset - start + length));
+                    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    const n = view.getUint32(0, true);
+                    const cells = new Uint32Array(n);
+                    for (let i = 0; i < n; i++)
+                        cells[i] = view.getUint32(4 + 4*i, true);
+                    const counts = raw.slice(4 + 4*n, 4 + 5*n);
+                    let total = 0;
+                    for (let i = 0; i < n; i++)
+                        total += counts[i];
+                    const stepPos = 4 + 4*n + Math.ceil(n / 4) * 4;
+                    const set = makeOutlineSet(cells, counts, decodeOutlineSteps(raw, stepPos, total), coordInfo.outlines.scale);
+                    set.tileIdx = tileIdx;
+                    cache.set(tileIdx, set);
+                    onTile(tileIdx, set);
+                }
+            }, undefined, undefined, start, last[0] + last[1] - 1, onError);
+        }
+        for (const tileIdx of sorted) {
+            if (group.length!==0) {
+                const prev = index.tiles[group[group.length-1]];
+                if (prev[0] + prev[1] !== index.tiles[tileIdx][0]) {
+                    loadGroup(group);
+                    group = [];
+                }
+            }
+            group.push(tileIdx);
+        }
+        if (group.length!==0)
+            loadGroup(group);
+    };
+
     this.loadTraces = function(onTracesDone) {
         /* load the trace file, add to self.traces and call onDone */
         function onFileDone(res) {

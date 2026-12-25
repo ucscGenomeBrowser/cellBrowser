@@ -130,6 +130,86 @@ class CellSelection {
     }
 }
 
+function triangulateOutlines(outlines) {
+    /* turn a set of cell outlines, as loaded by cbData and summed up by addOutlineSet() in MaxPlot, into
+     * triangles for WebGL: returns {tris, edges}, indexes into the outline points, three per triangle, two per
+     * edge. Ear clipping, so concave cells (common in MERFISH) are filled correctly. Done once per set, the
+     * result is kept on the set and shared by all panels. */
+    if (outlines.tris)
+        return outlines;
+    const counts = outlines.counts;
+    const starts = outlines.starts;
+    const verts = outlines.verts;
+    let pointCount = 0;
+    for (let i = 0; i < counts.length; i++)
+        if (counts[i] >= 3)
+            pointCount += counts[i];
+    const tris = new Uint32Array(3 * pointCount); // at most n-2 triangles per cell
+    const edges = new Uint32Array(2 * pointCount);
+    let t = 0;
+    let e = 0;
+    const idx = [];
+    for (let c = 0; c < counts.length; c++) {
+        const n = counts[c];
+        if (n < 3)
+            continue;
+        const base = starts[c];
+        const px = (j) => verts[2*(base+j)];
+        const py = (j) => verts[2*(base+j)+1];
+        for (let j = 0; j < n; j++) {
+            edges[e++] = base + j;
+            edges[e++] = base + (j+1) % n;
+        }
+        // orientation of the polygon, so convex corners can be told from concave ones
+        let area = 0;
+        for (let j = 0, l = n-1; j < n; l = j++)
+            area += px(l)*py(j) - px(j)*py(l);
+        const sign = area >= 0 ? 1 : -1;
+        idx.length = 0;
+        for (let j = 0; j < n; j++)
+            idx.push(j);
+        let guard = 0;
+        while (idx.length > 3 && guard++ < 4*n) {
+            let found = false;
+            for (let k = 0; k < idx.length; k++) {
+                const a = idx[(k + idx.length - 1) % idx.length], b = idx[k], d = idx[(k+1) % idx.length];
+                const ax = px(a), ay = py(a), bx = px(b), by = py(b), dx = px(d), dy = py(d);
+                const cross = (bx-ax)*(dy-ay) - (by-ay)*(dx-ax);
+                if (cross*sign <= 0)
+                    continue; // concave corner, not an ear
+                // an ear: no other point inside the triangle a-b-d
+                let inside = false;
+                for (const m of idx) {
+                    if (m===a || m===b || m===d)
+                        continue;
+                    const mx = px(m), my = py(m);
+                    const c1 = ((bx-ax)*(my-ay) - (by-ay)*(mx-ax)) * sign;
+                    const c2 = ((dx-bx)*(my-by) - (dy-by)*(mx-bx)) * sign;
+                    const c3 = ((ax-dx)*(my-dy) - (ay-dy)*(mx-dx)) * sign;
+                    if (c1 > 0 && c2 > 0 && c3 > 0) {
+                        inside = true;
+                        break;
+                    }
+                }
+                if (inside)
+                    continue;
+                tris[t++] = base+a; tris[t++] = base+b; tris[t++] = base+d;
+                idx.splice(k, 1);
+                found = true;
+                break;
+            }
+            if (!found)
+                break; // self-intersecting outline: fill the rest as a fan below
+        }
+        for (let k = 1; k + 1 < idx.length; k++) {
+            tris[t++] = base+idx[0]; tris[t++] = base+idx[k]; tris[t++] = base+idx[k+1];
+        }
+    }
+    outlines.tris = tris.subarray(0, t);
+    outlines.edges = edges.subarray(0, e);
+    return outlines;
+}
+
 var gWebgl2Checked = false; // webgl2FailReason() has found that WebGL2 works, no need to check again
 
 function webgl2FailReason() {
@@ -190,6 +270,11 @@ function MaxPlot(div, top, left, width, height, args) {
     const gButtonDarkBackgroundClicked = "rgba(50, 50, 50, 0.6)";
     const gButtonBackgrounds = [gButtonBackground, gButtonDarkBackground, gButtonBackgroundClicked, gButtonDarkBackgroundClicked];
     const gCloseButtonFromRight = 60; // distance of "close" button from right edge
+    const gOutlineMinRadius = 1.5; // cell outlines are drawn instead of dots once a cell's radius is this many pixels
+    const gOutlineEdgeRadius = 4; // and their edges once it is this many pixels, below that they make the picture dark
+    const gOutlineMaxTiles = 64; // tiled outlines: draw dots if more tiles than this are in view, about 2000 cells each
+    const gOutlineMaxCells2d = 10000; // canvas-2D only: draw dots if more cells than this are in view, about 5 us per outline
+    const gOutlinesPerPath = 200; // cells per canvas path when drawing outlines, see drawOutlines()
     const gToolbarHeight = 36; // height of the bar above the panels in grid mode, see setToolbar()
     const gToolbarCloseFromRight = 30; // distance of the smaller close button from right edge in grid mode
 
@@ -637,6 +722,7 @@ function MaxPlot(div, top, left, width, height, args) {
         if (!ok)
             return false;
         self.glContextLost = false;
+        self.outlineGl = null; // made again on the next draw
         self.ctx.viewport(0, 0, self.canvas.width, self.canvas.height);
         if (self.coords.gl)
             self.bindBuffer(2, self.a_Position, self.coords.gl, self.ctx.FLOAT);
@@ -1668,6 +1754,9 @@ function MaxPlot(div, top, left, width, height, args) {
             xMult = winWidth / spanX;
             yMult = winHeight / spanY;
         }
+
+        // keep the transform, the cell outlines are drawn with it, see dataToPx()
+        self.port.pxTransform = {minX, minY, xMult, yMult, xOffset, yOffset, border: borderSize, height: winHeight};
 
         // transform from data floats to screen pixel coordinates
         var pixelCoords = new Uint16Array(coords.length);
@@ -3648,7 +3737,13 @@ function MaxPlot(div, top, left, width, height, args) {
             drawBackground(self.ctx, self.background);
         }
 
-        if (!self.usesWebGL() && radius===0) {
+        // cell outlines instead of the dots, if the layout has them and the cells are big enough on the screen
+        const outlineState = outlinesWanted() ? outlineSets() : null;
+        updateOutlineHint(outlineState!==null);
+        if (outlineState && outlineState.complete) {
+            count = drawOutlineSets(outlineState.sets);
+        }
+        else if (!self.usesWebGL() && radius===0) {
             count = drawPixels(self.ctx, self.canvas.width, self.canvas.height, coords,
                 colArr, pal, alpha, self.selCells, self.fatIdx);
         }
@@ -3670,6 +3765,9 @@ function MaxPlot(div, top, left, width, height, args) {
                     break;
             }
         }
+        // tiles of outlines that are still loading: their cells are shown as dots, the loaded ones on top
+        if (outlineState && !outlineState.complete && outlineState.sets.length!==0)
+            drawOutlineSets(outlineState.sets);
 
         self.count = count;
 
@@ -3699,6 +3797,507 @@ function MaxPlot(div, top, left, width, height, args) {
             for (const other of self.otherPlots())
                 other.drawDots();
     };
+
+    // ---- cell outlines (segmentation polygons), e.g. from Xenium, drawn instead of the dots when zoomed in ----
+
+    function dataToPx() {
+        /* return functions x() and y() that convert data coordinates (coords.orig) to canvas pixels, the way
+         * the dots are drawn, and kx, ky, the pixels per data unit. null if the plot was not scaled yet. */
+        const w = self.canvas.width;
+        const h = self.canvas.height;
+        if (self.usesWebGL()) {
+            const zr = self.port.projection.pxBounds(self.glRange(), w, h);
+            const kx = w / (zr.maxX - zr.minX);
+            const ky = h / (zr.maxY - zr.minY);
+            return {x: (x) => (x - zr.minX) * kx, y: (y) => h - (y - zr.minY) * ky,
+                    dataX: (px) => zr.minX + px / kx, dataY: (py) => zr.minY + (h - py) / ky, kx, ky};
+        }
+        const t = self.port.pxTransform;
+        if (!t)
+            return null;
+        return {x: (x) => (x - t.minX) * t.xMult + t.border + t.xOffset,
+                y: (y) => t.height - t.yOffset - (y - t.minY) * t.yMult + t.border,
+                dataX: (px) => t.minX + (px - t.border - t.xOffset) / t.xMult,
+                dataY: (py) => t.minY + (t.height - t.yOffset + t.border - py) / t.yMult,
+                kx: t.xMult, ky: t.yMult};
+    }
+
+    function outlinesWanted() {
+        /* true if the layout has cell outlines and the cells are big enough on the screen to draw them. For tiled
+         * outlines, also not too many tiles may be in view. */
+        const info = self.coords.coordInfo ? self.coords.coordInfo.outlines : undefined;
+        if (!info || self.showOutlines===false)
+            return false;
+        const t = dataToPx();
+        if (t===null || info.radius * Math.min(t.kx, t.ky) < gOutlineMinRadius)
+            return false;
+        if (info.tiled) {
+            const index = outlineIndex();
+            if (index===null || visibleOutlineTiles(index, t).length > gOutlineMaxTiles)
+                return false;
+        }
+        if (!self.usesWebGL() && self.coords.px) {
+            // canvas-2D draws each outline as a path: too slow with many cells in view
+            const px = self.coords.px;
+            let inView = 0;
+            for (let i = 0; i < px.length; i += 2)
+                if (!(px[i]===HIDCOORD && px[i+1]===HIDCOORD) && ++inView > gOutlineMaxCells2d)
+                    return false;
+        }
+        return true;
+    }
+
+    function outlineRadiusPx() {
+        /* the mean cell radius in pixels at the current zoom */
+        const t = dataToPx();
+        return t===null ? 0 : self.coords.coordInfo.outlines.radius * Math.min(t.kx, t.ky);
+    }
+
+    function outlineIndex() {
+        /* return the tile index of the current layout's tiled outlines, or null if it is still loading */
+        const coords = self.coords;
+        const coordInfo = coords.coordInfo;
+        if (coords.outlineIndex && coords.outlineIndex.coordInfo===coordInfo)
+            return coords.outlineIndex.index;
+        if (self.onNeedOutlineIndex && coords.outlineIndexLoading!==coordInfo) {
+            coords.outlineIndexLoading = coordInfo;
+            self.onNeedOutlineIndex(coordInfo, function(index) {
+                if (self.coords.coordInfo!==coordInfo)
+                    return;
+                self.coords.outlineIndex = {coordInfo, index};
+                scheduleOutlineDraw();
+            });
+        }
+        return null;
+    }
+
+    function visibleOutlineTiles(index, t) {
+        /* return the indexes of the tiles that are not empty and can have cells in view. A cell is in the tile of
+         * its center, so the view is made larger by the farthest a cell reaches from its center. */
+        const w = self.canvas.width;
+        const h = self.canvas.height;
+        const m = index.maxOffset;
+        const x0 = Math.min(t.dataX(0), t.dataX(w)) - m, x1 = Math.max(t.dataX(0), t.dataX(w)) + m;
+        const y0 = Math.min(t.dataY(0), t.dataY(h)) - m, y1 = Math.max(t.dataY(0), t.dataY(h)) + m;
+        const c0 = Math.max(0, Math.floor((x0 - index.minX) / index.tileSize));
+        const c1 = Math.min(index.cols-1, Math.floor((x1 - index.minX) / index.tileSize));
+        const r0 = Math.max(0, Math.floor((y0 - index.minY) / index.tileSize));
+        const r1 = Math.min(index.rows-1, Math.floor((y1 - index.minY) / index.tileSize));
+        const res = [];
+        for (let r = r0; r <= r1; r++)
+            for (let c = c0; c <= c1; c++)
+                if (index.tiles[r*index.cols+c][1] > 0)
+                    res.push(r*index.cols+c);
+        return res;
+    }
+
+    function outlineSets() {
+        /* return {sets, complete}: the outline sets of the current layout to draw (all in one, or the tiles in view)
+         * and whether all of them are loaded. Loads the missing ones, see addOutlineSet(). */
+        const coords = self.coords;
+        const coordInfo = coords.coordInfo;
+        if (!coords.outlines || coords.outlines.coordInfo!==coordInfo)
+            coords.outlines = {coordInfo, sets: new Map(), loading: new Set()}; // key: tile index, or "all"
+        const o = coords.outlines;
+        if (!coordInfo.outlines.tiled) {
+            if (o.sets.has("all"))
+                return {sets: [o.sets.get("all")], complete: true};
+            if (!o.loading.has("all") && self.onNeedOutlines) {
+                o.loading.add("all");
+                self.onNeedOutlines(coordInfo, function(set) { addOutlineSet(coordInfo, "all", set); });
+            }
+            return {sets: [], complete: false};
+        }
+        const index = outlineIndex();
+        if (index===null)
+            return {sets: [], complete: false};
+        const wanted = visibleOutlineTiles(index, dataToPx());
+        const sets = [];
+        const missing = [];
+        for (const tileIdx of wanted) {
+            const set = o.sets.get(tileIdx);
+            if (set)
+                sets.push(set);
+            else if (!o.loading.has(tileIdx))
+                missing.push(tileIdx);
+        }
+        if (missing.length!==0 && self.onNeedOutlineTiles) {
+            for (const tileIdx of missing)
+                o.loading.add(tileIdx);
+            self.onNeedOutlineTiles(coordInfo, index, missing, function(tileIdx, set) { addOutlineSet(coordInfo, tileIdx, set); });
+        }
+        return {sets, complete: sets.length===wanted.length};
+    }
+
+    function addOutlineSet(coordInfo, key, set) {
+        /* add a loaded outline set of layout coordInfo and redraw. The steps are added up to points in data
+         * coordinates once, they are kept on the set, which the panels share. */
+        const coords = self.coords;
+        if (coords.coordInfo!==coordInfo || !coords.outlines || coords.outlines.coordInfo!==coordInfo)
+            return; // the layout was changed while it was loading
+        if (!set.verts) {
+            const orig = coords.origAll || coords.orig; // origAll: before cells were hidden, canvas-2D only
+            const verts = new Float32Array(2*set.total);
+            for (let j = 0; j < set.counts.length; j++) {
+                const cell = set.cells ? set.cells[j] : j;
+                const x = orig[2*cell];
+                const y = orig[2*cell+1];
+                let k = 2*set.starts[j];
+                let ix = 0;
+                let iy = 0;
+                for (let p = 0; p < set.counts[j]; p++, k += 2) {
+                    ix += set.steps[k];
+                    iy += set.steps[k+1];
+                    verts[k] = x + ix*set.scale;
+                    verts[k+1] = y + iy*set.scale;
+                }
+            }
+            set.verts = verts;
+        }
+        coords.outlines.sets.set(key, set);
+        coords.outlines.loading.delete(key);
+        scheduleOutlineDraw();
+    }
+
+    function scheduleOutlineDraw() {
+        /* redraw at the next frame: tiles arrive one after the other, they should not each draw everything */
+        if (!self.outlineDrawFrame)
+            self.outlineDrawFrame = requestAnimationFrame(function() {
+                self.outlineDrawFrame = null;
+                self.drawDots();
+            });
+    }
+
+    function drawOutlineSets(sets) {
+        /* draw the outlines of the sets with WebGL or onto the canvas, returns the number of cells drawn */
+        return self.usesWebGL() ? drawOutlinesWebGL(sets) : drawOutlines(self.ctx, sets);
+    }
+
+    this.setShowOutlines = function(show) {
+        /* switch drawing the cell outlines on or off, on all panels */
+        for (const plot of (self.group ? self.group.plots : [self])) {
+            plot.showOutlines = show;
+            plot.drawDots();
+        }
+    };
+
+    function updateOutlineHint(outlinesShown) {
+        /* tell the user in the status line that the layout has outlines, when they are not drawn because the
+         * cells are too small on the screen */
+        const show = !outlinesShown && self.showOutlines!==false && self.coords.coordInfo && self.coords.coordInfo.outlines!==undefined;
+        if (!self.outlineHintEl) {
+            if (!show)
+                return;
+            self.outlineHintEl = document.createElement("span");
+            self.outlineHintEl.id = "mpOutlineHint";
+            self.outlineHintEl.style.marginLeft = "12px";
+            self.outlineHintEl.style.fontStyle = "italic";
+            self.outlineHintEl.textContent = "Zoom in to see cell outlines";
+        }
+        if (show && !self.statusLine.contains(self.outlineHintEl))
+            self.statusLine.insertBefore(self.outlineHintEl, self.statusLine.querySelector('#tpCellCount'));
+        self.outlineHintEl.style.display = show ? "" : "none";
+    }
+
+    const OUTLINE_VERTEX_SRC = `
+        precision highp float;
+        attribute vec2 a_Pos;    // data coordinates
+        attribute vec4 a_Col;    // rgb and in a: 0 = hidden, 1 = normal, 2 = selected, in 1/255 units
+        uniform mat4 u_Projection;
+        uniform vec4 u_ToGl;     // data -> clip space before the zoom: x*u_ToGl.x+u_ToGl.z, y*u_ToGl.y+u_ToGl.w
+        varying vec4 v_Col;
+        void main() {
+            vec4 pos = vec4(a_Pos.x*u_ToGl.x + u_ToGl.z, a_Pos.y*u_ToGl.y + u_ToGl.w, 0.0, 1.0);
+            gl_Position = pos * u_Projection; // same convention as the dots
+            v_Col = a_Col;
+        }`;
+
+    const OUTLINE_FRAGMENT_SRC = `
+        precision mediump float;
+        uniform float u_Alpha;
+        uniform float u_Edge;      // 0 = fill, 1 = edges
+        uniform vec3 u_EdgeCol;
+        varying vec4 v_Col;
+        void main() {
+            float state = floor(v_Col.a * 255.0 + 0.5);
+            if (state < 0.5)
+                discard; // hidden cell
+            vec3 col = v_Col.rgb;
+            float alpha = u_Alpha;
+            if (u_Edge > 0.5) {
+                col = u_EdgeCol;
+                alpha = (state > 1.5) ? 1.0 : 0.45; // selected cells get a solid edge
+            }
+            // the dots canvas is inverted with CSS, like the dot shader
+            gl_FragColor = vec4(vec3(1.0) - col, alpha);
+        }`;
+
+    function outlineGlProgram() {
+        /* make the WebGL program for the outlines, once per WebGL context, and forget the buffers of another layout */
+        const gl = self.ctx;
+        const coordInfo = self.coords.coordInfo;
+        if (self.outlineGl && self.outlineGl.coordInfo!==coordInfo) {
+            for (const bufs of self.outlineGl.sets.values())
+                deleteOutlineBuffers(bufs);
+            self.outlineGl.sets = new Map();
+            self.outlineGl.coordInfo = coordInfo;
+        }
+        if (self.outlineGl)
+            return self.outlineGl;
+
+        const compile = (src, type) => {
+            const sh = gl.createShader(type);
+            gl.shaderSource(sh, src);
+            gl.compileShader(sh);
+            if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
+                console.error("maxPlot: outline shader: " + gl.getShaderInfoLog(sh));
+            return sh;
+        };
+        const program = gl.createProgram();
+        gl.attachShader(program, compile(OUTLINE_VERTEX_SRC, gl.VERTEX_SHADER));
+        gl.attachShader(program, compile(OUTLINE_FRAGMENT_SRC, gl.FRAGMENT_SHADER));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+            console.error("maxPlot: outline program: " + gl.getProgramInfoLog(program));
+        self.outlineGl = {program, coordInfo, sets: new Map(), // outline set -> its buffers
+            aPos: gl.getAttribLocation(program, "a_Pos"), aCol: gl.getAttribLocation(program, "a_Col"),
+            uProj: gl.getUniformLocation(program, "u_Projection"), uToGl: gl.getUniformLocation(program, "u_ToGl"),
+            uAlpha: gl.getUniformLocation(program, "u_Alpha"), uEdge: gl.getUniformLocation(program, "u_Edge"),
+            uEdgeCol: gl.getUniformLocation(program, "u_EdgeCol")};
+        return self.outlineGl;
+    }
+
+    function deleteOutlineBuffers(bufs) {
+        const gl = self.ctx;
+        for (const buf of [bufs.posBuf, bufs.colBuf, bufs.triBuf, bufs.edgeBuf])
+            gl.deleteBuffer(buf);
+        gl.deleteVertexArray(bufs.vao);
+    }
+
+    function outlineGlBuffers(g, set) {
+        /* return the WebGL buffers of an outline set, made once: each has a vertex array object of its own, so
+         * the attribute setup of the dots is not touched */
+        let bufs = g.sets.get(set);
+        if (bufs)
+            return bufs;
+        const gl = self.ctx;
+        triangulateOutlines(set);
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const posBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, set.verts, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(g.aPos);
+        gl.vertexAttribPointer(g.aPos, 2, gl.FLOAT, false, 0, 0);
+        const colBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+        gl.enableVertexAttribArray(g.aCol);
+        gl.vertexAttribPointer(g.aCol, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+        const triBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, set.tris, gl.STATIC_DRAW);
+        const edgeBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, edgeBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, set.edges, gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+        bufs = {vao, posBuf, colBuf, triBuf, edgeBuf, colors: new Uint8Array(4*set.total)};
+        g.sets.set(set, bufs);
+        return bufs;
+    }
+
+    function drawOutlinesWebGL(sets) {
+        /* draw cell outlines with WebGL onto the dots canvas, filled with the cell colors. The colors are set for
+         * every draw, from the palette, selection, legend highlight and hidden cells, like the dots.
+         * Returns the number of cells drawn. */
+        const gl = self.ctx;
+        const g = outlineGlProgram();
+
+        const pal = self.col.pal;
+        const rgb = pal.map((hex) => [parseInt(hex.substr(0,2), 16), parseInt(hex.substr(2,2), 16), parseInt(hex.substr(4,2), 16)]);
+        const grey = self.isLight() ? [208, 208, 208] : [85, 85, 85];
+        const colArr = self.col.arr;
+        const selCells = self.selCells;
+        const anySel = selCells.size > 0;
+        const fatIdx = self.fatIdx;
+        const hidden = self.coords.hidden;
+        const drawEdges = outlineRadiusPx() >= gOutlineEdgeRadius;
+
+        const gr = self.glRange();
+        const sx = 2 / (gr.maxX - gr.minX);
+        const sy = 2 / (gr.maxY - gr.minY);
+        gl.useProgram(g.program);
+        gl.uniformMatrix4fv(g.uProj, false, self.port.projection.elements);
+        gl.uniform4f(g.uToGl, sx, sy, -1 - gr.minX*sx, -1 - gr.minY*sy);
+        gl.uniform1f(g.uAlpha, self.port.alpha);
+        gl.uniform3fv(g.uEdgeCol, self.isLight() ? [0, 0, 0] : [1, 1, 1]);
+
+        let count = 0;
+        for (const set of sets) {
+            const bufs = outlineGlBuffers(g, set);
+            // colors: one rgba per outline point, a = state, see OUTLINE_FRAGMENT_SRC
+            const cols = bufs.colors;
+            for (let j = 0; j < set.counts.length; j++) {
+                const n = set.counts[j];
+                if (n===0)
+                    continue;
+                const cell = set.cells ? set.cells[j] : j;
+                const isHidden = (hidden && hidden[cell]===1);
+                const isSel = anySel && selCells.has(cell);
+                let c = rgb[colArr[cell]];
+                if ((fatIdx!==null && colArr[cell]!==fatIdx) || (anySel && !isSel))
+                    c = grey;
+                const state = isHidden ? 0 : (isSel ? 2 : 1);
+                if (!isHidden)
+                    count++;
+                for (let k = 4*set.starts[j], end = k + 4*n; k < end; k += 4) {
+                    cols[k] = c[0]; cols[k+1] = c[1]; cols[k+2] = c[2]; cols[k+3] = state;
+                }
+            }
+            gl.bindVertexArray(bufs.vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, bufs.colBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, cols, gl.DYNAMIC_DRAW);
+            gl.uniform1f(g.uEdge, 0);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.triBuf);
+            gl.drawElements(gl.TRIANGLES, set.tris.length, gl.UNSIGNED_INT, 0);
+            if (drawEdges) {
+                gl.uniform1f(g.uEdge, 1);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.edgeBuf);
+                gl.drawElements(gl.LINES, set.edges.length, gl.UNSIGNED_INT, 0);
+            }
+        }
+        gl.bindVertexArray(null);
+        gl.useProgram(self.program); // the dot code expects its program to be the current one
+        return count;
+    }
+
+    function outlineCellsAt(x, y, sets) {
+        /* return the cell whose outline contains the pixel x,y, as a list with one cell ID, or null */
+        const t = dataToPx();
+        const dx = t.dataX(x);
+        const dy = t.dataY(y);
+        const orig = self.coords.orig;
+        const hidden = self.usesWebGL() ? self.coords.hidden : null;
+        const maxDist = 3 * self.coords.coordInfo.outlines.radius; // only test cells whose center is near
+        for (const set of sets) {
+            for (let j = 0; j < set.counts.length; j++) {
+                const n = set.counts[j];
+                const cell = set.cells ? set.cells[j] : j;
+                if (n < 3 || Math.abs(orig[2*cell]-dx) > maxDist || Math.abs(orig[2*cell+1]-dy) > maxDist)
+                    continue;
+                if (hidden && hidden[cell]===1)
+                    continue;
+                // even-odd rule
+                let inside = false;
+                const k0 = 2*set.starts[j];
+                for (let p = 0, l = n-1; p < n; l = p++) {
+                    const xp = set.verts[k0+2*p], yp = set.verts[k0+2*p+1];
+                    const xl = set.verts[k0+2*l], yl = set.verts[k0+2*l+1];
+                    if (((yp > dy) !== (yl > dy)) && (dx < (xl - xp) * (dy - yp) / (yl - yp) + xp))
+                        inside = !inside;
+                }
+                if (inside)
+                    return [cell];
+            }
+        }
+        return null;
+    }
+
+    function drawOutlines(ctx, sets) {
+        /* canvas-2D: draw the cell outlines, filled with the cell colors. Returns the number of cells drawn. The
+         * selection and the legend highlight look like they do with the dots: the other cells are grey. */
+        const t = dataToPx();
+        const w = self.canvas.width;
+        const h = self.canvas.height;
+        const orig = self.coords.orig; // in canvas-2D, hidden cells are HIDCOORD here
+        const pal = self.col.pal;
+        const colArr = self.col.arr;
+        const selCells = self.selCells;
+        const anySel = selCells.size > 0;
+        const fatIdx = self.fatIdx;
+        const greyCol = self.isLight() ? "D0D0D0" : "555555";
+        const margin = 3 * self.coords.coordInfo.outlines.radius * Math.max(t.kx, t.ky);
+
+        // Cells are collected into paths, one list per color, so the fill color changes only once per color.
+        // A path holds at most gOutlinesPerPath cells: filling a path with many thousand shapes is very slow.
+        const fillPaths = new Map(); // color -> list of [Path2D, cellCount]
+        const edgePaths = [[new Path2D(), 0]];
+        const selPaths = [[new Path2D(), 0]];
+        function pathFor(list) {
+            let last = list[list.length-1];
+            if (last[1] >= gOutlinesPerPath) {
+                last = [new Path2D(), 0];
+                list.push(last);
+            }
+            last[1]++;
+            return last[0];
+        }
+        let count = 0;
+        for (const set of sets) {
+            for (let j = 0; j < set.counts.length; j++) {
+                const n = set.counts[j];
+                if (n < 3)
+                    continue;
+                const cell = set.cells ? set.cells[j] : j;
+                const x = orig[2*cell];
+                const y = orig[2*cell+1];
+                if (x===HIDCOORD && y===HIDCOORD)
+                    continue;
+                const cx = t.x(x);
+                const cy = t.y(y);
+                if (cx < -margin || cx > w+margin || cy < -margin || cy > h+margin)
+                    continue;
+
+                const isSel = anySel && selCells.has(cell);
+                let col = pal[colArr[cell]];
+                if ((fatIdx!==null && colArr[cell]!==fatIdx) || (anySel && !isSel))
+                    col = greyCol;
+                let colPaths = fillPaths.get(col);
+                if (!colPaths) {
+                    colPaths = [[new Path2D(), 0]];
+                    fillPaths.set(col, colPaths);
+                }
+                const fillPath = pathFor(colPaths);
+                const edge = pathFor(isSel ? selPaths : edgePaths);
+                let k = 2*set.starts[j];
+                for (let p = 0; p < n; p++, k += 2) {
+                    const px = t.x(set.verts[k]);
+                    const py = t.y(set.verts[k+1]);
+                    if (p===0) {
+                        fillPath.moveTo(px, py);
+                        edge.moveTo(px, py);
+                    } else {
+                        fillPath.lineTo(px, py);
+                        edge.lineTo(px, py);
+                    }
+                }
+                fillPath.closePath();
+                edge.closePath();
+                count++;
+            }
+        }
+
+        ctx.save();
+        ctx.globalAlpha = self.port.alpha; // follows the transparency slider, like the dots
+        for (const [col, colPaths] of fillPaths) {
+            ctx.fillStyle = "#"+col;
+            for (const [path] of colPaths)
+                ctx.fill(path);
+        }
+        ctx.globalAlpha = 1.0;
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = self.isLight() ? "rgba(0,0,0,0.45)" : "rgba(255,255,255,0.45)";
+        if (outlineRadiusPx() >= gOutlineEdgeRadius)
+            for (const [path] of edgePaths)
+                ctx.stroke(path);
+        if (anySel) {
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = self.isLight() ? "black" : "white";
+            for (const [path] of selPaths)
+                ctx.stroke(path);
+        }
+        ctx.restore();
+        return count;
+    }
 
     this.setAxes = function(axes) {
         /* draw an x and a y axis over the dots. axes is an object with .xLabel, .yLabel and .margins
@@ -4579,6 +5178,12 @@ function MaxPlot(div, top, left, width, height, args) {
     this.cellsAt = function(x, y) {
         /* check which cell's bounding boxes contain (x, y), return a list of the cell IDs, sorted by distance */
         //if(DEBUG) console.time("cellSearch");
+        if (outlinesWanted()) {
+            const outlineState = outlineSets();
+            const cells = outlineCellsAt(x, y, outlineState.sets);
+            if (cells!==null || outlineState.complete)
+                return cells;
+        }
         const coords = self.usesWebGL() ? this.coords.gl : this.coords.px;
         if (coords === null || coords === undefined)
             return null;
@@ -5359,6 +5964,10 @@ function MaxPlot(div, top, left, width, height, args) {
         plot2.onNoLabelHover = self.onNoLabelHover;
         plot2.onActiveChange = self.onActiveChange;
         plot2.onWebglEvent = self.onWebglEvent;
+        plot2.onNeedOutlines = self.onNeedOutlines;
+        plot2.onNeedOutlineIndex = self.onNeedOutlineIndex;
+        plot2.onNeedOutlineTiles = self.onNeedOutlineTiles;
+        plot2.showOutlines = self.showOutlines;
 
         if(self.usesWebGL()) {
             // Initialiaze WebGL buffers on child plot. keepAspectRatio coords depend on the canvas

@@ -5529,6 +5529,7 @@ var cellbrowser = function() {
          //htmls.push('<li><a href="#" id="tpFilterButton">Hide selected '+gSampleDesc+'s</a></li>');
          //htmls.push('<li><a href="#" id="tpShowAllButton">Show all '+gSampleDesc+'</a></li>');
          htmls.push('<li><a href="#" id="tpHideShowLabels" class="dropmenu-item"><span id="tpHideMenuEntry">Hide labels</span><span class="dropmenu-item-content">c l</span></a></li>');
+         htmls.push('<li id="tpOutlineMenuItem" style="display:none"><a href="#" id="tpOutlineMenu" class="dropmenu-item"><span id="tpOutlineMenuEntry">Hide cell outlines</span><span class="dropmenu-item-content"></span></a></li>');
          htmls.push(`<li><a href="#" id="tpToggleDarkMode"><span id="tpDarkMenuEntry">Enable ${lightMode === 1 ? "Dark" : "Light"} Mode</span><span class="dropmenu-item-content"></span></a></li>`);
          
          htmls.push('</ul>'); // View dropdown-menu
@@ -5596,6 +5597,7 @@ var cellbrowser = function() {
        $('#tpZoom100Menu').click( onZoom100Click );
        $('#tpSplitMenu').click( onSplitClick );
        $('#tpGridMenu').click( onGridClick );
+       $('#tpOutlineMenu').click( onOutlineMenuClick );
        $('#tpHeatMenu').click( onHeatClick );
        $('#tpZoomPlus').click( onZoomInClick );
        $('#tpZoomMinus').click( onZoomOutClick );
@@ -6970,6 +6972,7 @@ var cellbrowser = function() {
                     $("#splitJoinDiv").hide();
                }
                $("#tpGridMenuItem").toggle(gridAvailable());
+               outlinesFromUrl();
                if (getVar("xy")!==undefined)
                    twoValFromUrl(getVar("xy"));
                cbTiming("render");
@@ -9857,6 +9860,15 @@ var cellbrowser = function() {
             renderer.onSelChange = onSelChange;
             renderer.onRadiusAlphaChange = onRadiusAlphaChange;
             renderer.onSliderChange = onSliderChange;
+            renderer.onNeedOutlines = function(coordInfo, onDone) {
+                db.loadOutlines(coordInfo, onDone, function(msg) { console.log("Could not load the cell outlines: "+msg); });
+            };
+            renderer.onNeedOutlineIndex = function(coordInfo, onDone) {
+                db.loadOutlineIndex(coordInfo, onDone);
+            };
+            renderer.onNeedOutlineTiles = function(coordInfo, index, tileIdxs, onTile) {
+                db.loadOutlineTiles(coordInfo, index, tileIdxs, onTile, function(msg) { console.log("Could not load cell outline tiles: "+msg); });
+            };
 
             renderer.canvas.addEventListener("mouseleave", hideTooltip);
         }
@@ -21794,6 +21806,31 @@ function onClusterNameHover(clusterName, nameIdx, ev, isLegend, doScroll, intKey
             return;
         }
         startGrid(idxs);
+    }
+
+    function datasetHasOutlines() {
+        /* true if a layout of the current dataset has cell outlines, see writeOutlines() in cellbrowser.py */
+        return db!==null && db.conf.coords!==undefined && db.conf.coords.some(function(c) { return c.outlines!==undefined; });
+    }
+
+    function outlinesSetShown(show) {
+        /* switch the cell outlines on or off on all panels and update the View menu */
+        renderer.setShowOutlines(show);
+        $("#tpOutlineMenuEntry").text(show ? "Hide cell outlines" : "Show cell outlines");
+    }
+
+    function outlinesFromUrl() {
+        /* after a dataset was loaded: show the menu entry if it has outlines, and switch them off if the URL says so */
+        $("#tpOutlineMenuItem").toggle(datasetHasOutlines());
+        outlinesSetShown(getVar("outlines")!=="0");
+    }
+
+    function onOutlineMenuClick(ev) {
+        /* View > Hide/Show cell outlines */
+        var show = (renderer.showOutlines===false);
+        outlinesSetShown(show);
+        changeUrl({"outlines": show ? null : "0"});
+        ev.preventDefault();
     }
 
     function onGridClick() {

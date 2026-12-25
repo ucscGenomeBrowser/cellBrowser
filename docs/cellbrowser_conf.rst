@@ -74,6 +74,25 @@ These settings must be present in every ``cellbrowser.conf``.
    - ``lineFile``: path to a TSV file with columns ``x1, x2, y1, y2`` to overlay lines (e.g. trajectory trees) on top of cells
    - ``lineFlipY``: set to ``True`` to flip the y-axis of the lines relative to the points. Default: ``False``
    - ``annots``: a list of ``[x, y, "text"]`` entries to manually add text annotations at specific positions
+   - ``outlines``: path to a file with cell outlines (segmentation polygons) for a spatial layout, in the
+     same coordinate system as the layout's ``file``. When the user zooms in far enough, the outlines are
+     drawn, filled with the cell colors, instead of the dots. View > Hide cell outlines switches them off.
+     Supported files:
+
+     - a table with one row per point and the columns cell ID, x, y, with a header line, ``.csv`` or
+       ``.tsv``, optionally gzipped. The points of a cell must be on consecutive rows, in drawing order.
+       Xenium's ``cell_boundaries.csv.gz`` is in this format.
+     - Xenium's ``cell_boundaries.parquet``
+     - Vizgen MERSCOPE cell boundaries in parquet format (columns ``EntityID`` and ``Geometry``), e.g.
+       ``cell_boundaries.parquet`` or ``cellpose_micron_space.parquet``. Of the z-planes, the middle one is
+       used. The older per-FOV HDF5 files can be converted with ``vpt convert-geometry``.
+
+     Parquet files need the Python package ``pyarrow``.
+
+     With 100,000 or more cells, the outlines are written as tiles, so the browser loads only the part
+     of the tissue that is in view.
+   - ``outlineTiles``: set to ``True`` or ``False`` to write the outlines as tiles or as one file,
+     whatever the number of cells. Default: tiles from 100,000 cells
 
    ::
 
